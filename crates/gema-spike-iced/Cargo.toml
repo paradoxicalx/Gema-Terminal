@@ -1,0 +1,13 @@
+[package]
+name = "gema-spike-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gema-core.workspace = true
+gema-protocols.workspace = true
+gema-term.workspace = true
+iced.workspace = true
+tokio.workspace = true
+tracing.workspace = true

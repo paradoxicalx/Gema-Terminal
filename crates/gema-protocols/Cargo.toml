@@ -1,0 +1,16 @@
+[package]
+name = "gema-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gema-core.workspace = true
+portable-pty.workspace = true
+serialport.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+gema-term.workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "gema-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+gema-core.workspace = true
+gema-crypto.workspace = true
+keyring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aes.workspace = true
+cbc.workspace = true
+hex.workspace = true
+pbkdf2.workspace = true
+poly1305.workspace = true
+salsa20.workspace = true
+tempfile.workspace = true

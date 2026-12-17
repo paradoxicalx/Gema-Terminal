@@ -1,0 +1,3130 @@
+//! Root layout, frameless titlebar, 212px left sidebar, shared card/button/input
+//! styles, and modal/toast overlays matching Lintas Terminal.
+
+pub mod ai_panel;
+pub mod command_palette;
+pub mod drawers;
+pub mod hermes;
+pub mod hosts;
+pub mod keychain;
+pub mod known_hosts;
+pub mod logs;
+pub mod notes;
+pub mod port_forwarding;
+pub mod settings;
+pub mod sftp;
+pub mod snippets;
+pub mod terminal;
+
+use iced::overlay::menu;
+use iced::widget::{
+    button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, stack,
+    text, text_input, toggler, Column, Row,
+};
+use iced::{
+    font, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector,
+};
+
+use crate::icons;
+use crate::state::{
+    ActiveTab, ContextMenuState, DrawerState, GemaApp, Message, NewTeamVaultModal, Toast,
+    ToastTone, VaultSection, VaultSwitcherAnchor,
+};
+use crate::theme::{Palette, ThemeMode};
+
+pub const TITLEBAR_HEIGHT: f32 = 42.0;
+pub const SIDEBAR_WIDTH: f32 = 211.0;
+pub const DRAWER_WIDTH: f32 = 396.0;
+pub const PF_DRAWER_WIDTH: f32 = 440.0;
+pub const TERMINAL_DRAWER_WIDTH: f32 = 320.0;
+
+pub const FONT_BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+
+pub const FONT_SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+
+pub const FONT_MEDIUM: Font = Font {
+    weight: font::Weight::Medium,
+    ..Font::DEFAULT
+};
+
+pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
+    let palette = Palette::for_mode(app.theme_mode);
+    let titlebar = view_titlebar(app, palette);
+
+    let body: Element<'_, Message> = match app.active_tab {
+        ActiveTab::Vaults => view_vaults(app, palette),
+        ActiveTab::Sftp => sftp::view_sftp_screen(app, palette),
+        ActiveTab::Settings => settings::view_settings_screen(app, palette),
+        ActiveTab::Session(tab_id) => terminal::view_session_tab(app, palette, tab_id),
+        ActiveTab::Log(tab_id) => logs::view_log_viewer_tab(app, tab_id, palette),
+    };
+
+    let workspace_body: Element<'_, Message> = if app.ai_panel.open {
+        row![
+            body,
+            v_divider(palette.drawer_border),
+            ai_panel::view_ai_panel(app, palette),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        body
+    };
+
+    let base = container(
+        column![titlebar, workspace_body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg)),
+        text_color: Some(palette.fg),
+        ..container::Style::default()
+    });
+
+    let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+
+    if !app.toasts.is_empty() {
+        layers.push(view_toast_overlay(palette, &app.toasts));
+    }
+
+    if app.vault_switcher_open {
+        layers.push(view_vault_switcher_popover(app, palette));
+    }
+
+    if let Some(modal) = &app.new_team_vault_modal {
+        layers.push(view_new_team_vault_modal(modal, palette));
+    }
+
+    if let Some(menu_state) = &app.context_menu {
+        layers.push(context_menu_overlay(app, palette, menu_state));
+    }
+
+    if let Some(modal) = &app.active_snippet_run {
+        layers.push(snippets::view_snippet_run_modal(modal, palette));
+    }
+
+    if let Some(modal) = &app.sftp.modal {
+        layers.push(sftp::view_sftp_modal(palette, modal));
+    }
+
+    if let Some(modal) = &app.active_prompt {
+        layers.push(terminal::view_prompt_modal(palette, modal));
+    }
+
+    if let Some(dialog) = &app.autopilot_dialog {
+        layers.push(ai_panel::view_autopilot_dialog(dialog, palette));
+    }
+
+    if let Some(modal) = &app.remove_confirm_modal {
+        layers.push(hosts::view_remove_confirm_modal(app, modal, palette));
+    }
+
+    if let Some(modal) = &app.import_modal {
+        layers.push(hosts::view_import_modal(modal, palette));
+    }
+
+    if app.command_palette.open {
+        layers.push(command_palette::view_command_palette(app, palette));
+    }
+
+    stack(layers)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
+    let is_macos = cfg!(target_os = "macos");
+    let menu_btn = button(centered_icon(icons::MENU, 18.0, palette.titlebar_fg))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(Message::ActivateTab(ActiveTab::Settings))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: palette.titlebar_fg,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+    let vaults_active = app.active_tab == ActiveTab::Vaults;
+    let vaults_chip = title_tab_chip(
+        icons::SERVER,
+        "Vaults",
+        vaults_active,
+        false,
+        palette,
+        Message::ActivateTab(ActiveTab::Vaults),
+    );
+
+    let sftp_active = app.active_tab == ActiveTab::Sftp;
+    let sftp_chip = title_tab_chip(
+        icons::FOLDER,
+        "SFTP",
+        sftp_active,
+        true,
+        palette,
+        Message::ActivateTab(ActiveTab::Sftp),
+    );
+
+    let mut tabs_row = Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(vaults_chip)
+        .push(sftp_chip)
+        .push(v_divider_fixed(Color::from_rgba(1.0, 1.0, 1.0, 0.12), 18.0));
+
+    if app.active_tab == ActiveTab::Settings {
+        let close_settings = button(centered_icon(
+            icons::CLOSE,
+            12.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.78),
+        ))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .padding(0)
+        .on_press(Message::ActivateTab(ActiveTab::Vaults))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+        let settings_chip = button(
+            container(
+                row![
+                    icons::icon(icons::SETTINGS, 14.0, palette.titlebar_fg),
+                    text("Settings")
+                        .size(13.0)
+                        .font(FONT_MEDIUM)
+                        .color(palette.titlebar_fg)
+                        .wrapping(text::Wrapping::None),
+                    close_settings,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(30.0))
+        .padding([0, 10])
+        .on_press(Message::ActivateTab(ActiveTab::Settings))
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(palette.titlebar_tab_active)),
+            text_color: palette.titlebar_fg,
+            border: Border {
+                radius: 7.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+        tabs_row = tabs_row.push(settings_chip);
+    }
+
+    for session in &app.sessions {
+        let is_active = app.active_tab == ActiveTab::Session(session.id);
+        let status_color = session.status_color(palette);
+        let dot = container(space::horizontal().width(Length::Fixed(7.0)))
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(7.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(status_color)),
+                border: Border {
+                    radius: 3.5.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            });
+
+        let kind_icon = if session.is_split() {
+            icons::icon(icons::COLUMNS, 13.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
+        } else if session.is_local_only() {
+            icons::icon(
+                icons::TERMINAL_PROMPT,
+                14.0,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.7),
+            )
+        } else {
+            icons::icon(icons::SERVER, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
+        };
+
+        let close_chip = button(centered_icon(
+            icons::CLOSE,
+            13.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.82),
+        ))
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(Message::CloseSessionTab(session.id))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+        let short_title = truncate_ellipsis(&session.title, 20);
+        let tab_label = text(short_title)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(palette.titlebar_fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None);
+
+        let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
+
+        let chip = mouse_area(
+            button(
+                container(
+                    row![close_chip, tab_label, right_meta]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(185.0))
+            .height(Length::Fixed(30.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 6.0,
+            })
+            .on_press(Message::ActivateTab(ActiveTab::Session(session.id)))
+            .style(move |_, status| {
+                let bg = if is_active {
+                    palette.titlebar_tab_active
+                } else if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(0x28, 0x2d, 0x3b)
+                } else {
+                    palette.titlebar_tab
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: palette.titlebar_fg,
+                    border: Border {
+                        radius: 7.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            }),
+        )
+        .on_middle_press(Message::CloseSessionTab(session.id));
+
+        tabs_row = tabs_row.push(chip);
+    }
+
+    for log_tab in &app.open_log_tabs {
+        let is_active = app.active_tab == ActiveTab::Log(log_tab.id);
+        let close_chip = button(centered_icon(
+            icons::CLOSE,
+            13.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.82),
+        ))
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(Message::CloseLogTab(log_tab.id))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+        let short_title = truncate_ellipsis(&log_tab.title, 20);
+        let tab_label = text(short_title)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(palette.titlebar_fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None);
+
+        let kind_icon = icons::icon(icons::FILE_TEXT, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7));
+
+        let chip = mouse_area(
+            button(
+                container(
+                    row![close_chip, tab_label, kind_icon]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(185.0))
+            .height(Length::Fixed(30.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 6.0,
+            })
+            .on_press(Message::ActivateTab(ActiveTab::Log(log_tab.id)))
+            .style(move |_, status| {
+                let bg = if is_active {
+                    palette.titlebar_tab_active
+                } else if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(0x28, 0x2d, 0x3b)
+                } else {
+                    palette.titlebar_tab
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: palette.titlebar_fg,
+                    border: Border {
+                        radius: 7.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            }),
+        )
+        .on_middle_press(Message::CloseLogTab(log_tab.id));
+
+        tabs_row = tabs_row.push(chip);
+    }
+
+    let add_tab_btn = button(centered_icon(icons::PLUS, 18.0, palette.titlebar_fg))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(Message::OpenNewLocalTab)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: palette.titlebar_fg,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+    let drag_region = mouse_area(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(TITLEBAR_HEIGHT)),
+    )
+    .on_press(Message::DragWindow)
+    .on_double_click(Message::MaximizeWindow);
+
+    let tab_strip = scrollable(
+        row![tabs_row, add_tab_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::hidden(),
+    ))
+    .width(Length::Shrink);
+
+    let tabs_and_drag = container(
+        row![tab_strip, drag_region]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let is_session = matches!(app.active_tab, ActiveTab::Session(_));
+    let ai_btn = titlebar_action_btn(
+        icons::SPARKLES,
+        15.0,
+        app.ai_panel.open,
+        true,
+        palette,
+        Some(Message::ToggleAiPanel),
+    );
+    let drawer_btn = titlebar_action_btn(
+        icons::PANEL_RIGHT,
+        15.0,
+        app.terminal_drawer_open && is_session,
+        is_session,
+        palette,
+        if is_session {
+            Some(Message::ToggleTerminalDrawer)
+        } else {
+            None
+        },
+    );
+
+    let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
+    if !is_macos {
+        bar = bar.push(menu_btn);
+    }
+    bar = bar.push(tabs_and_drag).push(ai_btn).push(drawer_btn);
+
+    if !is_macos {
+        let win_min = icon_btn(
+            icons::MINUS,
+            16.0,
+            palette.titlebar_fg,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+            Message::MinimizeWindow,
+        );
+        let win_max = icon_btn(
+            icons::SQUARE,
+            13.0,
+            palette.titlebar_fg,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+            Message::MaximizeWindow,
+        );
+        let win_close = button(centered_icon(icons::CLOSE, 16.0, Color::WHITE))
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(32.0))
+            .padding(0)
+            .on_press(Message::CloseWindow)
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(
+                    if matches!(status, button::Status::Hovered) {
+                        Color::from_rgb8(0xe5, 0x48, 0x4d)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+        bar = bar.push(
+            row![win_min, win_max, win_close]
+                .spacing(2)
+                .align_y(Alignment::Center),
+        );
+    }
+
+    let padding = if is_macos {
+        Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 78.0,
+        }
+    } else {
+        Padding::from([0.0, 8.0])
+    };
+
+    container(bar)
+        .width(Length::Fill)
+        .height(Length::Fixed(TITLEBAR_HEIGHT))
+        .padding(padding)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.titlebar_bg)),
+            text_color: Some(palette.titlebar_fg),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn titlebar_action_btn<'a>(
+    bytes: &'static [u8],
+    size: f32,
+    active: bool,
+    enabled: bool,
+    palette: Palette,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let fg = if !enabled {
+        Color::from_rgba(
+            palette.titlebar_fg.r,
+            palette.titlebar_fg.g,
+            palette.titlebar_fg.b,
+            0.35,
+        )
+    } else if active {
+        Color::WHITE
+    } else {
+        palette.titlebar_fg
+    };
+    let mut btn = button(centered_icon(bytes, size, fg))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .style(move |_, status| {
+            let bg = if active {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else if enabled && matches!(status, button::Status::Hovered) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        });
+    if let Some(msg) = on_press {
+        btn = btn.on_press(msg);
+    }
+    btn.into()
+}
+
+fn title_tab_chip<'a>(
+    icon_bytes: &'static [u8],
+    label: &'a str,
+    active: bool,
+    highlight_on_hover: bool,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        container(
+            row![
+                icons::icon(icon_bytes, 14.0, palette.titlebar_fg),
+                text(label)
+                    .size(13.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.titlebar_fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(30.0))
+    .padding([0, 10])
+    .on_press(on_press)
+    .style(move |_, status| {
+        let bg = if active || (highlight_on_hover && matches!(status, button::Status::Hovered)) {
+            palette.titlebar_tab_active
+        } else if matches!(status, button::Status::Hovered) {
+            Color::from_rgb8(0x28, 0x2d, 0x3b)
+        } else {
+            palette.titlebar_tab
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: palette.titlebar_fg,
+            border: Border {
+                radius: 7.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn view_vaults<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let sidebar = view_sidebar(app, palette);
+    let main_content: Element<'a, Message> = match app.active_section {
+        VaultSection::Hosts => hosts::view_hosts_screen(app, palette),
+        VaultSection::Keychain => keychain::view_keychain_screen(app, palette),
+        VaultSection::KnownHosts => known_hosts::view_known_hosts_screen(app, palette),
+        VaultSection::PortForwarding => port_forwarding::view_port_forwarding_screen(app, palette),
+        VaultSection::Snippets => snippets::view_snippets_screen(app, palette),
+        VaultSection::Notes => notes::view_notes_screen(app, palette),
+        VaultSection::Logs => logs::view_logs_screen(app, palette),
+        VaultSection::Hermes => hermes::view_hermes_screen(app, palette),
+    };
+
+    let base_layout = row![sidebar, v_divider(palette.border), main_content]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if let Some(drawer) = &app.drawer {
+        let drawer_el = match drawer {
+            DrawerState::Host(d) => drawers::view_host_drawer(app, palette, d),
+            DrawerState::Group(d) => drawers::view_group_drawer(app, palette, d),
+            DrawerState::Identity(d) => drawers::view_identity_drawer(app, palette, d),
+            DrawerState::Key(d) => drawers::view_key_drawer(app, palette, d),
+            DrawerState::Snippet(d) => drawers::view_snippet_drawer(app, palette, d),
+            DrawerState::PortForward(d) => drawers::view_port_forward_drawer(app, palette, d),
+            DrawerState::Serial(d) => drawers::view_serial_drawer(palette, d),
+        };
+        let drawer_overlay = container(drawer_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End);
+        stack![base_layout, drawer_overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        base_layout.into()
+    }
+}
+
+pub fn view_vault_switcher_chip<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let is_team = app.active_vault_id.is_some();
+    let is_open =
+        app.vault_switcher_open && app.vault_switcher_anchor == VaultSwitcherAnchor::HostsToolbar;
+    let icon_bytes = if is_team { icons::USERS } else { icons::SERVER };
+    let icon_color = if is_team {
+        Color::from_rgb8(0x10, 0xb9, 0x81)
+    } else {
+        Color::from_rgb8(0x3b, 0x82, 0xf6)
+    };
+    let chevron = if is_open {
+        icons::CHEVRON_UP
+    } else {
+        icons::CHEVRON_DOWN
+    };
+    let label = app.active_vault_label();
+    button(
+        container(
+            row![
+                icons::icon(icon_bytes, 15.0, icon_color),
+                text(label)
+                    .size(13.0)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.fg)
+                    .wrapping(text::Wrapping::None),
+                icons::icon(
+                    chevron,
+                    14.0,
+                    Color::from_rgba(
+                        palette.fg_muted.r,
+                        palette.fg_muted.g,
+                        palette.fg_muted.b,
+                        0.75
+                    )
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(32.0))
+    .padding([0, 12])
+    .on_press(Message::ToggleVaultSwitcherFrom(
+        VaultSwitcherAnchor::HostsToolbar,
+    ))
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if is_open || matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                palette.bg_input
+            },
+        )),
+        text_color: palette.fg,
+        border: Border {
+            width: 1.0,
+            color: if is_open {
+                palette.primary_blue
+            } else {
+                palette.border
+            },
+            radius: 7.0.into(),
+        },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+pub fn view_vault_switcher_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let is_team = app.active_vault_id.is_some();
+    let is_open =
+        app.vault_switcher_open && app.vault_switcher_anchor == VaultSwitcherAnchor::DrawerHeader;
+    let icon_bytes = if is_team { icons::USERS } else { icons::SERVER };
+    let icon_color = if is_team {
+        Color::from_rgb8(0x10, 0xb9, 0x81)
+    } else {
+        Color::from_rgb8(0x3b, 0x82, 0xf6)
+    };
+    let chevron = if is_open {
+        icons::CHEVRON_UP
+    } else {
+        icons::CHEVRON_DOWN
+    };
+    button(
+        row![
+            icons::icon(icon_bytes, 13.0, icon_color),
+            text(app.active_vault_label())
+                .size(12.5)
+                .font(FONT_MEDIUM)
+                .color(palette.fg_muted)
+                .wrapping(text::Wrapping::None),
+            icons::icon(
+                chevron,
+                11.0,
+                Color::from_rgba(
+                    palette.fg_muted.r,
+                    palette.fg_muted.g,
+                    palette.fg_muted.b,
+                    0.75
+                )
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([3, 6])
+    .on_press(Message::ToggleVaultSwitcherFrom(
+        VaultSwitcherAnchor::DrawerHeader,
+    ))
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if is_open || matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: palette.fg_muted,
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+fn view_vault_switcher_popover<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let mut menu_col = Column::new().spacing(2).width(Length::Fixed(248.0));
+    menu_col = menu_col.push(
+        container(
+            text("SELECT VAULT")
+                .size(11.0)
+                .font(FONT_SEMIBOLD)
+                .color(palette.fg_muted),
+        )
+        .padding([6, 10]),
+    );
+
+    menu_col = menu_col.push(vault_menu_row(
+        icons::SERVER,
+        "Personal vault",
+        "Local storage on this device",
+        app.active_vault_id.is_none(),
+        palette,
+        Message::SelectActiveVault(None),
+    ));
+
+    if !app.team_vaults.is_empty() {
+        menu_col = menu_col.push(
+            container(
+                text("Team Vaults")
+                    .size(11.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.fg_muted),
+            )
+            .padding([8, 10]),
+        );
+        for v in &app.team_vaults {
+            let active = app.active_vault_id.as_deref() == Some(v.id.as_str());
+            menu_col = menu_col.push(vault_menu_row(
+                icons::USERS,
+                &v.name,
+                "End-to-end encrypted",
+                active,
+                palette,
+                Message::SelectActiveVault(Some(v.id.clone())),
+            ));
+        }
+    }
+
+    menu_col = menu_col.push(container(h_divider(palette.border)).padding([4, 0]));
+    if app.team_config.is_some() {
+        menu_col = menu_col.push(vault_action_row(
+            icons::PLUS,
+            "New Team Vault...",
+            palette,
+            Message::OpenNewTeamVaultModal,
+        ));
+    }
+    if app.team_config.is_some() && !app.team_vaults.is_empty() {
+        menu_col = menu_col.push(vault_action_row(
+            icons::REFRESH,
+            if app.sync_ui.busy {
+                "Syncing Vaults…"
+            } else {
+                "Sync Current Vault"
+            },
+            palette,
+            Message::SyncNowAll,
+        ));
+    }
+    menu_col = menu_col.push(vault_action_row(
+        icons::SETTINGS,
+        "Manage Team Server...",
+        palette,
+        Message::OpenTeamSyncSettings,
+    ));
+
+    let menu_bg = if palette.mode == ThemeMode::Dark {
+        Color::from_rgb8(0x1b, 0x1e, 0x2e)
+    } else {
+        palette.bg_elev
+    };
+    let menu_border = if palette.mode == ThemeMode::Dark {
+        Color::from_rgb8(0x2c, 0x31, 0x49)
+    } else {
+        Color::from_rgb8(0xcb, 0xd5, 0xe1)
+    };
+
+    let popover = mouse_area(
+        container(menu_col)
+            .padding(6)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(menu_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: menu_border,
+                    radius: 10.0.into(),
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(Message::NoOp);
+
+    let (align_x, pad) = match app.vault_switcher_anchor {
+        VaultSwitcherAnchor::HostsToolbar => (
+            Alignment::Start,
+            Padding {
+                top: TITLEBAR_HEIGHT + 104.0,
+                left: SIDEBAR_WIDTH + 15.0,
+                right: 16.0,
+                bottom: 16.0,
+            },
+        ),
+        VaultSwitcherAnchor::DrawerHeader => {
+            let right_offset = if app.ai_panel.open {
+                app.ai_panel_width + 16.0
+            } else {
+                16.0
+            };
+            (
+                Alignment::End,
+                Padding {
+                    top: TITLEBAR_HEIGHT + 58.0,
+                    left: 16.0,
+                    right: right_offset + 128.0,
+                    bottom: 16.0,
+                },
+            )
+        }
+    };
+
+    mouse_area(
+        container(popover)
+            .padding(pad)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(align_x),
+    )
+    .on_press(Message::CloseVaultSwitcher)
+    .into()
+}
+
+fn view_new_team_vault_modal<'a>(
+    modal: &'a NewTeamVaultModal,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let mut body = Column::new()
+        .spacing(12)
+        .push(
+            text("Create an end-to-end encrypted shared vault on your connected Team Server.")
+                .size(13.0)
+                .color(palette.fg_muted),
+        )
+        .push(modern_field(
+            "Vault name",
+            true,
+            "e.g. Production Infrastructure",
+            &modal.name,
+            palette,
+            false,
+            Message::NewTeamVaultNameChanged,
+        ));
+    if let Some(err) = &modal.error {
+        body = body.push(
+            container(text(err).size(12.5).color(palette.danger))
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(palette.danger_bg)),
+                    border: Border {
+                        width: 1.0,
+                        color: palette.danger,
+                        radius: 8.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+
+    let submit_btn = if modal.busy || modal.name.trim().is_empty() {
+        pill_btn(
+            None,
+            if modal.busy {
+                "Creating..."
+            } else {
+                "Create Vault"
+            },
+            palette.primary_btn_disabled_bg,
+            palette.primary_btn_disabled_bg,
+            palette.primary_btn_disabled_fg,
+            Color::TRANSPARENT,
+            Message::NoOp,
+        )
+    } else {
+        pill_btn(
+            None,
+            "Create Vault",
+            palette.primary_blue,
+            palette.primary_btn_hover,
+            Color::WHITE,
+            Color::TRANSPARENT,
+            Message::SubmitNewTeamVaultModal,
+        )
+    };
+
+    let actions = row![
+        ghost_btn(None, "Cancel", palette, Message::CloseNewTeamVaultModal),
+        submit_btn,
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into();
+
+    dialog_shell(
+        palette,
+        "New Team Vault",
+        460.0,
+        body.into(),
+        actions,
+        Message::CloseNewTeamVaultModal,
+    )
+}
+
+fn vault_menu_row<'a>(
+    icon_bytes: &'static [u8],
+    title: &'a str,
+    subtitle: &'a str,
+    active: bool,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let icon_color = if active {
+        palette.primary_blue
+    } else {
+        palette.fg_muted
+    };
+    let mut inner = row![
+        icons::icon(icon_bytes, 14.0, icon_color),
+        column![
+            text(title).size(13.0).font(FONT_MEDIUM).color(palette.fg),
+            text(subtitle).size(11.0).color(palette.fg_muted),
+        ]
+        .spacing(1)
+        .width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if active {
+        inner = inner.push(icons::icon(icons::CHECK, 14.0, palette.primary_blue));
+    }
+    button(container(inner).padding([7, 10]).width(Length::Fill))
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(on_press)
+        .style(move |_, status| {
+            let bg = if active {
+                Color::from_rgba(0.11, 0.41, 1.0, 0.15)
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+fn vault_action_row<'a>(
+    icon_bytes: &'static [u8],
+    label: &'a str,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        container(
+            row![
+                icons::icon(icon_bytes, 14.0, palette.fg_muted),
+                text(label).size(12.5).color(palette.fg),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 10])
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+fn view_sidebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
+    let mut items = Column::new().spacing(4).padding([12, 10]);
+
+    for section in VaultSection::ALL {
+        if section == VaultSection::Hermes
+            && !app.hermes.is_installed()
+            && app.active_section != VaultSection::Hermes
+        {
+            continue;
+        }
+        let active = app.active_section == section;
+        let icon_color = if active {
+            palette.fg
+        } else {
+            Color::from_rgba(palette.fg.r, palette.fg.g, palette.fg.b, 0.85)
+        };
+        let item = button(centered_y(
+            row![
+                icons::icon(section.icon_bytes(), 17.0, icon_color),
+                text(section.label())
+                    .size(13.5)
+                    .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                    .color(palette.fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fixed(38.0))
+        .padding([0, 12])
+        .on_press(Message::SelectSection(section))
+        .style(move |_, status| {
+            let bg = if active {
+                palette.selected
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: palette.fg,
+                border: Border {
+                    radius: 9.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        });
+        items = items.push(item);
+    }
+
+    container(scrollable(items).height(Length::Fill))
+        .width(Length::Fixed(SIDEBAR_WIDTH))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_sidebar)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn view_toast_overlay<'a>(palette: Palette, toasts: &'a [Toast]) -> Element<'a, Message> {
+    let mut stack_col = Column::new().spacing(8).align_x(Alignment::End);
+    for toast in toasts {
+        let accent = match toast.tone {
+            ToastTone::Success => palette.ok,
+            ToastTone::Info => palette.accent,
+            ToastTone::Warning => palette.warn,
+            ToastTone::Danger => palette.danger,
+        };
+
+        let card_bg = palette.bg_elev;
+        let banner = mouse_area(
+            container(
+                row![
+                    container(space::horizontal().width(Length::Fixed(4.0)))
+                        .width(Length::Fixed(4.0))
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(accent)),
+                            ..container::Style::default()
+                        }),
+                    container(text(&toast.text).size(14.0).color(palette.fg))
+                        .padding([12, 16])
+                        .width(Length::Fill),
+                ]
+                .align_y(Alignment::Center)
+                .height(Length::Shrink),
+            )
+            .max_width(420.0)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Border::default()
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+        )
+        .on_press(Message::DismissToastAt(toast.id));
+        stack_col = stack_col.push(banner);
+    }
+
+    container(stack_col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::End)
+        .padding(16)
+        .into()
+}
+
+pub fn centered_icon<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
+    container(icons::icon(bytes, size, color))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+pub fn centered_y<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+pub fn icon_btn<'a>(
+    bytes: &'static [u8],
+    size: f32,
+    fg: Color,
+    hover_bg: Color,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(centered_icon(bytes, size, fg))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(on_press)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    hover_bg
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: fg,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+pub fn pill_btn<'a>(
+    icon_bytes: Option<&'static [u8]>,
+    label: &'a str,
+    bg: Color,
+    hover_bg: Color,
+    fg: Color,
+    border_color: Color,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let mut inner = Row::new().spacing(6).align_y(Alignment::Center);
+    if let Some(bytes) = icon_bytes {
+        inner = inner.push(icons::icon(bytes, 14.0, fg));
+    }
+    inner = inner.push(
+        text(label)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(fg)
+            .wrapping(text::Wrapping::None),
+    );
+
+    button(
+        container(inner)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(32.0))
+    .padding([0, 12])
+    .on_press(on_press)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                hover_bg
+            } else {
+                bg
+            },
+        )),
+        text_color: fg,
+        border: Border {
+            width: if border_color == Color::TRANSPARENT {
+                0.0
+            } else {
+                1.0
+            },
+            color: border_color,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+pub fn toolbar_icon_btn<'a>(
+    bytes: &'static [u8],
+    active: bool,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let icon_color = if active { palette.accent } else { palette.fg };
+    button(centered_icon(bytes, 16.0, icon_color))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(on_press)
+        .style(move |_, status| {
+            let bg = if active {
+                palette.selected
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: icon_color,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+pub fn split_action_btn<'a>(
+    label: &'a str,
+    menu_open: bool,
+    palette: Palette,
+    on_primary: Message,
+    on_toggle_menu: Message,
+) -> Element<'a, Message> {
+    let split_main = button(
+        container(
+            row![
+                icons::icon(icons::PLUS, 16.0, palette.fg),
+                text(label)
+                    .size(13.0)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(32.0))
+    .padding([0, 12])
+    .on_press(on_primary)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: palette.fg,
+        ..button::Style::default()
+    });
+
+    let split_chevron = button(
+        container(icons::icon(
+            if menu_open {
+                icons::CHEVRON_UP
+            } else {
+                icons::CHEVRON_DOWN
+            },
+            14.0,
+            palette.fg_muted,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(32.0))
+    .padding(0)
+    .on_press(on_toggle_menu)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if menu_open || matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        ..button::Style::default()
+    });
+
+    container(
+        row![
+            split_main,
+            v_divider_fixed(palette.border, 20.0),
+            split_chevron,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(32.0))
+    .align_y(Alignment::Center)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg_input)),
+        border: Border {
+            radius: 7.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub fn search_input_box<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    width: f32,
+    palette: Palette,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let input = text_input(placeholder, value)
+        .on_input(on_input)
+        .size(13.0)
+        .padding([0, 2])
+        .width(Length::Fill)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: palette.fg_muted,
+            placeholder: palette.placeholder,
+            value: palette.fg,
+            selection: palette.selection_bg,
+        });
+
+    container(
+        row![icons::icon(icons::SEARCH, 14.0, palette.fg_muted), input]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(34.0))
+    .padding([0, 10])
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg_input)),
+        border: Border {
+            width: 1.0,
+            color: palette.border,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub fn dropdown_menu_card<'a>(
+    width: f32,
+    palette: Palette,
+    items: Vec<(Option<&'static [u8]>, &'a str, bool, Message)>,
+) -> Element<'a, Message> {
+    let mut col = Column::new().spacing(2);
+    for (icon_bytes, label, active, on_press) in items {
+        let fg = if active { palette.accent } else { palette.fg };
+        let mut r = Row::new().spacing(10).align_y(Alignment::Center);
+        if let Some(bytes) = icon_bytes {
+            r = r.push(icons::icon(bytes, 15.0, fg));
+        }
+        r = r.push(
+            text(label)
+                .size(13.0)
+                .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                .color(fg),
+        );
+        if active && icon_bytes.is_none() {
+            r = r.push(space::horizontal());
+            r = r.push(icons::icon(icons::CHECK, 14.0, palette.accent));
+        }
+        let btn = button(container(r).width(Length::Fill).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding([8, 12])
+            .on_press(on_press)
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if active {
+                    palette.selected
+                } else if matches!(status, button::Status::Hovered) {
+                    palette.hover
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: fg,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+        col = col.push(btn);
+    }
+
+    mouse_area(
+        container(col)
+            .width(Length::Fixed(width))
+            .padding(5)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.bg_elev)),
+                border: Border {
+                    width: 1.0,
+                    color: palette.border,
+                    radius: 10.0.into(),
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(Message::NoOp)
+    .into()
+}
+
+pub fn primary_action_btn<'a>(
+    label: &'a str,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    primary_action_btn_opt(label, palette, Some(on_press))
+}
+
+pub fn primary_action_btn_opt<'a>(
+    label: &'a str,
+    palette: Palette,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
+    let txt_color = if enabled {
+        Color::WHITE
+    } else {
+        palette.primary_btn_disabled_fg
+    };
+    let mut btn = button(
+        container(text(label).size(15.0).font(FONT_SEMIBOLD).color(txt_color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(48.0))
+    .padding([0, 14])
+    .style(move |_, status| {
+        if !enabled {
+            return button::Style {
+                background: Some(Background::Color(palette.primary_btn_disabled_bg)),
+                text_color: palette.primary_btn_disabled_fg,
+                border: Border {
+                    radius: 10.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            };
+        }
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                palette.primary_btn_hover
+            } else {
+                palette.primary_btn
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 10.0.into(),
+                ..Border::default()
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.11, 0.45, 1.0, if hovered { 0.4 } else { 0.3 }),
+                offset: Vector::new(0.0, if hovered { 6.0 } else { 4.0 }),
+                blur_radius: if hovered { 18.0 } else { 14.0 },
+            },
+            ..button::Style::default()
+        }
+    });
+    if let Some(msg) = on_press {
+        btn = btn.on_press(msg);
+    }
+    btn.into()
+}
+
+pub fn ghost_btn<'a>(
+    icon_bytes: Option<&'static [u8]>,
+    label: &'a str,
+    palette: Palette,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let fg = palette.fg;
+    let mut content = Row::new().spacing(6).align_y(Alignment::Center);
+    if let Some(svg_bytes) = icon_bytes {
+        content = content.push(icons::icon(svg_bytes, 16.0, fg));
+    }
+    content = content.push(
+        text(label)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(fg)
+            .wrapping(text::Wrapping::None),
+    );
+    button(
+        container(content)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(32.0))
+    .padding([0, 12])
+    .on_press(on_press)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(match status {
+            button::Status::Hovered | button::Status::Pressed => palette.hover,
+            _ => Color::TRANSPARENT,
+        })),
+        text_color: fg,
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+pub fn card_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    card_with_radius_style(palette, 12.0)
+}
+
+pub fn card_with_radius_style(
+    palette: Palette,
+    radius: f32,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(palette.bg_elev)),
+        border: Border {
+            width: 1.0,
+            color: palette.border,
+            radius: radius.into(),
+        },
+        shadow: palette.shadow_card(),
+        ..container::Style::default()
+    }
+}
+
+pub fn dropdown_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, pick_list::Status) -> pick_list::Style {
+    move |_, status| {
+        let (border_color, handle_color) = match status {
+            pick_list::Status::Opened { .. } => {
+                (palette.input_border_focus, palette.input_border_focus)
+            }
+            pick_list::Status::Hovered => (palette.input_border_hover, palette.fg),
+            pick_list::Status::Active => (palette.input_border, palette.fg_muted),
+        };
+        pick_list::Style {
+            text_color: palette.fg,
+            placeholder_color: palette.fg_muted,
+            handle_color,
+            background: Background::Color(palette.input_bg),
+            border: Border {
+                width: 1.0,
+                color: border_color,
+                radius: 8.0.into(),
+            },
+        }
+    }
+}
+
+pub fn dropdown_menu_style(palette: Palette) -> impl Fn(&iced::Theme) -> menu::Style {
+    move |_| menu::Style {
+        background: Background::Color(palette.dropdown_menu_bg),
+        border: Border {
+            width: 1.0,
+            color: palette.input_border,
+            radius: 10.0.into(),
+        },
+        text_color: palette.fg,
+        selected_text_color: palette.dropdown_selected_text,
+        selected_background: Background::Color(palette.dropdown_selected_bg),
+        shadow: palette.shadow_popover(),
+    }
+}
+
+pub fn field_card_style(palette: Palette) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(palette.drawer_card_bg)),
+        border: Border {
+            width: 1.0,
+            color: palette.drawer_card_border,
+            radius: 12.0.into(),
+        },
+        shadow: palette.shadow_field_card(),
+        ..container::Style::default()
+    }
+}
+
+pub fn transparent_btn(palette: Palette) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: palette.fg,
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn modern_input<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    palette: Palette,
+    secure: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input(placeholder, value)
+        .secure(secure)
+        .on_input(on_input)
+        .size(13.5)
+        .padding([9, 12])
+        .width(Length::Fill)
+        .style(move |_, status| {
+            let (bg, border_color) = match status {
+                text_input::Status::Focused { .. } => {
+                    (palette.input_focus_bg, palette.input_border_focus)
+                }
+                text_input::Status::Hovered => (palette.input_bg, palette.input_border_hover),
+                text_input::Status::Active | text_input::Status::Disabled => {
+                    (palette.input_bg, palette.input_border)
+                }
+            };
+            text_input::Style {
+                background: Background::Color(bg),
+                border: Border {
+                    width: 1.0,
+                    color: border_color,
+                    radius: 8.0.into(),
+                },
+                icon: palette.fg_muted,
+                placeholder: palette.placeholder,
+                value: palette.fg,
+                selection: palette.selection_bg,
+            }
+        })
+        .into()
+}
+
+pub fn modern_field<'a>(
+    label: &'a str,
+    required: bool,
+    placeholder: &'a str,
+    value: &'a str,
+    palette: Palette,
+    secure: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let mut label_row = Row::new().spacing(3).align_y(Alignment::Center).push(
+        text(label)
+            .size(12.0)
+            .font(FONT_MEDIUM)
+            .color(palette.fg_muted),
+    );
+    if required {
+        label_row = label_row.push(
+            text("*")
+                .size(12.0)
+                .font(FONT_SEMIBOLD)
+                .color(palette.accent),
+        );
+    }
+    column![
+        label_row,
+        modern_input(placeholder, value, palette, secure, on_input),
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn modern_dropdown<'a, T>(
+    label: &'a str,
+    options: Vec<T>,
+    selected: Option<T>,
+    palette: Palette,
+    on_selected: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+{
+    let picker = pick_list(options, selected, on_selected)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .text_size(13.5)
+        .style(move |_, status| {
+            let (border_color, handle_color) = match status {
+                pick_list::Status::Opened { .. } => {
+                    (palette.input_border_focus, palette.input_border_focus)
+                }
+                pick_list::Status::Hovered => (palette.input_border_hover, palette.fg),
+                pick_list::Status::Active => (palette.input_border, palette.fg_muted),
+            };
+            pick_list::Style {
+                text_color: palette.fg,
+                placeholder_color: palette.fg_muted,
+                handle_color,
+                background: Background::Color(palette.input_bg),
+                border: Border {
+                    width: 1.0,
+                    color: border_color,
+                    radius: 8.0.into(),
+                },
+            }
+        })
+        .menu_style(move |_| menu::Style {
+            background: Background::Color(palette.dropdown_menu_bg),
+            border: Border {
+                width: 1.0,
+                color: palette.input_border,
+                radius: 10.0.into(),
+            },
+            text_color: palette.fg,
+            selected_text_color: palette.dropdown_selected_text,
+            selected_background: Background::Color(palette.dropdown_selected_bg),
+            shadow: palette.shadow_popover(),
+        });
+
+    column![
+        text(label)
+            .size(12.0)
+            .font(FONT_MEDIUM)
+            .color(palette.fg_muted),
+        picker,
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn modern_checkbox<'a>(
+    checked: bool,
+    label: &'a str,
+    palette: Palette,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    checkbox(checked)
+        .label(label)
+        .on_toggle(on_toggle)
+        .size(18.0)
+        .spacing(8)
+        .text_size(13.0)
+        .style(move |_, status| {
+            let is_checked = matches!(
+                status,
+                checkbox::Status::Active { is_checked: true }
+                    | checkbox::Status::Hovered { is_checked: true }
+                    | checkbox::Status::Disabled { is_checked: true }
+            );
+            let hovered = matches!(status, checkbox::Status::Hovered { .. });
+            checkbox::Style {
+                background: Background::Color(if is_checked {
+                    palette.primary_btn
+                } else {
+                    palette.input_bg
+                }),
+                icon_color: Color::WHITE,
+                border: Border {
+                    width: 1.0,
+                    color: if is_checked {
+                        palette.primary_btn
+                    } else if hovered {
+                        palette.input_border_hover
+                    } else {
+                        palette.input_border
+                    },
+                    radius: 5.0.into(),
+                },
+                text_color: Some(palette.fg),
+            }
+        })
+        .into()
+}
+
+pub fn modern_toggler<'a>(
+    checked: bool,
+    label: &'a str,
+    palette: Palette,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    toggler(checked)
+        .label(label)
+        .on_toggle(on_toggle)
+        .size(20.0)
+        .spacing(10)
+        .text_size(13.0)
+        .style(move |_, status| {
+            let is_toggled = matches!(
+                status,
+                toggler::Status::Active { is_toggled: true }
+                    | toggler::Status::Hovered { is_toggled: true }
+                    | toggler::Status::Disabled { is_toggled: true }
+            );
+            toggler::Style {
+                background: Background::Color(if is_toggled {
+                    palette.primary_btn
+                } else {
+                    palette.input_border
+                }),
+                background_border_width: 0.0,
+                background_border_color: Color::TRANSPARENT,
+                foreground: Background::Color(Color::WHITE),
+                foreground_border_width: 0.0,
+                foreground_border_color: Color::TRANSPARENT,
+                text_color: Some(palette.fg),
+                border_radius: Some(12.0.into()),
+                padding_ratio: 0.14,
+            }
+        })
+        .into()
+}
+
+pub fn v_divider<'a>(color: Color) -> Element<'a, Message> {
+    container(space::horizontal().width(Length::Fixed(1.0)))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+pub fn v_divider_fixed<'a>(color: Color, height: f32) -> Element<'a, Message> {
+    container(space::horizontal().width(Length::Fixed(1.0)))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(height))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+pub fn h_divider<'a>(color: Color) -> Element<'a, Message> {
+    container(space::vertical().height(Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+pub fn drawer_shell_ex<'a>(
+    title: &'a str,
+    subtitle_node: Option<Element<'a, Message>>,
+    header_actions: Option<Element<'a, Message>>,
+    width: f32,
+    palette: Palette,
+    body: Element<'a, Message>,
+    footer: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut header_titles = Column::new()
+        .spacing(2)
+        .push(text(title).size(15.0).font(FONT_BOLD).color(palette.fg));
+    if let Some(sub) = subtitle_node {
+        header_titles = header_titles.push(sub);
+    }
+
+    let mut right_actions = Row::new().spacing(4).align_y(Alignment::Center);
+    if let Some(extra) = header_actions {
+        right_actions = right_actions.push(extra);
+    }
+    right_actions = right_actions.push(icon_btn(
+        icons::PANEL_RIGHT_CLOSE,
+        18.0,
+        palette.fg,
+        palette.hover,
+        Message::CloseDrawer,
+    ));
+
+    let header = container(
+        row![header_titles, space::horizontal(), right_actions].align_y(Alignment::Center),
+    )
+    .padding([12, 16])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.drawer_header)),
+        ..container::Style::default()
+    });
+
+    let panel_col = container(
+        column![
+            header,
+            h_divider(palette.drawer_border),
+            scrollable(body).height(Length::Fill),
+            container(footer).padding(Padding::from([14, 16])),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.drawer_bg)),
+        shadow: palette.shadow_drawer(),
+        ..container::Style::default()
+    });
+
+    row![v_divider(palette.drawer_border), panel_col]
+        .width(Length::Fixed(width))
+        .height(Length::Fill)
+        .into()
+}
+
+pub fn editor_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
+    move |_, status| {
+        let (bg, border_color) = match status {
+            iced::widget::text_editor::Status::Focused { .. } => {
+                (palette.input_focus_bg, palette.input_border_focus)
+            }
+            iced::widget::text_editor::Status::Hovered => {
+                (palette.input_bg, palette.input_border_hover)
+            }
+            _ => (palette.input_bg, palette.input_border),
+        };
+        iced::widget::text_editor::Style {
+            background: Background::Color(bg),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            placeholder: palette.fg_muted,
+            value: palette.fg,
+            selection: palette.accent,
+        }
+    }
+}
+
+pub fn modern_input_resting<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    palette: Palette,
+    secure: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input(placeholder, value)
+        .secure(secure)
+        .on_input(on_input)
+        .size(13.5)
+        .padding([9, 12])
+        .width(Length::Fill)
+        .style(move |_, status| {
+            let (bg, border_color) = match status {
+                text_input::Status::Focused { .. } => {
+                    (palette.input_focus_bg, palette.input_border_focus)
+                }
+                text_input::Status::Hovered => {
+                    (palette.input_resting_bg, palette.input_border_hover)
+                }
+                text_input::Status::Active | text_input::Status::Disabled => {
+                    (palette.input_resting_bg, palette.input_border)
+                }
+            };
+            text_input::Style {
+                background: Background::Color(bg),
+                border: Border {
+                    width: 1.0,
+                    color: border_color,
+                    radius: 8.0.into(),
+                },
+                icon: palette.fg_muted,
+                placeholder: palette.placeholder,
+                value: palette.fg,
+                selection: palette.selection_bg,
+            }
+        })
+        .into()
+}
+
+pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let prefix: String = s.chars().take(max_chars - 1).collect();
+        format!("{prefix}…")
+    }
+}
+
+pub fn screen_toolbar<'a>(
+    palette: Palette,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![
+        container(content)
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.bg_elev)),
+                ..container::Style::default()
+            }),
+        h_divider(palette.border),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn section_heading<'a>(palette: Palette, label: &'a str) -> Element<'a, Message> {
+    text(label)
+        .size(15.0)
+        .font(FONT_SEMIBOLD)
+        .color(palette.fg)
+        .into()
+}
+
+pub fn segmented_control<'a, S: Into<std::borrow::Cow<'a, str>>>(
+    palette: Palette,
+    items: Vec<(S, Option<&'static [u8]>, bool, Message)>,
+) -> Element<'a, Message> {
+    let mut row_items = Row::new().spacing(2).align_y(Alignment::Center);
+    for (label, icon_bytes, active, on_press) in items {
+        let fg = if active { palette.fg } else { palette.fg_muted };
+        let mut inner = Row::new().spacing(5).align_y(Alignment::Center);
+        if let Some(bytes) = icon_bytes {
+            inner = inner.push(icons::icon(bytes, 13.0, fg));
+        }
+        inner = inner.push(
+            text(label.into())
+                .size(12.5)
+                .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                .color(fg)
+                .wrapping(text::Wrapping::None),
+        );
+        let seg = button(
+            container(inner)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(28.0))
+        .padding([0, 11])
+        .on_press(on_press)
+        .style(move |_, status| {
+            let bg = if active {
+                palette.bg_elev
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                shadow: if active {
+                    palette.shadow_card()
+                } else {
+                    Shadow::default()
+                },
+                ..button::Style::default()
+            }
+        });
+        row_items = row_items.push(seg);
+    }
+
+    container(row_items)
+        .padding(3)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_input)),
+            border: Border {
+                width: 1.0,
+                color: palette.border,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+pub fn toggle_row<'a>(
+    palette: Palette,
+    label: &'a str,
+    hint: Option<&'a str>,
+    checked: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    let mut left_col = Column::new()
+        .spacing(2)
+        .width(Length::Fill)
+        .push(text(label).size(13.5).font(FONT_MEDIUM).color(palette.fg));
+    if let Some(hint_str) = hint {
+        left_col = left_col.push(text(hint_str).size(12.0).color(palette.fg_muted));
+    }
+
+    let sw = toggler(checked)
+        .on_toggle(on_toggle)
+        .size(22.0)
+        .style(move |_, status| {
+            let is_toggled = matches!(
+                status,
+                toggler::Status::Active { is_toggled: true }
+                    | toggler::Status::Hovered { is_toggled: true }
+                    | toggler::Status::Disabled { is_toggled: true }
+            );
+            toggler::Style {
+                background: Background::Color(if is_toggled {
+                    palette.primary_blue
+                } else {
+                    palette.toggle_off_bg
+                }),
+                background_border_width: 0.0,
+                background_border_color: Color::TRANSPARENT,
+                foreground: Background::Color(Color::WHITE),
+                foreground_border_width: 0.0,
+                foreground_border_color: Color::TRANSPARENT,
+                text_color: Some(palette.fg),
+                border_radius: Some(12.0.into()),
+                padding_ratio: 0.14,
+            }
+        });
+
+    row![left_col, sw]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+pub fn grid_column_count(available_width: f32, min_col_w: f32, gap: f32) -> usize {
+    if min_col_w <= 0.0 {
+        1
+    } else {
+        (((available_width + gap) / (min_col_w + gap)).floor() as usize).max(1)
+    }
+}
+
+pub fn responsive_grid<'a>(
+    available_width: f32,
+    min_col_w: f32,
+    gap: f32,
+    items: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let cols = grid_column_count(available_width, min_col_w, gap);
+    let mut grid = Column::new().spacing(gap).width(Length::Fill);
+    let mut iter = items.into_iter().peekable();
+    while iter.peek().is_some() {
+        let mut r = Row::new().spacing(gap).width(Length::Fill);
+        for _ in 0..cols {
+            if let Some(item) = iter.next() {
+                r = r.push(container(item).width(Length::FillPortion(1)));
+            } else {
+                r = r.push(container(space::horizontal()).width(Length::FillPortion(1)));
+            }
+        }
+        grid = grid.push(r);
+    }
+    grid.into()
+}
+
+pub fn dialog_shell<'a>(
+    palette: Palette,
+    title: &'a str,
+    width: f32,
+    body: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    on_close: Message,
+) -> Element<'a, Message> {
+    let close_btn = button(centered_icon(
+        icons::CLOSE,
+        18.0,
+        Color::from_rgba(1.0, 1.0, 1.0, 0.8),
+    ))
+    .width(Length::Fixed(30.0))
+    .height(Length::Fixed(30.0))
+    .padding(0)
+    .on_press(on_close.clone())
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    });
+
+    let header = container(
+        row![
+            text(title)
+                .size(17.0)
+                .font(FONT_BOLD)
+                .color(Color::WHITE)
+                .width(Length::Fill),
+            close_btn,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([16, 24])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.dialog_header_bg)),
+        border: Border {
+            width: 0.0,
+            color: Color::TRANSPARENT,
+            radius: iced::border::Radius {
+                top_left: 16.0,
+                top_right: 16.0,
+                bottom_left: 0.0,
+                bottom_right: 0.0,
+            },
+        },
+        ..container::Style::default()
+    });
+
+    let body_wrap = container(body).padding([20, 24]).width(Length::Fill);
+    let footer_wrap = container(
+        row![space::horizontal(), actions]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 24.0,
+        bottom: 20.0,
+        left: 24.0,
+    })
+    .width(Length::Fill);
+
+    let ring_color = if palette.mode == ThemeMode::Dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+    } else {
+        palette.border
+    };
+
+    let card = mouse_area(
+        container(
+            column![
+                header,
+                h_divider(Color::from_rgba(1.0, 1.0, 1.0, 0.1)),
+                body_wrap,
+                footer_wrap,
+            ]
+            .spacing(0),
+        )
+        .max_width(width)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.dialog_bg)),
+            border: Border {
+                width: 1.0,
+                color: ring_color,
+                radius: 16.0.into(),
+            },
+            shadow: palette.shadow_dialog(),
+            ..container::Style::default()
+        }),
+    )
+    .on_press(Message::NoOp);
+
+    mouse_area(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(16)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(on_close)
+    .into()
+}
+
+pub fn context_menu_overlay<'a>(
+    app: &'a GemaApp,
+    palette: Palette,
+    menu_state: &'a ContextMenuState,
+) -> Element<'a, Message> {
+    let menu_w = 212.0;
+    let est_h = (menu_state.items.len() as f32) * 32.0 + 16.0;
+    let left = menu_state
+        .position
+        .x
+        .clamp(8.0, (app.window_width - menu_w - 12.0).max(8.0));
+    let top = menu_state.position.y.clamp(
+        TITLEBAR_HEIGHT + 4.0,
+        (820.0 - est_h).max(TITLEBAR_HEIGHT + 4.0),
+    );
+
+    let mut col = Column::new().spacing(2).width(Length::Fixed(menu_w));
+    for item in &menu_state.items {
+        if item.divider_before {
+            col = col.push(container(h_divider(palette.border)).padding([4, 6]));
+        }
+        let fg = if item.danger {
+            palette.danger
+        } else {
+            palette.fg
+        };
+        let mut r = Row::new().spacing(10).align_y(Alignment::Center);
+        if let Some(bytes) = item.icon {
+            r = r.push(icons::icon(bytes, 14.0, fg));
+        }
+        r = r.push(
+            text(&item.label)
+                .size(13.0)
+                .font(FONT_MEDIUM)
+                .color(fg)
+                .wrapping(text::Wrapping::None),
+        );
+        let danger = item.danger;
+        let row_btn = button(container(r).padding([6, 10]).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(0)
+            .on_press(Message::RunContextMenuItem(item.action.clone()))
+            .style(move |_, status| {
+                let bg = if matches!(status, button::Status::Hovered) {
+                    if danger {
+                        palette.danger_bg
+                    } else {
+                        palette.hover
+                    }
+                } else {
+                    Color::TRANSPARENT
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: fg,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            });
+        col = col.push(row_btn);
+    }
+
+    let menu_box = mouse_area(container(col).padding(6).style(move |_| container::Style {
+        background: Some(Background::Color(palette.dropdown_menu_bg)),
+        border: Border {
+            width: 1.0,
+            color: palette.input_border,
+            radius: 10.0.into(),
+        },
+        shadow: palette.shadow_popover(),
+        ..container::Style::default()
+    }))
+    .on_press(Message::NoOp);
+
+    mouse_area(
+        container(menu_box)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top,
+                left,
+                right: 8.0,
+                bottom: 8.0,
+            }),
+    )
+    .on_press(Message::CloseContextMenu)
+    .into()
+}
+
+pub fn modern_input_with_icon<'a>(
+    icon_bytes: &'static [u8],
+    placeholder: &'a str,
+    value: &'a str,
+    palette: Palette,
+    secure: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let input = text_input(placeholder, value)
+        .secure(secure)
+        .on_input(on_input)
+        .size(13.5)
+        .padding([8, 4])
+        .width(Length::Fill)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: palette.fg_muted,
+            placeholder: palette.placeholder,
+            value: palette.fg,
+            selection: palette.selection_bg,
+        });
+
+    container(
+        row![icons::icon(icon_bytes, 15.0, palette.fg_muted), input,]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(38.0))
+    .padding([0, 12])
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.input_resting_bg)),
+        border: Border {
+            width: 1.0,
+            color: palette.input_border,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+pub fn password_field_with_toggle<'a>(
+    label: &'a str,
+    placeholder: &'a str,
+    value: &'a str,
+    revealed: bool,
+    palette: Palette,
+    on_input: impl Fn(String) -> Message + 'a,
+    on_toggle_reveal: Message,
+) -> Element<'a, Message> {
+    let input = text_input(placeholder, value)
+        .secure(!revealed)
+        .on_input(on_input)
+        .size(13.5)
+        .padding([8, 4])
+        .width(Length::Fill)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: palette.fg_muted,
+            placeholder: palette.placeholder,
+            value: palette.fg,
+            selection: palette.selection_bg,
+        });
+
+    let eye_btn = button(centered_icon(
+        if revealed { icons::EYE_OFF } else { icons::EYE },
+        15.0,
+        palette.fg_muted,
+    ))
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .on_press(on_toggle_reveal)
+    .style(transparent_btn(palette));
+
+    let box_el = container(
+        row![
+            icons::icon(icons::KEY, 15.0, palette.fg_muted),
+            input,
+            eye_btn,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(38.0))
+    .padding([0, 10])
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.input_resting_bg)),
+        border: Border {
+            width: 1.0,
+            color: palette.input_border,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    });
+
+    column![
+        text(label)
+            .size(12.0)
+            .font(FONT_MEDIUM)
+            .color(palette.fg_muted),
+        box_el,
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn view_theme_preview_card<'a>(
+    selected_theme: Option<&'a str>,
+    picker_open: bool,
+    palette: Palette,
+    on_toggle_picker: Message,
+    on_select: impl Fn(Option<String>) -> Message + 'a,
+) -> Element<'a, Message> {
+    let resolved = crate::theme::resolve_terminal_theme(selected_theme, palette.mode);
+    let label = selected_theme.unwrap_or("Inherit / Auto");
+
+    let mini_swatch = |bg: Color, c1: Color, c2: Color, c3: Color| {
+        container(
+            column![
+                container(space::horizontal().width(Length::Fixed(28.0)))
+                    .height(Length::Fixed(3.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(c1)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                container(space::horizontal().width(Length::Fixed(20.0)))
+                    .height(Length::Fixed(3.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(c2)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                container(space::horizontal().width(Length::Fixed(34.0)))
+                    .height(Length::Fixed(3.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(c3)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fixed(52.0))
+        .height(Length::Fixed(32.0))
+        .padding([6, 8])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                radius: 6.0.into(),
+            },
+            ..container::Style::default()
+        })
+    };
+
+    let trigger = button(
+        container(
+            row![
+                mini_swatch(
+                    resolved.background,
+                    resolved.ansi[4],
+                    resolved.ansi[2],
+                    resolved.foreground,
+                ),
+                column![
+                    text(label).size(13.0).font(FONT_SEMIBOLD).color(palette.fg),
+                    text(resolved.name).size(11.5).color(palette.fg_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                icons::icon(
+                    if picker_open {
+                        icons::CHEVRON_UP
+                    } else {
+                        icons::CHEVRON_DOWN
+                    },
+                    14.0,
+                    palette.fg_muted,
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(0)
+    .on_press(on_toggle_picker)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                palette.input_resting_bg
+            },
+        )),
+        border: Border {
+            width: 1.0,
+            color: if picker_open {
+                palette.accent
+            } else {
+                palette.input_border
+            },
+            radius: 10.0.into(),
+        },
+        ..button::Style::default()
+    });
+
+    if !picker_open {
+        return trigger.into();
+    }
+
+    let mut list_col = Column::new().spacing(4).width(Length::Fill);
+    let auto_active = selected_theme.is_none();
+    list_col = list_col.push(
+        button(
+            container(
+                row![
+                    text("Auto / Inherit")
+                        .size(12.5)
+                        .font(if auto_active {
+                            FONT_SEMIBOLD
+                        } else {
+                            FONT_MEDIUM
+                        })
+                        .color(palette.fg)
+                        .width(Length::Fill),
+                    if auto_active {
+                        Element::from(icons::icon(icons::CHECK, 13.0, palette.accent))
+                    } else {
+                        Element::from(space::horizontal())
+                    }
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 8])
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(on_select(None))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(if auto_active {
+                palette.selected
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                Color::TRANSPARENT
+            })),
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }),
+    );
+
+    for t in crate::theme::TERMINAL_THEMES {
+        let active = selected_theme == Some(t.name) || selected_theme == Some(t.id);
+        let msg = on_select(Some(t.name.to_string()));
+        list_col = list_col.push(
+            button(
+                container(
+                    row![
+                        container(space::horizontal())
+                            .width(Length::Fixed(18.0))
+                            .height(Length::Fixed(18.0))
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(t.background)),
+                                border: Border {
+                                    width: 1.0,
+                                    color: t.ansi[4],
+                                    radius: 4.0.into(),
+                                },
+                                ..container::Style::default()
+                            }),
+                        text(t.name)
+                            .size(12.5)
+                            .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                            .color(palette.fg)
+                            .width(Length::Fill),
+                        if active {
+                            Element::from(icons::icon(icons::CHECK, 13.0, palette.accent))
+                        } else {
+                            Element::from(space::horizontal())
+                        }
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(0)
+            .on_press(msg)
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if active {
+                    palette.selected
+                } else if matches!(status, button::Status::Hovered) {
+                    palette.hover
+                } else {
+                    Color::TRANSPARENT
+                })),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }),
+        );
+    }
+
+    column![
+        trigger,
+        container(scrollable(list_col).width(Length::Fill))
+            .max_height(180.0)
+            .padding(6)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.dropdown_menu_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: palette.input_border,
+                    radius: 10.0.into(),
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_column_count;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn responsive_grid_calculates_columns_like_css_auto_fill() {
+        assert_eq!(grid_column_count(1020.0, 230.0, 12.0), 4);
+        assert_eq!(grid_column_count(760.0, 230.0, 12.0), 3);
+        assert_eq!(grid_column_count(500.0, 230.0, 12.0), 2);
+        assert_eq!(grid_column_count(220.0, 230.0, 12.0), 1);
+    }
+
+    /// Scans characters starting right after an opening `(` at byte offset `open_paren + 1`
+    /// and returns the byte index of the matching `)`, skipping comments and string literals.
+    fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = open_paren;
+        let n = bytes.len();
+        while i < n {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'"' {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_chain_end(bytes: &[u8], after_paren: usize) -> usize {
+        let mut depth = 0usize;
+        let mut i = after_paren;
+        let n = bytes.len();
+        while i < n {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'"' {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        return i;
+                    }
+                    depth -= 1;
+                }
+                b';' | b',' if depth == 0 => return i,
+                _ => {}
+            }
+            i += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn fixed_height_buttons_always_vertically_center_content() {
+        let views_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut violations = Vec::new();
+        let mut entries: Vec<_> = fs::read_dir(&views_dir)
+            .expect("read src/views")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let full_src = fs::read_to_string(&path).expect("read view file");
+            let code = match full_src.find("#[cfg(test)]") {
+                Some(idx) => &full_src[..idx],
+                None => full_src.as_str(),
+            };
+            let bytes = code.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"button(") {
+                    let prev_ok = i == 0 || {
+                        let p = bytes[i - 1];
+                        !(p.is_ascii_alphanumeric() || p == b'_' || p == b'.')
+                    };
+                    if prev_ok {
+                        let open = i + "button".len();
+                        if let Some(close) = find_matching_paren(bytes, open) {
+                            let arg = code[open + 1..close].trim();
+                            let chain_end = find_chain_end(bytes, close + 1);
+                            let chain = &code[close + 1..chain_end];
+                            let line = code[..i].bytes().filter(|&b| b == b'\n').count() + 1;
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("unknown");
+
+                            if chain.contains(".height(") {
+                                let outer_container_centered = if arg.starts_with("container(") {
+                                    let c_open = "container".len();
+                                    find_matching_paren(arg.as_bytes(), c_open).is_some_and(
+                                        |c_close| {
+                                            let outer = &arg[c_close + 1..];
+                                            outer.contains(".center_y(Length::Fill)")
+                                                || outer.contains(".center(Length::Fill)")
+                                                || (outer.contains(".height(Length::Fill)")
+                                                    && outer
+                                                        .contains(".align_y(Alignment::Center)"))
+                                        },
+                                    )
+                                } else {
+                                    false
+                                };
+                                let ok = arg.starts_with("centered_icon(")
+                                    || arg.starts_with("centered_y(")
+                                    || outer_container_centered;
+                                if !ok {
+                                    violations.push(format!(
+                                        "{fname}:{line}: button with .height(...) does not vertically center child"
+                                    ));
+                                }
+                            }
+
+                            if chain.contains(".width(Length::Fixed(")
+                                && (arg.starts_with("icons::icon(") || arg.starts_with("text("))
+                            {
+                                violations.push(format!(
+                                    "{fname}:{line}: fixed-width button places bare icon/text without centering wrapper"
+                                ));
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Misaligned button layout(s) found:\n{}",
+            violations.join("\n")
+        );
+    }
+}

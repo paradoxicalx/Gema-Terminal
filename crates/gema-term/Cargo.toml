@@ -1,0 +1,10 @@
+[package]
+name = "gema-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+gema-core.workspace = true
+regex.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "gema-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gema-ai.workspace = true
+gema-core.workspace = true
+gema-crypto.workspace = true
+gema-protocols.workspace = true
+gema-sftp.workspace = true
+gema-ssh.workspace = true
+gema-storage.workspace = true
+gema-sync.workspace = true
+gema-term.workspace = true
+iced.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

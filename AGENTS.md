@@ -1,0 +1,70 @@
+# AGENTS.md — Gema Terminal
+
+Entry point for any AI agent working in this repository.
+Read this file before making changes.
+
+## 1. Project Overview
+
+**Gema** is a cross-platform, **Full Native Rust** desktop SSH and multi-protocol terminal client. It is the native Rust successor to **Lintas** (`/home/dhedhy/Project/Lintas-Terminal`), preserving Lintas's Termius-inspired layout, ergonomic workflow, data compatibility (`.lintas.json`, Go Team Sync wire protocol), and strict security guarantees without Electron/Chromium overhead.
+
+- **Owner Communication Language:** Indonesian (always reply to the product owner in Indonesian).
+- **Repository Language:** English for all code, comments, commit messages, UI strings, and technical documentation.
+
+### Current Status (Phases 0–6 Done)
+
+| Phase | Scope | State |
+| --- | --- | --- |
+| **0** Architecture Spike & Bootstrap | Cargo workspace, headless core (`gema-core`, `gema-term`, `gema-protocols`, `gema-ssh`), **Iced `0.14.0` (`wgpu`) + `alacritty_terminal 0.26.0`** spike (`gema-spike-iced`) | **Done** |
+| **1** Foundation & Core SSH / Local Terminal | Vault UI, Hosts/Groups, Keychain, Known Hosts, Tabbed SSH/PTY, Settings, `.lintas.json` & `~/.ssh` Import/Export | **Done** |
+| **2** Productivity | Dual-pane SFTP & editor, Split Panes, Snippets (`{{var}}`), Port Forwarding (`-L`/`-R`/`-D`), ProxyJump, SSH Agent, Themes | **Done** |
+| **3** Additional Protocols & Networking | Mosh, Telnet, Serial Console, HTTP CONNECT & SOCKS5 Proxy, Startup Snippets, Backspace Remapping, FIDO2 Agent Auth | **Done** |
+| **4** Advanced Power Features | `0600` Session Logs, Vault Markdown Notes, Broadcast Input, Command Palette, Autocomplete & History, Server Health Dashboard, Cloud & Ansible Inventory Import | **Done** |
+| **5** Zero-Knowledge E2EE Team Sync | `gema-sync` (X25519 + AES-256-GCM + Vault Switcher + real-time WebSocket revision push) & Linux `.deb` packaging (`packaging/linux/build-deb.sh`) | **Done** |
+| **6** AI Assistant, Autopilot & Hermes Agent | BYOK Multi-provider AI Sidebar, Fail-Closed Classifier, Per-session Bounded Autopilot & Hermes Agent screen | **Done** |
+
+## 2. Commands & Quality Gates
+
+Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.cargo` if running outside the owner's login shell:
+
+| Task | Command |
+| --- | --- |
+| Format check | `cargo fmt --all -- --check` |
+| Lint | `cargo clippy --all-targets -- -D warnings` |
+| Test all workspace crates | `cargo test` |
+| Run Phase 0 Iced spike | `cargo run -p gema-spike-iced` |
+
+### Definition of Done
+
+1. **TDD First:** Write a failing test before implementing behavior or fixing a bug whenever testable.
+2. **Quality Gates:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` all pass.
+3. **Honest Verification:** Never claim a platform, UI flow, or check works unless actually built and verified.
+
+## 3. Non-Negotiable Rules
+
+### 3.1 Read-Only Reference & Intellectual Property
+
+- **NEVER modify `/home/dhedhy/Project/Lintas-Terminal`.** Treat it strictly as a read-only behavioral, data-model, and edge-case reference.
+- **Original Implementation Only:** Never copy code, CSS, icons, logos, images, fonts, or branding from Termius. Only imitate ergonomics, layout, and workflow.
+
+### 3.2 Security & Privacy Invariants
+
+1. **OS Keychain Only (Fail-Closed):** Passwords, private keys, passphrases, AI API keys, and sync bearer tokens must be stored via the OS keychain (`keyring`) and wrapped in `zeroize::Zeroizing` in memory. If the OS keychain is unavailable, prompt at connect time—never fall back to plaintext storage.
+2. **Never Log Secrets:** Redact credentials in `Debug` implementations and never emit secrets or raw terminal payloads in `tracing` logs.
+3. **Strict Host Key Verification:** A known host presenting a key that matches none of its trusted keys is always a **changed key** (red warning, Cancel default). Imports must never silently overwrite trusted keys.
+4. **File & Log Permissions:** Log directories must be `0700` and log files `0600` (including session logs and AI audit logs).
+5. **Safe Local File Access:** Enforce strict path-policy guardrails before reading/writing/opening local paths on behalf of UI or SFTP actions.
+6. **Untrusted Terminal Output & Fail-Closed AI:** Treat remote output as untrusted input; AI command classification must fail closed (`critical` for unknown/unparseable commands).
+7. **Zero Telemetry:** No analytics, crash phone-home, or background network calls unless explicitly configured by the user.
+
+### 3.3 UX & Visual Design Tokens
+
+- **Right Slide-In Drawers:** Standard `380px` width, scrollable body, card-grouped fields, full-width `48px` primary action button (`#1b68ff`).
+- **Left Sidebar:** `216px` width.
+- **Themes:** Never use pure `#000000` or raw `#ffffff` for card/button surfaces together so controls never blend invisibly:
+  - Light: body `#edf1f2`, cards `#ffffff`, border `#e2e8f0`, primary text `#1c2230`, muted `#64748b`.
+  - Dark: body `#131622`, cards `#1b1e2e` / `#232738`, border `#2c3149`, primary text `#ffffff`, muted `#8c96b5`.
+- **Zero Duplicate Paste:** Clipboard shortcuts (`Ctrl+Shift+C`/`V` on Linux/Win, `Cmd+C`/`V` on macOS) must consume key events cleanly.
+
+### 3.4 Git Commit Attribution
+
+- **Owner-Only Attribution:** Every Git commit must record only the repository owner as both author and committer. Never add AI agent `Co-authored-by` trailers, AI tool names, or agent attribution in commit messages or metadata.

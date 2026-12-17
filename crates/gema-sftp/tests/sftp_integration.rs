@@ -1,0 +1,627 @@
+use std::collections::HashMap;
+use std::fs::{self, File as StdFile, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use gema_core::credentials::{ResolvedConnection, ResolvedSecrets};
+use gema_core::domain::{BackspaceMode, KnownHostEntry};
+use gema_core::{HostKeyDecision, TermSize};
+use gema_sftp::{
+    run_transfer, EntryKind, PathPolicyContext, RemoteSftpClient, TransferDirection,
+    TransferProgress, TransferState,
+};
+use gema_ssh::test_server::{SftpSubsystemHook, TestSshServer, TestSshServerConfig};
+use gema_ssh::{
+    BoxFuture, HostKeyPrompt, KbdPrompt, SavedSecretKind, SecretPromptAnswer, SshHopConfig,
+    SshInteractiveConfig, SshPrompter,
+};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+    StatusCode, Version,
+};
+use zeroize::Zeroizing;
+
+struct StaticAcceptPrompter;
+
+impl SshPrompter for StaticAcceptPrompter {
+    fn verify_host_key(&self, _req: HostKeyPrompt) -> BoxFuture<'_, HostKeyDecision> {
+        Box::pin(async { HostKeyDecision::Accept })
+    }
+
+    fn prompt_username(&self, _host: &str) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn prompt_password(
+        &self,
+        _host: &str,
+        _username: &str,
+        _retry: bool,
+    ) -> BoxFuture<'_, Option<SecretPromptAnswer>> {
+        Box::pin(async { None })
+    }
+
+    fn prompt_passphrase(
+        &self,
+        _key_label: &str,
+        _retry: bool,
+    ) -> BoxFuture<'_, Option<SecretPromptAnswer>> {
+        Box::pin(async { None })
+    }
+
+    fn prompt_keyboard_interactive(
+        &self,
+        _name: &str,
+        _instructions: &str,
+        _prompts: Vec<KbdPrompt>,
+    ) -> BoxFuture<'_, Option<Vec<Zeroizing<String>>>> {
+        Box::pin(async { None })
+    }
+
+    fn on_host_key_accepted(&self, _entry: KnownHostEntry) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_secret_saved(
+        &self,
+        _kind: SavedSecretKind,
+        _value: Zeroizing<String>,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn interactive_config(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+) -> SshInteractiveConfig {
+    SshInteractiveConfig {
+        connection: ResolvedConnection {
+            host: host.to_string(),
+            port,
+            username: Some(username.to_string()),
+            identity_id: None,
+            key_id: None,
+            theme: None,
+            host_id: "host-test".to_string(),
+            jump_host_id: None,
+            agent_forwarding: false,
+            startup_snippet_id: None,
+            backspace: BackspaceMode::Default,
+            mosh_enabled: false,
+            telnet_enabled: false,
+            telnet_port: None,
+            telnet_username: None,
+            proxy_type: None,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+        },
+        secrets: ResolvedSecrets {
+            password: Some(Zeroizing::new(password.to_string())),
+            ..Default::default()
+        },
+        known_hosts: Vec::new(),
+        keepalive_seconds: 0,
+        timeout_seconds: 10,
+        term_size: TermSize::default(),
+        channel_capacity: 64,
+        progress_tx: None,
+        agent: None,
+    }
+}
+
+struct TestFsSftpHandler {
+    root: PathBuf,
+    next_id: u64,
+    open_dirs: HashMap<Vec<u8>, Option<Vec<File>>>,
+    open_files: HashMap<Vec<u8>, StdFile>,
+}
+
+impl TestFsSftpHandler {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            next_id: 1,
+            open_dirs: HashMap::new(),
+            open_files: HashMap::new(),
+        }
+    }
+
+    fn resolve(&self, raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
+            return self.root.clone();
+        }
+        let rel = trimmed.trim_start_matches('/');
+        if rel.is_empty() {
+            self.root.clone()
+        } else {
+            let p = Path::new(rel);
+            if p.is_absolute() || trimmed.starts_with(&self.root.to_string_lossy().to_string()) {
+                let root_str = self.root.to_string_lossy();
+                let tail = trimmed
+                    .strip_prefix(root_str.as_ref())
+                    .unwrap_or(rel)
+                    .trim_start_matches('/');
+                if tail.is_empty() {
+                    self.root.clone()
+                } else {
+                    self.root.join(tail)
+                }
+            } else {
+                self.root.join(rel)
+            }
+        }
+    }
+
+    fn to_virtual(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.root) {
+            Ok(rel) => {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if s.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{s}")
+                }
+            }
+            Err(_) => "/".to_string(),
+        }
+    }
+
+    fn attrs_from_meta(meta: &fs::Metadata) -> FileAttributes {
+        let mut attrs = FileAttributes::empty();
+        attrs.size = Some(meta.len());
+        attrs.set_dir(meta.is_dir());
+        attrs.set_regular(meta.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let type_bits = if meta.is_dir() { 0o040000 } else { 0o100000 };
+            attrs.permissions = Some(type_bits | (meta.permissions().mode() & 0o7777));
+        }
+        attrs
+    }
+
+    fn alloc_handle(&mut self, prefix: &str) -> SftpHandle {
+        let id = self.next_id;
+        self.next_id += 1;
+        SftpHandle::from(format!("{prefix}-{id}"))
+    }
+
+    fn ok_status(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_string(),
+            language_tag: "en-US".to_string(),
+        }
+    }
+}
+
+impl russh_sftp::server::Handler for TestFsSftpHandler {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        let virt = self.to_virtual(&resolved);
+        Ok(Name {
+            id,
+            files: vec![File::dummy(virt)],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        let meta = fs::metadata(&resolved).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs_from_meta(&meta),
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        let rd = fs::read_dir(&resolved).map_err(|_| StatusCode::NoSuchFile)?;
+        let mut items = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let attrs = entry
+                .metadata()
+                .map(|m| Self::attrs_from_meta(&m))
+                .unwrap_or_else(|_| FileAttributes::dummy());
+            items.push(File::new(name, attrs));
+        }
+        let handle = self.alloc_handle("dir");
+        self.open_dirs
+            .insert(handle.as_bytes().to_vec(), Some(items));
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let slot = self
+            .open_dirs
+            .get_mut(handle.as_bytes())
+            .ok_or(StatusCode::Failure)?;
+        match slot.take() {
+            Some(files) => Ok(Name { id, files }),
+            None => Err(StatusCode::Eof),
+        }
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let resolved = self.resolve(&filename.to_string());
+        let mut opts = OpenOptions::new();
+        opts.read(pflags.contains(OpenFlags::READ) || !pflags.contains(OpenFlags::WRITE))
+            .write(pflags.contains(OpenFlags::WRITE))
+            .create(pflags.contains(OpenFlags::CREATE))
+            .truncate(pflags.contains(OpenFlags::TRUNCATE));
+        let file = opts.open(&resolved).map_err(|_| StatusCode::Failure)?;
+        let handle = self.alloc_handle("file");
+        self.open_files.insert(handle.as_bytes().to_vec(), file);
+        Ok(Handle { id, handle })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let file = self
+            .open_files
+            .get_mut(handle.as_bytes())
+            .ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        let mut buf = vec![0u8; len as usize];
+        let n = file.read(&mut buf).map_err(|_| StatusCode::Failure)?;
+        if n == 0 {
+            return Err(StatusCode::Eof);
+        }
+        buf.truncate(n);
+        Ok(Data { id, data: buf })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        let file = self
+            .open_files
+            .get_mut(handle.as_bytes())
+            .ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        file.write_all(&data).map_err(|_| StatusCode::Failure)?;
+        Ok(Self::ok_status(id))
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        let key = handle.as_bytes();
+        self.open_dirs.remove(key);
+        self.open_files.remove(key);
+        Ok(Self::ok_status(id))
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        fs::create_dir(&resolved).map_err(|_| StatusCode::Failure)?;
+        Ok(Self::ok_status(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        fs::remove_dir(&resolved).map_err(|_| StatusCode::Failure)?;
+        Ok(Self::ok_status(id))
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        let resolved = self.resolve(&filename.to_string());
+        fs::remove_file(&resolved).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Self::ok_status(id))
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: SftpString,
+        newpath: SftpString,
+    ) -> Result<Status, Self::Error> {
+        let old = self.resolve(&oldpath.to_string());
+        let new = self.resolve(&newpath.to_string());
+        fs::rename(old, new).map_err(|_| StatusCode::Failure)?;
+        Ok(Self::ok_status(id))
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let resolved = self.resolve(&path.to_string());
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&resolved, fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|_| StatusCode::Failure)?;
+        }
+        let _ = (resolved, attrs);
+        Ok(Self::ok_status(id))
+    }
+}
+
+fn sftp_hook(root: PathBuf) -> SftpSubsystemHook {
+    Arc::new(move |stream| {
+        let handler = TestFsSftpHandler::new(root.clone());
+        tokio::spawn(async move {
+            russh_sftp::server::run(stream, handler).await;
+        });
+    })
+}
+
+#[tokio::test]
+async fn sftp_connect_list_mkdir_rename_chmod_read_write_and_delete_over_ssh() {
+    let remote_root = tempfile::tempdir().expect("remote tempdir");
+    fs::write(remote_root.path().join("hello.txt"), "initial").unwrap();
+
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "sftpuser".into(),
+        password: Some("sftppass".into()),
+        on_sftp_subsystem: Some(sftp_hook(remote_root.path().to_path_buf())),
+        ..Default::default()
+    })
+    .await
+    .expect("start server");
+
+    let prompter: Arc<dyn SshPrompter> = Arc::new(StaticAcceptPrompter);
+    let client = RemoteSftpClient::connect_via_jumps(
+        &[],
+        &interactive_config("127.0.0.1", server.addr().port(), "sftpuser", "sftppass"),
+        &prompter,
+    )
+    .await
+    .expect("connect sftp");
+
+    let (cwd, entries) = client.list_dir("~").await.expect("list home");
+    assert_eq!(cwd, "/");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "hello.txt");
+    assert_eq!(entries[0].kind, EntryKind::File);
+
+    client.mkdir("/sub").await.expect("mkdir /sub");
+    client
+        .write_text("/sub/config.txt", "key=value\n")
+        .await
+        .expect("write text");
+    let loaded = client
+        .read_text("/sub/config.txt", 1024)
+        .await
+        .expect("read text");
+    assert_eq!(loaded, "key=value\n");
+
+    client
+        .chmod("/sub/config.txt", 0o600)
+        .await
+        .expect("chmod 600");
+    client
+        .rename("/sub/config.txt", "/sub/app.conf")
+        .await
+        .expect("rename");
+
+    let (_, sub_entries) = client.list_dir("/sub").await.expect("list /sub");
+    assert_eq!(sub_entries.len(), 1);
+    assert_eq!(sub_entries[0].name, "app.conf");
+    #[cfg(unix)]
+    assert_eq!(sub_entries[0].mode, Some(0o600));
+
+    // Recursive directory delete cleanly removes non-empty `/sub`.
+    client.remove("/sub", true).await.expect("remove /sub");
+    let (_, after) = client.list_dir("/").await.expect("list after delete");
+    assert_eq!(after.len(), 1);
+
+    client.close().await.expect("close sftp");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
+    let remote_root = tempfile::tempdir().expect("remote tempdir");
+    let local_env = tempfile::tempdir().expect("local env");
+    let home = local_env.path().join("home");
+    let user_data = local_env.path().join("appdata");
+    let ssh_dir = home.join(".ssh");
+    let work_dir = home.join("work");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::create_dir_all(&user_data).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(ssh_dir.join("id_ed25519"), "SECRET-KEY").unwrap();
+
+    let payload = vec![b'A'; 200 * 1024];
+    let src_local = work_dir.join("big.bin");
+    fs::write(&src_local, &payload).unwrap();
+
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "sftpuser".into(),
+        password: Some("sftppass".into()),
+        on_sftp_subsystem: Some(sftp_hook(remote_root.path().to_path_buf())),
+        ..Default::default()
+    })
+    .await
+    .expect("start server");
+
+    let prompter: Arc<dyn SshPrompter> = Arc::new(StaticAcceptPrompter);
+    let client = RemoteSftpClient::connect_via_jumps(
+        &[],
+        &interactive_config("127.0.0.1", server.addr().port(), "sftpuser", "sftppass"),
+        &prompter,
+    )
+    .await
+    .expect("connect sftp");
+
+    let ctx = PathPolicyContext::new(&home, &user_data);
+
+    // 1) Upload allowed file and track progress -> Completed
+    let events: Arc<Mutex<Vec<TransferProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let up_res = run_transfer(
+        client.sftp_session(),
+        "tx-up".into(),
+        TransferDirection::Upload,
+        src_local.clone(),
+        "/big.bin".into(),
+        ctx.clone(),
+        cancel,
+        move |p| {
+            events_cb.lock().unwrap().push(p);
+        },
+    )
+    .await;
+    assert_eq!(up_res.state, TransferState::Completed);
+    assert_eq!(up_res.bytes_transferred, payload.len() as u64);
+
+    // 2) Download back cleanly
+    let dst_local = work_dir.join("downloaded.bin");
+    let down_res = run_transfer(
+        client.sftp_session(),
+        "tx-down".into(),
+        TransferDirection::Download,
+        dst_local.clone(),
+        "/big.bin".into(),
+        ctx.clone(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(down_res.state, TransferState::Completed);
+    assert_eq!(fs::read(&dst_local).unwrap().len(), payload.len());
+
+    // 3) Pre-cancelled download removes any partial file and fails closed as Cancelled
+    let cancelled_local = work_dir.join("cancelled.bin");
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    let cancel_res = run_transfer(
+        client.sftp_session(),
+        "tx-cancel".into(),
+        TransferDirection::Download,
+        cancelled_local.clone(),
+        "/big.bin".into(),
+        ctx.clone(),
+        cancel_flag,
+        |_| {},
+    )
+    .await;
+    assert_eq!(cancel_res.state, TransferState::Cancelled);
+    assert!(!cancelled_local.exists());
+
+    // 4) Policy violation: uploading ~/.ssh/id_ed25519 or downloading to ~/.bashrc fails
+    let bad_up = run_transfer(
+        client.sftp_session(),
+        "tx-bad-up".into(),
+        TransferDirection::Upload,
+        ssh_dir.join("id_ed25519"),
+        "/leaked".into(),
+        ctx.clone(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(bad_up.state, TransferState::Failed);
+    assert!(!remote_root.path().join("leaked").exists());
+
+    let bad_down = run_transfer(
+        client.sftp_session(),
+        "tx-bad-down".into(),
+        TransferDirection::Download,
+        home.join(".bashrc"),
+        "/big.bin".into(),
+        ctx,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(bad_down.state, TransferState::Failed);
+
+    client.close().await.expect("close sftp");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sftp_connects_over_proxy_jump_chain() {
+    let remote_root = tempfile::tempdir().expect("remote tempdir");
+    fs::write(remote_root.path().join("jump-ok.txt"), "via-bastion").unwrap();
+
+    let bastion = TestSshServer::start(TestSshServerConfig {
+        username: "jumpuser".into(),
+        password: Some("jumppass".into()),
+        ..Default::default()
+    })
+    .await
+    .expect("start bastion");
+
+    let target = TestSshServer::start(TestSshServerConfig {
+        username: "target".into(),
+        password: Some("tpass".into()),
+        on_sftp_subsystem: Some(sftp_hook(remote_root.path().to_path_buf())),
+        ..Default::default()
+    })
+    .await
+    .expect("start target");
+
+    let prompter: Arc<dyn SshPrompter> = Arc::new(StaticAcceptPrompter);
+    let client = RemoteSftpClient::connect_via_jumps(
+        &[SshHopConfig {
+            interactive: interactive_config(
+                "127.0.0.1",
+                bastion.addr().port(),
+                "jumpuser",
+                "jumppass",
+            ),
+            prompter: Arc::clone(&prompter),
+        }],
+        &interactive_config("127.0.0.1", target.addr().port(), "target", "tpass"),
+        &prompter,
+    )
+    .await
+    .expect("connect sftp via jump");
+
+    let (_, entries) = client.list_dir("/").await.expect("list over jump");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "jump-ok.txt");
+
+    client.close().await.expect("close jump sftp");
+    target.shutdown().await;
+    bastion.shutdown().await;
+}

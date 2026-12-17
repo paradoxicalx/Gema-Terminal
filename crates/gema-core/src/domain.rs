@@ -1,0 +1,828 @@
+//! Persisted Vault domain entities and settings schema matching `Lintas-Terminal`.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub type Id = String;
+
+/// Supported SSH key algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyType {
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    #[serde(rename = "rsa")]
+    Rsa,
+    #[serde(rename = "ecdsa")]
+    Ecdsa,
+    #[serde(rename = "ed25519-sk")]
+    Ed25519Sk,
+    #[serde(rename = "ecdsa-sk")]
+    EcdsaSk,
+}
+
+impl KeyType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::Rsa => "rsa",
+            Self::Ecdsa => "ecdsa",
+            Self::Ed25519Sk => "ed25519-sk",
+            Self::EcdsaSk => "ecdsa-sk",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ed25519" => Some(Self::Ed25519),
+            "rsa" => Some(Self::Rsa),
+            "ecdsa" => Some(Self::Ecdsa),
+            "ed25519-sk" => Some(Self::Ed25519Sk),
+            "ecdsa-sk" => Some(Self::EcdsaSk),
+            _ => None,
+        }
+    }
+}
+
+/// Terminal backspace key behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackspaceMode {
+    #[default]
+    Default,
+    Ascii127,
+    CtrlH,
+}
+
+impl BackspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Ascii127 => "ascii127",
+            Self::CtrlH => "ctrlh",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "ascii127" => Self::Ascii127,
+            "ctrlh" => Self::CtrlH,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// Outbound proxy protocol for SSH connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ProxyType {
+    Http,
+    Socks5,
+}
+
+impl ProxyType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Socks5 => "SOCKS5",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "HTTP" => Some(Self::Http),
+            "SOCKS5" => Some(Self::Socks5),
+            _ => None,
+        }
+    }
+}
+
+/// Update semantics for optional secret fields (`undefined` = keep, `null` = clear, string = set).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum SecretUpdate {
+    #[default]
+    Keep,
+    Clear,
+    Set(Zeroizing<String>),
+}
+
+impl fmt::Debug for SecretUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Clear => f.write_str("Clear"),
+            Self::Set(_) => f.write_str("Set(\"[REDACTED]\")"),
+        }
+    }
+}
+
+impl SecretUpdate {
+    pub fn set(value: impl Into<String>) -> Self {
+        Self::Set(Zeroizing::new(value.into()))
+    }
+}
+
+/// Hierarchical host group with optional inherited connection defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: Id,
+    pub name: String,
+    pub parent_id: Option<Id>,
+    pub default_username: Option<String>,
+    pub default_port: Option<u16>,
+    pub default_identity_id: Option<Id>,
+    pub theme: Option<String>,
+    pub vault_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating a [`Group`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupInput {
+    pub id: Option<Id>,
+    pub name: String,
+    pub parent_id: Option<Id>,
+    pub default_username: Option<String>,
+    pub default_port: Option<u16>,
+    pub default_identity_id: Option<Id>,
+    pub theme: Option<String>,
+    pub vault_id: Option<Id>,
+}
+
+/// Persisted remote host entry (secrets are stored solely in the OS keychain).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Host {
+    pub id: Id,
+    pub label: String,
+    pub address: String,
+    pub port: Option<u16>,
+    pub group_id: Option<Id>,
+    pub tags: Vec<String>,
+    pub os_hint: Option<String>,
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub identity_id: Option<Id>,
+    pub key_id: Option<Id>,
+    pub jump_host_id: Option<Id>,
+    pub theme: Option<String>,
+    pub agent_forwarding: bool,
+    pub startup_snippet_id: Option<Id>,
+    pub backspace: BackspaceMode,
+    pub mosh_enabled: bool,
+    pub telnet_enabled: bool,
+    pub telnet_port: Option<u16>,
+    pub telnet_username: Option<String>,
+    pub has_telnet_password: bool,
+    pub proxy_type: Option<ProxyType>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub proxy_username: Option<String>,
+    pub has_proxy_password: bool,
+    pub favorite: bool,
+    pub vault_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating a [`Host`].
+#[derive(Debug, Clone, Default)]
+pub struct HostInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub address: String,
+    pub port: Option<u16>,
+    pub group_id: Option<Id>,
+    pub tags: Vec<String>,
+    pub os_hint: Option<String>,
+    pub username: Option<String>,
+    pub password: SecretUpdate,
+    pub identity_id: Option<Id>,
+    pub key_id: Option<Id>,
+    pub jump_host_id: Option<Id>,
+    pub theme: Option<String>,
+    pub agent_forwarding: bool,
+    pub startup_snippet_id: Option<Id>,
+    pub backspace: BackspaceMode,
+    pub mosh_enabled: bool,
+    pub telnet_enabled: bool,
+    pub telnet_port: Option<u16>,
+    pub telnet_username: Option<String>,
+    pub telnet_password: SecretUpdate,
+    pub proxy_type: Option<ProxyType>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub proxy_username: Option<String>,
+    pub proxy_password: SecretUpdate,
+    pub favorite: bool,
+    pub vault_id: Option<Id>,
+}
+
+/// Reusable authentication identity (username + optional password + optional SSH key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Identity {
+    pub id: Id,
+    pub label: String,
+    pub username: String,
+    pub has_password: bool,
+    pub key_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating an [`Identity`].
+#[derive(Debug, Clone, Default)]
+pub struct IdentityInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub username: String,
+    pub password: SecretUpdate,
+    pub key_id: Option<Id>,
+}
+
+/// Persisted SSH key metadata (private key PEM & passphrase live only in OS keychain).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    pub id: Id,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub key_type: KeyType,
+    pub public_key: String,
+    pub encrypted: bool,
+    pub has_passphrase: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for saving an imported or generated SSH key.
+#[derive(Clone)]
+pub struct SshKeyInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub key_type: KeyType,
+    pub public_key: String,
+    pub private_key: Zeroizing<String>,
+    pub encrypted: bool,
+    pub passphrase: SecretUpdate,
+}
+
+impl fmt::Debug for SshKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshKeyInput")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("key_type", &self.key_type)
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[REDACTED]")
+            .field("encrypted", &self.encrypted)
+            .field("passphrase", &self.passphrase)
+            .finish()
+    }
+}
+
+/// Trusted remote SSH host-key entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHost {
+    pub id: Id,
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub public_key: String,
+    pub added_at: String,
+}
+
+/// Input payload for inserting or updating a [`KnownHost`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub public_key: String,
+}
+
+/// Reusable command snippet with optional `{{VAR}}` template placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snippet {
+    pub id: Id,
+    pub label: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub vault_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating a [`Snippet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnippetInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub vault_id: Option<Id>,
+}
+
+/// Direction and mode of an SSH port-forwarding tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortForwardType {
+    #[default]
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl PortForwardType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "remote" => Some(Self::Remote),
+            "dynamic" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted SSH port-forwarding rule (`-L`, `-R`, or `-D` SOCKS5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForward {
+    pub id: Id,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub forward_type: PortForwardType,
+    pub host_id: Id,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub auto_start: bool,
+    pub vault_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating a [`PortForward`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForwardInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub forward_type: PortForwardType,
+    pub host_id: Id,
+    pub bind_address: Option<String>,
+    pub bind_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
+    pub auto_start: bool,
+    pub vault_id: Option<Id>,
+}
+
+impl Default for PortForwardInput {
+    fn default() -> Self {
+        Self {
+            id: None,
+            label: String::new(),
+            forward_type: PortForwardType::Local,
+            host_id: String::new(),
+            bind_address: Some("127.0.0.1".to_string()),
+            bind_port: 0,
+            target_host: None,
+            target_port: None,
+            auto_start: false,
+            vault_id: None,
+        }
+    }
+}
+
+/// Live runtime state of a [`PortForward`] rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForwardStatus {
+    pub rule_id: Id,
+    pub active: bool,
+    pub bound_port: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// Persisted Markdown note optionally linked to a host and/or tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub id: Id,
+    pub title: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub vault_id: Option<Id>,
+    pub host_id: Option<Id>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input payload for creating or updating a [`Note`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoteInput {
+    pub id: Option<Id>,
+    pub title: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub vault_id: Option<Id>,
+    pub host_id: Option<Id>,
+}
+
+/// Terminal transport protocol recorded for a [`SessionLog`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionLogType {
+    #[default]
+    Ssh,
+    Local,
+    Telnet,
+    Serial,
+    Mosh,
+}
+
+impl SessionLogType {
+    pub const ALL: [Self; 5] = [
+        Self::Ssh,
+        Self::Local,
+        Self::Telnet,
+        Self::Serial,
+        Self::Mosh,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Local => "local",
+            Self::Telnet => "telnet",
+            Self::Serial => "serial",
+            Self::Mosh => "mosh",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Local => "Local",
+            Self::Telnet => "Telnet",
+            Self::Serial => "Serial",
+            Self::Mosh => "Mosh",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(Self::Ssh),
+            "local" => Some(Self::Local),
+            "telnet" => Some(Self::Telnet),
+            "serial" => Some(Self::Serial),
+            "mosh" => Some(Self::Mosh),
+            _ => None,
+        }
+    }
+}
+
+/// Recorded terminal session transcript metadata stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLog {
+    pub id: Id,
+    pub session_id: String,
+    pub session_type: SessionLogType,
+    pub host_id: Option<Id>,
+    pub host_label: String,
+    pub target_address: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub byte_count: u64,
+    pub file_path: String,
+    pub saved: bool,
+    pub user_email: Option<String>,
+}
+
+/// Input payload for registering a new [`SessionLog`] row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionLogInput {
+    pub id: Option<Id>,
+    pub session_id: String,
+    pub session_type: SessionLogType,
+    pub host_id: Option<Id>,
+    pub host_label: String,
+    pub target_address: String,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub byte_count: u64,
+    pub file_path: String,
+    pub saved: bool,
+    pub user_email: Option<String>,
+}
+
+/// Summary returned after pruning or clearing unsaved [`SessionLog`] records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionLogPruneResult {
+    pub pruned_count: usize,
+    pub freed_bytes: u64,
+}
+
+/// Persisted metadata for an active Zero-Knowledge Team Sync account (bearer token &
+/// X25519 private key remain exclusively in OS Keychain).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamConfig {
+    pub id: String,
+    pub server_url: String,
+    pub user_id: String,
+    pub email: String,
+    pub public_key: String,
+    pub team_id: Option<String>,
+    pub team_name: Option<String>,
+    pub team_role: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Persisted metadata for a shared encrypted Team Vault (`encrypted_key` holds the
+/// X25519-wrapped vault symmetric key JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamVault {
+    pub id: String,
+    pub team_id: String,
+    pub name: String,
+    pub encrypted_key: String,
+    pub role: String,
+    pub key_epoch: u32,
+    pub rotation_required: bool,
+    pub last_version: i64,
+    pub last_sync_at: Option<String>,
+}
+
+/// Deletion tombstone for propagating deleted shared-vault entities on next sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTombstone {
+    pub vault_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub deleted_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStylePref {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostsViewPref {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostsSortPref {
+    #[default]
+    Az,
+    Recent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProvider {
+    #[default]
+    Ollama,
+    Openai,
+    Anthropic,
+    Gemini,
+    Custom,
+}
+
+impl AiProvider {
+    pub const ALL: [Self; 5] = [
+        Self::Ollama,
+        Self::Openai,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama (Local)",
+            Self::Openai => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Google Gemini",
+            Self::Custom => "OpenAI-Compatible (Custom)",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::Openai => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::Custom => "http://127.0.0.1:8080/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Ollama => "llama3.2",
+            Self::Openai => "gpt-4o-mini",
+            Self::Anthropic => "claude-3-5-sonnet-latest",
+            Self::Gemini => "gemini-2.0-flash",
+            Self::Custom => "default",
+        }
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        matches!(self, Self::Openai | Self::Anthropic | Self::Gemini)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiAgentMode {
+    Off,
+    #[default]
+    Readonly,
+    Assisted,
+}
+
+impl AiAgentMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Readonly, Self::Assisted];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Readonly => "readonly",
+            Self::Assisted => "assisted",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Suggestions only)",
+            Self::Readonly => "Read-only (Safe checks)",
+            Self::Assisted => "Assisted (Confirm destructive)",
+        }
+    }
+}
+
+/// Application preferences compatible with `Lintas-Terminal`'s `DEFAULT_SETTINGS`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub theme: ThemePreference,
+    pub terminal_theme: String,
+    pub terminal_font_family: String,
+    pub terminal_font_size: u16,
+    pub terminal_line_height: f32,
+    pub cursor_style: CursorStylePref,
+    pub cursor_blink: bool,
+    pub scrollback: u32,
+    pub copy_on_select: bool,
+    pub bell: bool,
+    pub keepalive_seconds: u32,
+    pub connect_timeout_seconds: u32,
+    pub key_import_dir: String,
+    pub hosts_view: HostsViewPref,
+    pub hosts_sort: HostsSortPref,
+    pub log_sessions: bool,
+    pub log_retention_days: u32,
+    pub max_log_size_mb: u32,
+    pub terminal_autocomplete: bool,
+    pub save_command_history: bool,
+    pub command_history: Vec<String>,
+    pub ai_provider: AiProvider,
+    pub ai_base_url: String,
+    pub ai_model: String,
+    pub ai_temperature: f32,
+    pub ai_system_prompt: String,
+    pub ai_agent_mode: AiAgentMode,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::Auto,
+            terminal_theme: "termius-dark".to_string(),
+            terminal_font_family: "Menlo, Consolas, \"DejaVu Sans Mono\", monospace".to_string(),
+            terminal_font_size: 14,
+            terminal_line_height: 1.2,
+            cursor_style: CursorStylePref::Block,
+            cursor_blink: true,
+            scrollback: 10_000,
+            copy_on_select: false,
+            bell: false,
+            keepalive_seconds: 30,
+            connect_timeout_seconds: 20,
+            key_import_dir: "~/.ssh".to_string(),
+            hosts_view: HostsViewPref::Grid,
+            hosts_sort: HostsSortPref::Az,
+            log_sessions: true,
+            log_retention_days: 30,
+            max_log_size_mb: 10,
+            terminal_autocomplete: true,
+            save_command_history: true,
+            command_history: Vec::new(),
+            ai_provider: AiProvider::Ollama,
+            ai_base_url: AiProvider::Ollama.default_base_url().to_string(),
+            ai_model: AiProvider::Ollama.default_model().to_string(),
+            ai_temperature: 0.4,
+            ai_system_prompt: String::new(),
+            ai_agent_mode: AiAgentMode::Readonly,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_update_debug_never_leaks_plaintext() {
+        let update = SecretUpdate::set("top-secret-pw");
+        let rendered = format!("{update:?}");
+        assert!(!rendered.contains("top-secret-pw"));
+        assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn ssh_key_input_debug_never_leaks_private_key() {
+        let input = SshKeyInput {
+            id: None,
+            label: "work".to_string(),
+            key_type: KeyType::Ed25519,
+            public_key: "ssh-ed25519 AAAA".to_string(),
+            private_key: Zeroizing::new("-----BEGIN OPENSSH PRIVATE KEY-----SECRET".to_string()),
+            encrypted: true,
+            passphrase: SecretUpdate::set("my-passphrase"),
+        };
+        let rendered = format!("{input:?}");
+        assert!(!rendered.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(!rendered.contains("my-passphrase"));
+        assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn settings_defaults_match_lintas_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.theme, ThemePreference::Auto);
+        assert_eq!(s.terminal_theme, "termius-dark");
+        assert_eq!(s.terminal_font_size, 14);
+        assert_eq!(s.scrollback, 10_000);
+        assert_eq!(s.keepalive_seconds, 30);
+        assert_eq!(s.connect_timeout_seconds, 20);
+        assert_eq!(s.hosts_view, HostsViewPref::Grid);
+        assert_eq!(s.hosts_sort, HostsSortPref::Az);
+        assert!(s.terminal_autocomplete);
+        assert!(s.save_command_history);
+        assert!(s.command_history.is_empty());
+        assert_eq!(s.ai_provider, AiProvider::Ollama);
+        assert_eq!(s.ai_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(s.ai_model, "llama3.2");
+        assert_eq!(s.ai_agent_mode, AiAgentMode::Readonly);
+    }
+}
