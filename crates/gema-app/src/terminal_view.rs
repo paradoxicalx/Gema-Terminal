@@ -528,10 +528,10 @@ fn draw_scrollbar(
         - (snapshot.display_offset as f32 / (snapshot.history_size as f32).max(1.0))
             .clamp(0.0, 1.0);
     let y = 4.0 + scroll_frac * (track_h - thumb_h);
-    let thumb_w = 5.0;
-    let x = (bounds_size.width - thumb_w - 2.0).max(0.0);
+    let thumb_w = 4.0;
+    let x = (bounds_size.width - thumb_w - 3.0).max(0.0);
     let mut color = fg_color;
-    color.a = 0.28;
-    let path = Path::rounded_rectangle(Point::new(x, y), Size::new(thumb_w, thumb_h), 2.5.into());
+    color.a = 0.26;
+    let path = Path::rounded_rectangle(Point::new(x, y), Size::new(thumb_w, thumb_h), 2.0.into());
     frame.fill(&path, color);
 }

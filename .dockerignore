@@ -1,0 +1,11 @@
+.git
+.gitignore
+target
+dist
+data
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+packaging/server/.env

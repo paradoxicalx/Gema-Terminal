@@ -2,7 +2,7 @@
 
 use gema_core::domain::{HostsViewPref, Snippet};
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, scrollable, space, text, Column, Row,
+    button, column, container, mouse_area, pick_list, row, space, text, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
@@ -10,9 +10,10 @@ use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, SnippetRunModalState};
 use crate::theme::Palette;
 use crate::views::{
-    dialog_shell, dropdown_menu_style, dropdown_style, ghost_btn, modern_field, responsive_grid,
-    screen_toolbar, search_input_box, section_heading, toolbar_icon_btn, truncate_ellipsis,
-    FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    clipped_col, dialog_shell, dropdown_menu_style, dropdown_style, ghost_btn, modern_field,
+    modern_scrollable, responsive_grid, screen_toolbar, search_input_box, section_heading,
+    toolbar_icon_btn, truncate_ellipsis, truncate_visual_width, FONT_MEDIUM, FONT_SEMIBOLD,
+    SIDEBAR_WIDTH,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,9 +128,12 @@ pub fn view_snippets_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
 
     column![
         toolbar,
-        scrollable(container(content).padding([16, 20]).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill),
+        modern_scrollable(
+            container(content).padding([16, 20]).width(Length::Fill),
+            palette
+        )
+        .width(Length::Fill)
+        .height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -156,16 +160,19 @@ fn view_snippet_card<'a>(
         });
 
     let first_line = snippet.text.lines().next().unwrap_or("").trim();
-    let preview = truncate_ellipsis(first_line, 52);
+    let label_units = if is_list { 90 } else { 34 };
+    let preview_units = if is_list { 110 } else { 32 };
+    let preview = truncate_visual_width(first_line, preview_units);
 
     let mut meta_col = Column::new()
         .spacing(2)
         .width(Length::Fill)
         .push(
-            text(truncate_ellipsis(&snippet.label, 34))
+            text(truncate_visual_width(&snippet.label, label_units))
                 .size(13.5)
                 .font(FONT_SEMIBOLD)
                 .color(palette.fg)
+                .width(Length::Fill)
                 .wrapping(text::Wrapping::None),
         )
         .push(
@@ -173,6 +180,7 @@ fn view_snippet_card<'a>(
                 .size(11.5)
                 .font(Font::MONOSPACE)
                 .color(palette.fg_muted)
+                .width(Length::Fill)
                 .wrapping(text::Wrapping::None),
         );
 
@@ -181,7 +189,7 @@ fn view_snippet_card<'a>(
         for t in snippet.tags.iter().take(3) {
             tag_row = tag_row.push(
                 container(
-                    text(format!("#{t}"))
+                    text(format!("#{}", truncate_ellipsis(t, 12)))
                         .size(10.5)
                         .font(FONT_MEDIUM)
                         .color(palette.accent)
@@ -198,7 +206,12 @@ fn view_snippet_card<'a>(
                 }),
             );
         }
-        meta_col = meta_col.push(container(tag_row).padding([2, 0]));
+        meta_col = meta_col.push(
+            container(tag_row)
+                .padding([2, 0])
+                .width(Length::Fill)
+                .clip(true),
+        );
     }
 
     let play_btn = toolbar_icon_btn(
@@ -226,18 +239,20 @@ fn view_snippet_card<'a>(
         container(
             row![
                 icon_badge,
-                meta_col,
+                clipped_col(meta_col),
                 row![play_btn, copy_btn]
                     .spacing(2)
                     .align_y(Alignment::Center),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding([0, 12])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .clip(true),
     )
     .width(Length::Fill)
     .height(Length::Fixed(height))

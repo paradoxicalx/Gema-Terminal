@@ -28,16 +28,64 @@ impl ThemeMode {
 
     /// Best-effort OS color-scheme detection (`Light` vs `Dark`), defaulting to `Dark`.
     pub fn detect_system() -> Self {
-        if let Ok(gtk) = std::env::var("GTK_THEME") {
-            let lower = gtk.to_ascii_lowercase();
-            if lower.contains(":dark") || lower.contains("-dark") {
+        #[cfg(test)]
+        {
+            Self::Dark
+        }
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let color_scheme = read_gsettings("color-scheme");
+            let gtk_theme = std::env::var("GTK_THEME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| read_gsettings("gtk-theme"));
+            Self::detect_system_from(color_scheme.as_deref(), gtk_theme.as_deref())
+        }
+        #[cfg(all(not(target_os = "linux"), not(test)))]
+        {
+            let gtk_theme = std::env::var("GTK_THEME").ok();
+            Self::detect_system_from(None, gtk_theme.as_deref())
+        }
+    }
+
+    /// Pure helper for resolving OS theme strings without touching process env or external binaries.
+    pub fn detect_system_from(color_scheme: Option<&str>, gtk_theme: Option<&str>) -> Self {
+        if let Some(cs) = color_scheme {
+            let lower = cs.trim().to_ascii_lowercase();
+            if lower.contains("dark") {
                 return Self::Dark;
             }
-            if !lower.is_empty() && (lower.contains("light") || lower == "adwaita") {
+            if lower.contains("light") {
+                return Self::Light;
+            }
+        }
+        if let Some(gtk) = gtk_theme {
+            let lower = gtk.trim().to_ascii_lowercase();
+            if lower.contains(":dark") || lower.contains("-dark") || lower.contains("dark") {
+                return Self::Dark;
+            }
+            if lower.contains("light") {
                 return Self::Light;
             }
         }
         Self::Dark
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn read_gsettings(key: &str) -> Option<String> {
+    let output = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
     }
 }
 
@@ -962,7 +1010,7 @@ pub fn resolve_terminal_theme(
     };
     TERMINAL_THEMES
         .iter()
-        .find(|t| t.id == lookup_id)
+        .find(|t| t.id.eq_ignore_ascii_case(lookup_id) || t.name.eq_ignore_ascii_case(lookup_id))
         .or_else(|| TERMINAL_THEMES.iter().find(|t| t.id == default_id))
         .unwrap_or(&TERMINAL_THEMES[0])
 }
@@ -1145,6 +1193,59 @@ mod tests {
         assert_eq!(
             ThemeMode::from_preference(ThemePreference::Dark),
             ThemeMode::Dark
+        );
+    }
+
+    #[test]
+    fn detect_system_from_prefers_color_scheme_and_dark_default() {
+        assert_eq!(
+            ThemeMode::detect_system_from(Some("'prefer-dark'"), Some("Adwaita")),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(Some("'prefer-dark'"), Some("Yaru-light")),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(Some("'prefer-light'"), Some("Adwaita:dark")),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(Some("'default'"), Some("Adwaita")),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(None, Some("Adwaita")),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(None, Some("Yaru-light")),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::detect_system_from(None, Some("Adwaita:dark")),
+            ThemeMode::Dark
+        );
+        assert_eq!(ThemeMode::detect_system_from(None, None), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn resolve_terminal_theme_matches_display_names_and_ids_even_in_light_mode() {
+        assert_eq!(
+            resolve_terminal_theme(Some("Gema Dark"), ThemeMode::Light).id,
+            "termius-dark"
+        );
+        assert_eq!(
+            resolve_terminal_theme(Some("gema dark"), ThemeMode::Light).id,
+            "termius-dark"
+        );
+        assert_eq!(
+            resolve_terminal_theme(Some("Dracula"), ThemeMode::Light).id,
+            "dracula"
+        );
+        assert_eq!(
+            resolve_terminal_theme(Some("termius-dark"), ThemeMode::Light).id,
+            "termius-dark"
         );
     }
 }

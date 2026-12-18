@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::vault::VaultStore;
 
 const EXPORT_CHECK: &str = "lintas-export-check";
-const NOT_LINTAS_FILE_MSG: &str = "Not a Lintas export file";
+const NOT_LINTAS_FILE_MSG: &str = "Not a valid Gema vault backup file";
 const NEEDS_PASSWORD_MSG: &str = "This file is protected with a password";
 const MAX_SSH_INCLUDE_DEPTH: usize = 5;
 
@@ -379,7 +379,7 @@ pub fn import_lintas_json(
 ) -> Result<ImportReport, GemaError> {
     let doc: LintasImportDoc = serde_json::from_str(text)
         .map_err(|_| GemaError::Validation(NOT_LINTAS_FILE_MSG.into()))?;
-    if doc.format != "lintas" || doc.version != 1 {
+    if (doc.format != "lintas" && doc.format != "gema") || doc.version != 1 {
         return Err(GemaError::Validation(NOT_LINTAS_FILE_MSG.to_string()));
     }
 

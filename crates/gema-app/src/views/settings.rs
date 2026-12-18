@@ -5,9 +5,7 @@ use std::fmt;
 use gema_core::domain::{AiAgentMode, AiProvider, CursorStylePref, ThemePreference};
 use gema_crypto::sync_crypto::public_key_fingerprint;
 use gema_storage::CloudProvider;
-use iced::widget::{
-    button, column, container, rich_text, row, scrollable, space, span, text, Column, Row,
-};
+use iced::widget::{button, column, container, rich_text, row, space, span, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
@@ -15,8 +13,9 @@ use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
 use crate::views::{
-    card_style, field_card_style, ghost_btn, h_divider, modern_dropdown, modern_field, pill_btn,
-    segmented_control, toggle_row, v_divider, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
+    card_style, field_card_style, ghost_btn, h_divider, modern_dropdown, modern_field,
+    modern_input, modern_scrollable, pill_btn, segmented_control, toggle_row, v_divider, FONT_BOLD,
+    FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 240.0;
@@ -99,7 +98,7 @@ pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
                     button(
                         row![
                             icons::icon(icons::ARROW_LEFT, 13.0, palette.fg_muted),
-                            text("Vaults").size(12.0).color(palette.fg_muted),
+                            text("Workspace").size(12.0).color(palette.fg_muted),
                         ]
                         .spacing(4)
                         .align_y(Alignment::Center),
@@ -239,7 +238,7 @@ pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
     .center_x(Length::Fill)
     .padding([32, 48]);
 
-    let body = scrollable(centered_col)
+    let body = modern_scrollable(centered_col, palette)
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -258,6 +257,46 @@ fn section_card<'a>(
         .padding(20)
         .style(card_style(palette))
         .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn path_picker_field<'a>(
+    label: &'a str,
+    required: bool,
+    placeholder: &'a str,
+    value: &'a str,
+    browse_label: &'a str,
+    palette: Palette,
+    on_input: impl Fn(String) -> Message + 'a,
+    on_browse: Message,
+) -> Element<'a, Message> {
+    let mut label_row = Row::new().spacing(3).align_y(Alignment::Center).push(
+        text(label)
+            .size(12.0)
+            .font(FONT_MEDIUM)
+            .color(palette.fg_muted),
+    );
+    if required {
+        label_row = label_row.push(
+            text("*")
+                .size(12.0)
+                .font(FONT_SEMIBOLD)
+                .color(palette.accent),
+        );
+    }
+    column![
+        label_row,
+        row![
+            container(modern_input(placeholder, value, palette, false, on_input))
+                .width(Length::Fill),
+            ghost_btn(Some(icons::FOLDER), browse_label, palette, on_browse),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
 }
 
 fn card_heading<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
@@ -438,11 +477,18 @@ fn view_terminal_palette_card<'a>(
     app: &'a GemaApp,
     palette: Palette,
 ) -> Element<'a, Message> {
+    let auto_selected = app
+        .settings
+        .terminal_theme
+        .trim()
+        .eq_ignore_ascii_case("auto");
+    let resolved_global =
+        resolve_terminal_theme(Some(&app.settings.terminal_theme), app.theme_mode);
     let mut palette_grid = Column::new().spacing(8).width(Length::Fill);
     for chunk in TERMINAL_THEMES.chunks(3) {
         let mut r = Row::new().spacing(8).width(Length::Fill);
         for t in chunk {
-            let active = app.settings.terminal_theme == t.id;
+            let active = !auto_selected && resolved_global.id == t.id;
             let card_btn = button(
                 column![
                     row![
@@ -515,7 +561,6 @@ fn view_terminal_palette_card<'a>(
         palette_grid = palette_grid.push(r);
     }
 
-    let auto_selected = app.settings.terminal_theme == "auto";
     section_card(
         palette,
         column![
@@ -1083,14 +1128,15 @@ fn view_keychain_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
         column![
             card_heading("Security & Encryption", palette),
             status_banner,
-            modern_field(
+            path_picker_field(
                 "Default folder for key import",
                 false,
                 "~/.ssh",
                 &app.data_draft.key_import_dir_input,
+                "Browse…",
                 palette,
-                false,
                 Message::SettingsKeyImportDirInput,
+                Message::BrowseKeyImportDir,
             ),
             text("Directory suggested when browsing for private key files.")
                 .size(12.0)
@@ -1535,18 +1581,19 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
         .spacing(12)
         .push(card_heading("EXPORT DATA", palette))
         .push(
-            text("Save hosts, groups, keys, identities, known hosts and settings to a .lintas.json file (0600).")
+            text("Save hosts, groups, keys, identities, known hosts, and settings to a Gema Vault backup file (.gema.json, 0600).")
                 .size(13.0)
                 .color(palette.fg_muted),
         )
-        .push(modern_field(
+        .push(path_picker_field(
             "Destination file path",
             true,
-            "~/gema-export.lintas.json",
+            "~/gema-backup.gema.json",
             &app.data_draft.export_path,
+            "Browse…",
             palette,
-            false,
             Message::DataExportPath,
+            Message::BrowseDataExportPath,
         ))
         .push(toggle_row(
             palette,
@@ -1580,7 +1627,7 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
 
     export_col = export_col.push(row![pill_btn(
         None,
-        "Export…",
+        "Export Backup",
         palette.primary_blue,
         palette.primary_btn_hover,
         Color::WHITE,
@@ -1594,17 +1641,18 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
         palette,
         column![
             card_heading("IMPORT DATA", palette),
-            text("Merge a .lintas.json export, or read hosts and keys from ~/.ssh/config and ~/.ssh/known_hosts.")
+            text("Restore or merge a Gema Vault backup (.gema.json / .json), or read hosts and keys from ~/.ssh/config and ~/.ssh/known_hosts.")
                 .size(13.0)
                 .color(palette.fg_muted),
-            modern_field(
-                "Source .lintas.json path",
+            path_picker_field(
+                "Backup file path",
                 true,
-                "~/gema-export.lintas.json",
+                "~/gema-backup.gema.json",
                 &app.data_draft.import_path,
+                "Browse…",
                 palette,
-                false,
                 Message::DataImportPath,
+                Message::BrowseDataImportPath,
             ),
             modern_field(
                 "Archive password (optional for plain export)",
@@ -1618,7 +1666,7 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
             row![
                 ghost_btn(
                     None,
-                    "Import…",
+                    "Import Backup",
                     palette,
                     Message::RunImportLintasJson,
                 ),
@@ -1641,14 +1689,15 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
         palette,
         Message::CloudImportProviderChanged,
     );
-    let cloud_path = modern_field(
+    let cloud_path = path_picker_field(
         "Inventory / JSON export file path",
         true,
         app.cloud_import.provider.default_file_hint(),
         &app.cloud_import.file_path,
+        "Browse…",
         palette,
-        false,
         Message::CloudImportPathChanged,
+        Message::BrowseCloudImportPath,
     );
     let mut cloud_col = Column::new()
         .spacing(12)
@@ -2140,11 +2189,7 @@ fn view_sync_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
             }));
         }
 
-        return container(section_card(palette, col))
-            .width(Length::Fill)
-            .max_width(520.0)
-            .center_x(Length::Fill)
-            .into();
+        return section_card(palette, col);
     };
 
     // Connected View: Card 1 — Connection Status

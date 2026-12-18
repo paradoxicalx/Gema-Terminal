@@ -585,9 +585,9 @@ pub struct SyncTombstone {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
-    #[default]
     Auto,
     Light,
+    #[default]
     Dark,
 }
 
@@ -746,7 +746,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemePreference::Auto,
+            theme: ThemePreference::Dark,
             terminal_theme: "termius-dark".to_string(),
             terminal_font_family: "Menlo, Consolas, \"DejaVu Sans Mono\", monospace".to_string(),
             terminal_font_size: 14,
@@ -809,7 +809,8 @@ mod tests {
     #[test]
     fn settings_defaults_match_lintas_defaults() {
         let s = Settings::default();
-        assert_eq!(s.theme, ThemePreference::Auto);
+        assert_eq!(ThemePreference::default(), ThemePreference::Dark);
+        assert_eq!(s.theme, ThemePreference::Dark);
         assert_eq!(s.terminal_theme, "termius-dark");
         assert_eq!(s.terminal_font_size, 14);
         assert_eq!(s.scrollback, 10_000);

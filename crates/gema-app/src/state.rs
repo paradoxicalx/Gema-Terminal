@@ -80,7 +80,7 @@ use iced::widget::operation;
 use iced::widget::pane_grid::{self, Axis};
 use iced::widget::text_editor;
 use iced::widget::Id as WidgetId;
-use iced::{clipboard, event, mouse, window, Point, Subscription, Task, Theme};
+use iced::{clipboard, event, mouse, window, Point, Size, Subscription, Task, Theme};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -379,7 +379,7 @@ impl ImportFormat {
             Self::DigitalOcean => "DigitalOcean",
             Self::Gcp => "Google Cloud",
             Self::Ansible => "Ansible",
-            Self::LintasJson => ".lintas.json",
+            Self::LintasJson => "Gema Vault Backup",
         }
     }
 
@@ -396,7 +396,7 @@ impl ImportFormat {
             Self::DigitalOcean => "DigitalOcean droplets JSON",
             Self::Gcp => "Google Cloud instances list JSON",
             Self::Ansible => "Ansible INI, YAML, or JSON inventory",
-            Self::LintasJson => "Gema / Lintas vault export archive (.lintas.json)",
+            Self::LintasJson => "Gema Vault backup archive (.gema.json / .json)",
         }
     }
 
@@ -1198,21 +1198,151 @@ pub enum SftpModalState {
         side: SftpPaneSide,
         entry: FileEntry,
     },
-    EditFile {
-        side: SftpPaneSide,
-        path: String,
-        filename: String,
-        content: text_editor::Content,
-        original_text: String,
-        is_local: bool,
-        wrap_lines: bool,
-        font_size: f32,
-        show_find: bool,
-        find_query: String,
-        find_match_index: usize,
-        dirty: bool,
-        error: Option<String>,
-    },
+}
+
+pub struct SftpEditorDoc {
+    pub window_id: window::Id,
+    pub side: SftpPaneSide,
+    pub path: String,
+    pub filename: String,
+    pub content: text_editor::Content,
+    pub original_text: String,
+    pub is_local: bool,
+    pub wrap_lines: bool,
+    pub font_size: f32,
+    pub window_width: f32,
+    pub window_height: f32,
+    pub line_count: usize,
+    pub byte_count: usize,
+    pub longest_line_cols: usize,
+    pub cached_find_matches: usize,
+    pub scroll_top_line: usize,
+    pub show_find: bool,
+    pub find_query: String,
+    pub find_match_index: usize,
+    pub dirty: bool,
+    pub status_note: Option<String>,
+    pub error: Option<String>,
+}
+
+impl SftpEditorDoc {
+    pub fn line_height(&self) -> f32 {
+        (self.font_size * 1.45).round()
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        let chrome = 58.0
+            + 36.0
+            + 24.0
+            + if self.show_find { 49.0 } else { 0.0 }
+            + if self.error.is_some() { 28.0 } else { 0.0 }
+            + if !self.wrap_lines { 10.0 } else { 0.0 };
+        ((self.window_height - chrome).max(120.0) / self.line_height())
+            .floor()
+            .max(1.0) as usize
+    }
+
+    pub fn max_scroll_top(&self) -> usize {
+        self.line_count.saturating_sub(self.visible_rows())
+    }
+
+    pub fn clamp_scroll_top(&mut self) {
+        self.scroll_top_line = self.scroll_top_line.min(self.max_scroll_top());
+    }
+
+    pub fn recompute_metrics(&mut self) {
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        let mut max_cols = 0usize;
+        for line in self.content.lines() {
+            count += 1;
+            let text_ref = line.text.as_ref();
+            bytes += text_ref.len();
+            if line.ending != text_editor::LineEnding::None {
+                bytes += match line.ending {
+                    text_editor::LineEnding::CrLf | text_editor::LineEnding::LfCr => 2,
+                    text_editor::LineEnding::Lf | text_editor::LineEnding::Cr => 1,
+                    text_editor::LineEnding::None => 0,
+                };
+            }
+            let mut cols = 0usize;
+            for ch in text_ref.chars() {
+                if ch == '\t' {
+                    cols += 4 - (cols % 4);
+                } else {
+                    cols += 1;
+                }
+            }
+            if cols > max_cols {
+                max_cols = cols;
+            }
+        }
+        self.line_count = count.max(1);
+        self.byte_count = bytes;
+        self.longest_line_cols = max_cols;
+        self.refresh_find_matches();
+        self.clamp_scroll_top();
+    }
+
+    pub fn refresh_find_matches(&mut self) {
+        if !self.show_find || self.find_query.is_empty() {
+            self.cached_find_matches = 0;
+            return;
+        }
+        let needle = self.find_query.to_ascii_lowercase();
+        let mut total = 0usize;
+        for line in self.content.lines() {
+            total += line
+                .text
+                .as_ref()
+                .to_ascii_lowercase()
+                .match_indices(&needle)
+                .count();
+        }
+        self.cached_find_matches = total;
+    }
+
+    pub fn mark_edited(&mut self) {
+        self.recompute_metrics();
+        self.dirty = if self.byte_count != self.original_text.len() {
+            true
+        } else {
+            self.content.text() != self.original_text
+        };
+        self.status_note = None;
+        self.error = None;
+    }
+
+    pub fn sync_cursor_into_viewport(&mut self) {
+        let cur_line = self.content.cursor().position.line;
+        let vis = self.visible_rows();
+        if cur_line < self.scroll_top_line {
+            self.scroll_top_line = cur_line;
+        } else if cur_line >= self.scroll_top_line + vis {
+            self.scroll_top_line = cur_line + 1 - vis;
+        }
+        self.clamp_scroll_top();
+    }
+}
+
+static LAST_CURSOR_POS: Mutex<Option<(window::Id, Point)>> = Mutex::new(None);
+
+fn record_cursor_pos(win_id: window::Id, pos: Point) {
+    if let Ok(mut guard) = LAST_CURSOR_POS.lock() {
+        *guard = Some((win_id, pos));
+    }
+}
+
+fn last_cursor_pos_for(main_win: Option<window::Id>) -> Option<Point> {
+    LAST_CURSOR_POS.lock().ok().and_then(|guard| {
+        guard.and_then(|(win_id, pos)| {
+            if main_win.is_none() || main_win == Some(win_id) {
+                Some(pos)
+            } else {
+                None
+            }
+        })
+    })
 }
 
 pub struct SftpState {
@@ -1342,9 +1472,16 @@ pub struct DataTransferDraft {
     pub max_log_size_input: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativePickerOutcome {
+    Selected(String),
+    Cancelled,
+    Unavailable,
+}
+
 impl DataTransferDraft {
     pub fn from_settings(settings: &Settings) -> Self {
-        let default_export = user_home_dir().join("gema-export.lintas.json");
+        let default_export = user_home_dir().join("gema-backup.gema.json");
         Self {
             export_include_secrets: true,
             export_password: String::new(),
@@ -1899,7 +2036,11 @@ impl SessionTab {
 pub enum Message {
     NoOp,
     WindowResized(f32),
+    WindowResizedFor(window::Id, f32, f32),
     CursorMoved(Point),
+    WindowCursorMoved(window::Id, Point),
+    WindowClosed(window::Id),
+    WindowKeyPressed(window::Id, keyboard::Key, keyboard::Modifiers),
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
@@ -1920,7 +2061,11 @@ pub enum Message {
     SearchChanged(String),
     QuickConnectSubmit,
     SelectGroup(Option<String>),
+    HoverGroupCard(String),
+    LeaveGroupCard(String),
     SelectHostCard(Option<String>),
+    HoverHostCard(String),
+    LeaveHostCard(String),
     OpenHostSftp(String),
     ToggleHostFavorite(String),
     DuplicateHost(String),
@@ -2132,12 +2277,15 @@ pub enum Message {
     // Settings & Data Import/Export
     SetThemePreference(ThemePreference),
     SetTerminalTheme(String),
+    SetActiveTerminalTheme(u64, String),
     SetCursorStyle(CursorStylePref),
     SetCursorBlink(bool),
     SetTerminalLineHeight(f32),
     SetTerminalFontPreset(String),
     SettingsFontFamilyInput(String),
     SettingsKeyImportDirInput(String),
+    BrowseKeyImportDir,
+    KeyImportDirPicked(NativePickerOutcome),
     SetConfirmBeforeQuit(bool),
     SettingsAutopilotMinutes(u64),
     CopySystemInfo,
@@ -2167,6 +2315,12 @@ pub enum Message {
     NotesCancelDelete,
     NotesDelete(String),
     NotesCopyContent,
+    NotesCopyById(String),
+    NotesEditorCopy,
+    NotesEditorCut,
+    NotesEditorPaste,
+    NotesEditorSelectAll,
+    NotesClipboardRead(Option<String>),
     NotesLinkClicked(String),
 
     // Session Logs Viewer & Export
@@ -2194,8 +2348,12 @@ pub enum Message {
     DataExportPassword(String),
     DataExportConfirm(String),
     DataExportPath(String),
+    BrowseDataExportPath,
+    DataExportPathPicked(NativePickerOutcome),
     RunExportLintasJson,
     DataImportPath(String),
+    BrowseDataImportPath,
+    DataImportPathPicked(NativePickerOutcome),
     DataImportPassword(String),
     RunImportLintasJson,
     RunImportSshDir,
@@ -2260,6 +2418,7 @@ pub enum Message {
     SftpNavigateUp(SftpPaneSide),
     SftpRefresh(SftpPaneSide),
     SftpToggleHidden(SftpPaneSide),
+    SftpToggleHiddenAll,
     SftpToggleCompare,
     SftpToggleSort(SftpPaneSide, SftpSortColumn),
     SftpFilterChanged(SftpPaneSide, String),
@@ -2287,14 +2446,19 @@ pub enum Message {
     SftpOpenEditFile(SftpPaneSide, FileEntry),
     SftpModalInputChanged(String),
     SftpToggleChmodBit(u32),
-    SftpEditorAction(text_editor::Action),
-    SftpEditorToggleWrap,
-    SftpEditorToggleFind,
-    SftpEditorFindQuery(String),
-    SftpEditorFindStep(isize),
-    SftpEditorZoom(f32),
-    SftpEditorFormat,
-    SftpEditorRevert,
+    SftpEditorAction(window::Id, text_editor::Action),
+    SftpEditorInsertTab(window::Id),
+    SftpEditorAutoIndentEnter(window::Id),
+    SftpEditorScrollToLine(window::Id, usize),
+    SftpEditorToggleWrap(window::Id),
+    SftpEditorToggleFind(window::Id),
+    SftpEditorFindQuery(window::Id, String),
+    SftpEditorFindStep(window::Id, isize),
+    SftpEditorZoom(window::Id, f32),
+    SftpEditorFormat(window::Id),
+    SftpEditorRevert(window::Id),
+    SftpEditorSave(window::Id),
+    SftpEditorClose(window::Id),
     SftpSubmitModal,
     SftpCancelModal,
 
@@ -2327,6 +2491,9 @@ pub enum Message {
     TestAiConnection,
     AiConnectionTested(Result<String, String>),
     ToggleAiPanel,
+    FocusAiPanel,
+    FocusAiComposer,
+    UnfocusTerminal,
     AiPromptInputChanged(String),
     AiToggleIncludeContext(bool),
     AiSendPrompt,
@@ -2408,6 +2575,8 @@ pub enum Message {
     MetricsTick,
     CloudImportProviderChanged(CloudProvider),
     CloudImportPathChanged(String),
+    BrowseCloudImportPath,
+    CloudImportPathPicked(NativePickerOutcome),
     CloudImportTokenChanged(String),
     CloudImportProjectChanged(String),
     CloudImportZoneChanged(String),
@@ -2430,6 +2599,7 @@ pub struct GemaApp {
     pub vault_switcher_anchor: VaultSwitcherAnchor,
     pub new_team_vault_modal: Option<NewTeamVaultModal>,
     pub context_menu: Option<ContextMenuState>,
+    pub main_window_id: Option<window::Id>,
     pub window_width: f32,
     pub cursor_pos: Point,
     pub team_config: Option<TeamConfig>,
@@ -2464,7 +2634,10 @@ pub struct GemaApp {
     pub hermes_service: HermesService,
     pub settings: Settings,
     pub selected_group_id: Option<String>,
+    pub hovered_group_id: Option<String>,
     pub selected_host_id: Option<String>,
+    pub hovered_host_id: Option<String>,
+    pub terminal_keyboard_focused: bool,
     pub search_query: String,
     pub tag_filter: Option<String>,
     pub tag_filters: HashSet<String>,
@@ -2503,12 +2676,17 @@ pub struct GemaApp {
     pub prompt_queue: VecDeque<PendingPrompt>,
     pub active_snippet_run: Option<SnippetRunModalState>,
     pub sftp: SftpState,
+    pub sftp_editors: Vec<SftpEditorDoc>,
     pub toasts: Vec<Toast>,
     pub sessions: Vec<SessionTab>,
     pub open_log_tabs: Vec<OpenLogTab>,
     next_toast_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
+}
+
+fn unfocus_all_inputs() -> Task<Message> {
+    operation::focus(WidgetId::new("__gema_terminal_focus_sink__"))
 }
 
 impl GemaApp {
@@ -2519,8 +2697,9 @@ impl GemaApp {
         match VaultStore::open(&db_path, secrets) {
             Ok(store) => {
                 let (mut app, init_task) = Self::new_with_store(Arc::new(store));
+                let win_task = app.open_main_window();
                 let hermes_task = app.spawn_hermes_refresh();
-                (app, Task::batch([init_task, hermes_task]))
+                (app, Task::batch([win_task, init_task, hermes_task]))
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to open Vault DB; falling back to ephemeral vault");
@@ -2529,10 +2708,22 @@ impl GemaApp {
                         .expect("in-memory vault should open"),
                 );
                 let (mut app, task) = Self::new_with_store(fallback);
+                let win_task = app.open_main_window();
                 app.set_toast(ToastTone::Danger, format!("Failed to open Vault DB: {err}"));
-                (app, task)
+                (app, Task::batch([win_task, task]))
             }
         }
+    }
+
+    fn open_main_window(&mut self) -> Task<Message> {
+        let (id, task) = window::open(window::Settings {
+            size: Size::new(1280.0, 820.0),
+            min_size: Some(Size::new(760.0, 480.0)),
+            decorations: cfg!(target_os = "macos"),
+            ..window::Settings::default()
+        });
+        self.main_window_id = Some(id);
+        task.discard()
     }
 
     /// Deterministic constructor injected with an explicit [`VaultStore`] (used by tests).
@@ -2558,6 +2749,7 @@ impl GemaApp {
             vault_switcher_anchor: VaultSwitcherAnchor::HostsToolbar,
             new_team_vault_modal: None,
             context_menu: None,
+            main_window_id: None,
             window_width: 1280.0,
             cursor_pos: Point::ORIGIN,
             team_config: None,
@@ -2592,7 +2784,10 @@ impl GemaApp {
             hermes_service: HermesService::default(),
             settings,
             selected_group_id: None,
+            hovered_group_id: None,
             selected_host_id: None,
+            hovered_host_id: None,
+            terminal_keyboard_focused: true,
             search_query: String::new(),
             tag_filter: None,
             tag_filters: HashSet::new(),
@@ -2631,6 +2826,7 @@ impl GemaApp {
             prompt_queue: VecDeque::new(),
             active_snippet_run: None,
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
+            sftp_editors: Vec::new(),
             toasts: Vec::new(),
             sessions: Vec::new(),
             open_log_tabs: Vec::new(),
@@ -2640,6 +2836,17 @@ impl GemaApp {
         };
         app.refresh_vault();
         (app, Task::none())
+    }
+
+    pub fn terminal_receives_keyboard(&self, pane_focused: bool, find_open: bool) -> bool {
+        pane_focused
+            && self.terminal_keyboard_focused
+            && !find_open
+            && !self.command_palette.open
+            && self.active_prompt.is_none()
+            && self.autopilot_dialog.is_none()
+            && self.active_snippet_run.is_none()
+            && self.split_menu.is_none()
     }
 
     pub fn title(&self) -> String {
@@ -2669,10 +2876,44 @@ impl GemaApp {
         }
     }
 
+    pub fn title_for_window(&self, win: window::Id) -> String {
+        if let Some(ed) = self.sftp_editors.iter().find(|e| e.window_id == win) {
+            let dot = if ed.dirty { "● " } else { "" };
+            return format!("{dot}{} — Gema Editor", ed.filename);
+        }
+        self.title()
+    }
+
+    pub fn view_window(&self, win: window::Id) -> iced::Element<'_, Message> {
+        if let Some(ed) = self.sftp_editors.iter().find(|e| e.window_id == win) {
+            return views::sftp::view_sftp_editor_window(
+                ed,
+                crate::theme::Palette::for_mode(self.theme_mode),
+            );
+        }
+        self.view()
+    }
+
+    pub fn theme_for_window(&self, _win: window::Id) -> Theme {
+        self.theme()
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
-        let keys = keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+        let keys = event::listen_with(|ev, _status, win_id| match ev {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 let is_macos = cfg!(target_os = "macos");
+                let primary_mod = if is_macos {
+                    modifiers.logo()
+                } else {
+                    modifiers.control()
+                };
+                let is_editor_shortcut = primary_mod
+                    && !modifiers.alt()
+                    && matches!(
+                        key.as_ref(),
+                        keyboard::Key::Character(c)
+                            if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("f")
+                    );
                 let handled_nav = matches!(
                     key.as_ref(),
                     keyboard::Key::Named(
@@ -2682,23 +2923,36 @@ impl GemaApp {
                             | keyboard::key::Named::Enter
                     )
                 );
-                if is_command_palette_shortcut(&key, modifiers, is_macos)
+                let is_sftp_hidden_shortcut = if is_macos {
+                    modifiers.logo()
+                        && modifiers.shift()
+                        && matches!(key.as_ref(), keyboard::Key::Character(c) if c == ".")
+                } else {
+                    modifiers.control()
+                        && !modifiers.alt()
+                        && !modifiers.shift()
+                        && matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("h"))
+                };
+                if is_editor_shortcut
+                    || is_sftp_hidden_shortcut
+                    || is_command_palette_shortcut(&key, modifiers, is_macos)
                     || is_broadcast_shortcut(&key, modifiers, is_macos)
                     || handled_nav
                 {
-                    Some(Message::GlobalKeyPressed(key, modifiers))
+                    Some(Message::WindowKeyPressed(win_id, key, modifiers))
                 } else {
                     None
                 }
             }
             _ => None,
         });
-        let ui_events = event::listen_with(|ev, _status, _id| match ev {
+        let ui_events = event::listen_with(|ev, _status, win_id| match ev {
             iced::Event::Window(window::Event::Resized(size)) => {
-                Some(Message::WindowResized(size.width))
+                Some(Message::WindowResizedFor(win_id, size.width, size.height))
             }
             iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                Some(Message::CursorMoved(position))
+                record_cursor_pos(win_id, position);
+                None
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 Some(Message::GlobalMouseUp)
@@ -2707,9 +2961,18 @@ impl GemaApp {
         });
         let mut subs = vec![
             self.bridge.subscription().map(Message::Bridge),
+            window::close_events().map(Message::WindowClosed),
             keys,
             ui_events,
         ];
+        if self.ai_panel_resizing {
+            subs.push(event::listen_with(|ev, _status, win_id| match ev {
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::WindowCursorMoved(win_id, position))
+                }
+                _ => None,
+            }));
+        }
         if self.settings.cursor_blink && matches!(self.active_tab, ActiveTab::Session(_)) {
             subs.push(
                 iced::time::every(Duration::from_millis(530)).map(|_| Message::CursorBlinkTick),
@@ -2795,6 +3058,24 @@ impl GemaApp {
                 self.selected_group_id = None;
             }
         }
+        if let Some(ref gid) = self.hovered_group_id {
+            if !self
+                .groups
+                .iter()
+                .any(|g| &g.id == gid && g.vault_id == self.active_vault_id)
+            {
+                self.hovered_group_id = None;
+            }
+        }
+        if let Some(ref hid) = self.hovered_host_id {
+            if !self
+                .hosts
+                .iter()
+                .any(|h| &h.id == hid && h.vault_id == self.active_vault_id)
+            {
+                self.hovered_host_id = None;
+            }
+        }
         if let Some(ref nid) = self.notes_ui.selected_id {
             if !self
                 .notes
@@ -2830,6 +3111,15 @@ impl GemaApp {
             Message::WindowResized(width) => {
                 self.window_width = width.max(480.0);
             }
+            Message::WindowResizedFor(win_id, width, height) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.window_width = width.max(560.0);
+                    ed.window_height = height.max(380.0);
+                    ed.clamp_scroll_top();
+                } else if self.main_window_id.is_none() || self.main_window_id == Some(win_id) {
+                    self.window_width = width.max(480.0);
+                }
+            }
             Message::CursorMoved(pos) => {
                 self.cursor_pos = pos;
                 if self.ai_panel_resizing {
@@ -2837,15 +3127,90 @@ impl GemaApp {
                         .clamp(320.0, (self.window_width * 0.8).max(360.0));
                 }
             }
+            Message::WindowCursorMoved(win_id, pos) => {
+                if self.main_window_id.is_none() || self.main_window_id == Some(win_id) {
+                    self.cursor_pos = pos;
+                    if self.ai_panel_resizing {
+                        self.ai_panel_width = (self.window_width - pos.x)
+                            .clamp(320.0, (self.window_width * 0.8).max(360.0));
+                    }
+                }
+            }
+            Message::WindowClosed(closed_id) => {
+                if self.main_window_id == Some(closed_id) {
+                    return iced::exit();
+                }
+                self.sftp_editors.retain(|e| e.window_id != closed_id);
+            }
+            Message::WindowKeyPressed(win_id, key, modifiers) => {
+                if self.sftp_editors.iter().any(|e| e.window_id == win_id) {
+                    let is_macos = cfg!(target_os = "macos");
+                    let primary_mod = if is_macos {
+                        modifiers.logo()
+                    } else {
+                        modifiers.control()
+                    };
+                    if primary_mod && !modifiers.alt() {
+                        if let keyboard::Key::Character(c) = key.as_ref() {
+                            if c.eq_ignore_ascii_case("s") {
+                                return self.update(Message::SftpEditorSave(win_id));
+                            }
+                            if c.eq_ignore_ascii_case("f") {
+                                return self.update(Message::SftpEditorToggleFind(win_id));
+                            }
+                        }
+                    }
+                    if matches!(
+                        key.as_ref(),
+                        keyboard::Key::Named(keyboard::key::Named::Escape)
+                    ) {
+                        if let Some(ed) =
+                            self.sftp_editors.iter_mut().find(|e| e.window_id == win_id)
+                        {
+                            if ed.show_find {
+                                ed.show_find = false;
+                                ed.find_query.clear();
+                                ed.find_match_index = 0;
+                                ed.cached_find_matches = 0;
+                                ed.clamp_scroll_top();
+                            }
+                        }
+                    }
+                    return Task::none();
+                }
+                return self.handle_global_key(key, modifiers);
+            }
             Message::GlobalMouseUp => {
                 self.ai_panel_resizing = false;
             }
-            Message::DragWindow => return window::latest().and_then(window::drag),
-            Message::MinimizeWindow => {
-                return window::latest().and_then(|id| window::minimize(id, true));
+            Message::DragWindow => {
+                return if let Some(id) = self.main_window_id {
+                    window::drag(id)
+                } else {
+                    window::oldest().and_then(window::drag)
+                };
             }
-            Message::MaximizeWindow => return window::latest().and_then(window::toggle_maximize),
-            Message::CloseWindow => return window::latest().and_then(window::close),
+            Message::MinimizeWindow => {
+                return if let Some(id) = self.main_window_id {
+                    window::minimize(id, true)
+                } else {
+                    window::oldest().and_then(|id| window::minimize(id, true))
+                };
+            }
+            Message::MaximizeWindow => {
+                return if let Some(id) = self.main_window_id {
+                    window::toggle_maximize(id)
+                } else {
+                    window::oldest().and_then(window::toggle_maximize)
+                };
+            }
+            Message::CloseWindow => {
+                return if let Some(id) = self.main_window_id {
+                    window::close(id)
+                } else {
+                    window::oldest().and_then(window::close)
+                };
+            }
             Message::DismissToast => {
                 if !self.toasts.is_empty() {
                     self.toasts.remove(0);
@@ -2861,7 +3226,7 @@ impl GemaApp {
                 self.pf_new_menu_open = false;
                 self.pf_sort_menu_open = false;
                 self.context_menu = Some(ContextMenuState {
-                    position: self.cursor_pos,
+                    position: last_cursor_pos_for(self.main_window_id).unwrap_or(self.cursor_pos),
                     items,
                 });
             }
@@ -2875,6 +3240,12 @@ impl GemaApp {
 
             Message::ActivateTab(tab) => {
                 self.active_tab = tab;
+                self.hovered_host_id = None;
+                self.hovered_group_id = None;
+                if matches!(tab, ActiveTab::Session(_)) {
+                    self.terminal_keyboard_focused = true;
+                    return unfocus_all_inputs();
+                }
                 if let ActiveTab::Log(tab_id) = tab {
                     if let Some(log_id) = self
                         .open_log_tabs
@@ -2904,6 +3275,8 @@ impl GemaApp {
             }
             Message::SelectSection(section) => {
                 self.active_section = section;
+                self.hovered_host_id = None;
+                self.hovered_group_id = None;
                 self.drawer = None;
                 self.drawer_confirm_delete = false;
                 self.vault_switcher_open = false;
@@ -2943,8 +3316,26 @@ impl GemaApp {
             Message::SearchChanged(q) => self.search_query = q,
             Message::SelectGroup(group_id) => {
                 self.selected_group_id = group_id;
+                self.hovered_host_id = None;
+                self.hovered_group_id = None;
                 self.tag_popover_open = false;
                 self.new_host_menu_open = false;
+            }
+            Message::HoverGroupCard(group_id) => {
+                self.hovered_group_id = Some(group_id);
+            }
+            Message::LeaveGroupCard(group_id) => {
+                if self.hovered_group_id.as_deref() == Some(group_id.as_str()) {
+                    self.hovered_group_id = None;
+                }
+            }
+            Message::HoverHostCard(host_id) => {
+                self.hovered_host_id = Some(host_id);
+            }
+            Message::LeaveHostCard(host_id) => {
+                if self.hovered_host_id.as_deref() == Some(host_id.as_str()) {
+                    self.hovered_host_id = None;
+                }
             }
             Message::SelectHostCard(host_id) => {
                 self.selected_host_id = host_id.clone();
@@ -2968,7 +3359,8 @@ impl GemaApp {
                         false,
                     );
                 }
-                self.handle_sftp_message(Message::SftpConnectHost(SftpPaneSide::Right, host_id));
+                return self
+                    .handle_sftp_message(Message::SftpConnectHost(SftpPaneSide::Right, host_id));
             }
             Message::ToggleHostFavorite(host_id) => {
                 self.toggle_host_favorite(&host_id);
@@ -3432,12 +3824,15 @@ impl GemaApp {
 
             Message::SetThemePreference(_)
             | Message::SetTerminalTheme(_)
+            | Message::SetActiveTerminalTheme(_, _)
             | Message::SetCursorStyle(_)
             | Message::SetCursorBlink(_)
             | Message::SetTerminalLineHeight(_)
             | Message::SetTerminalFontPreset(_)
             | Message::SettingsFontFamilyInput(_)
             | Message::SettingsKeyImportDirInput(_)
+            | Message::BrowseKeyImportDir
+            | Message::KeyImportDirPicked(_)
             | Message::SetConfirmBeforeQuit(_)
             | Message::SettingsAutopilotMinutes(_)
             | Message::CopySystemInfo
@@ -3458,8 +3853,12 @@ impl GemaApp {
             | Message::DataExportPassword(_)
             | Message::DataExportConfirm(_)
             | Message::DataExportPath(_)
+            | Message::BrowseDataExportPath
+            | Message::DataExportPathPicked(_)
             | Message::RunExportLintasJson
             | Message::DataImportPath(_)
+            | Message::BrowseDataImportPath
+            | Message::DataImportPathPicked(_)
             | Message::DataImportPassword(_)
             | Message::RunImportLintasJson
             | Message::RunImportSshDir => return self.handle_settings_message(message),
@@ -3478,6 +3877,12 @@ impl GemaApp {
             | Message::NotesCancelDelete
             | Message::NotesDelete(_)
             | Message::NotesCopyContent
+            | Message::NotesCopyById(_)
+            | Message::NotesEditorCopy
+            | Message::NotesEditorCut
+            | Message::NotesEditorPaste
+            | Message::NotesEditorSelectAll
+            | Message::NotesClipboardRead(_)
             | Message::NotesLinkClicked(_) => return self.handle_notes_message(message),
 
             Message::LogsSearchChanged(_)
@@ -3571,6 +3976,7 @@ impl GemaApp {
             | Message::SftpNavigateUp(_)
             | Message::SftpRefresh(_)
             | Message::SftpToggleHidden(_)
+            | Message::SftpToggleHiddenAll
             | Message::SftpToggleCompare
             | Message::SftpToggleSort(_, _)
             | Message::SftpFilterChanged(_, _)
@@ -3598,16 +4004,21 @@ impl GemaApp {
             | Message::SftpOpenEditFile(_, _)
             | Message::SftpModalInputChanged(_)
             | Message::SftpToggleChmodBit(_)
-            | Message::SftpEditorAction(_)
-            | Message::SftpEditorToggleWrap
-            | Message::SftpEditorToggleFind
-            | Message::SftpEditorFindQuery(_)
-            | Message::SftpEditorFindStep(_)
-            | Message::SftpEditorZoom(_)
-            | Message::SftpEditorFormat
-            | Message::SftpEditorRevert
+            | Message::SftpEditorAction(_, _)
+            | Message::SftpEditorInsertTab(_)
+            | Message::SftpEditorAutoIndentEnter(_)
+            | Message::SftpEditorScrollToLine(_, _)
+            | Message::SftpEditorToggleWrap(_)
+            | Message::SftpEditorToggleFind(_)
+            | Message::SftpEditorFindQuery(_, _)
+            | Message::SftpEditorFindStep(_, _)
+            | Message::SftpEditorZoom(_, _)
+            | Message::SftpEditorFormat(_)
+            | Message::SftpEditorRevert(_)
+            | Message::SftpEditorSave(_)
+            | Message::SftpEditorClose(_)
             | Message::SftpSubmitModal
-            | Message::SftpCancelModal => self.handle_sftp_message(message),
+            | Message::SftpCancelModal => return self.handle_sftp_message(message),
 
             Message::GlobalKeyPressed(key, modifiers) => {
                 return self.handle_global_key(key, modifiers);
@@ -3664,11 +4075,21 @@ impl GemaApp {
                 self.apply_settings_update(|s| s.ai_agent_mode = mode);
             }
             Message::AiComposerAction(action) => {
+                self.terminal_keyboard_focused = false;
                 let is_edit = action.is_edit();
                 self.ai_composer_content.perform(action);
                 if is_edit {
                     self.ai_panel.input = self.ai_composer_content.text();
                 }
+            }
+            Message::FocusAiPanel | Message::UnfocusTerminal => {
+                self.terminal_keyboard_focused = false;
+            }
+            Message::FocusAiComposer => {
+                self.terminal_keyboard_focused = false;
+                return operation::focus(WidgetId::new(
+                    crate::views::ai_panel::AI_COMPOSER_WIDGET_ID,
+                ));
             }
             Message::AiProviderChanged(_)
             | Message::AiBaseUrlChanged(_)
@@ -3784,6 +4205,8 @@ impl GemaApp {
             }
             Message::CloudImportProviderChanged(_)
             | Message::CloudImportPathChanged(_)
+            | Message::BrowseCloudImportPath
+            | Message::CloudImportPathPicked(_)
             | Message::CloudImportTokenChanged(_)
             | Message::CloudImportProjectChanged(_)
             | Message::CloudImportZoneChanged(_)
@@ -3831,21 +4254,47 @@ impl GemaApp {
         }
     }
 
-    /// Resolves effective terminal theme preset for a pane (`host.theme` -> `group.theme` -> `settings.terminal_theme`).
-    pub fn resolve_pane_theme(&self, pane: &PaneSession) -> &'static TerminalThemeDef {
+    /// Walks parent groups (cycle-safe) to return the first non-empty group theme override.
+    pub fn resolve_inherited_group_theme(&self, start_group_id: Option<&str>) -> Option<&str> {
+        let mut cursor = start_group_id;
+        for _ in 0..self.groups.len() {
+            let gid = cursor?;
+            let group = self.groups.iter().find(|g| g.id == gid)?;
+            if let Some(theme) = group
+                .theme
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(theme);
+            }
+            cursor = group.parent_id.as_deref();
+        }
+        None
+    }
+
+    /// Resolves raw terminal theme preset string for a pane (`host.theme` -> `group.theme` -> `settings.terminal_theme`).
+    pub fn resolve_pane_raw_theme(&self, pane: &PaneSession) -> Option<&str> {
         let host_id = match &pane.target {
             SessionTarget::SavedHost(id) => Some(id.as_str()),
             _ => None,
         };
         let host = host_id.and_then(|id| self.hosts.iter().find(|h| h.id == id));
-        let group = host
-            .and_then(|h| h.group_id.as_deref())
-            .and_then(|gid| self.groups.iter().find(|g| g.id == gid));
-        let raw = host
-            .and_then(|h| h.theme.as_deref())
-            .or_else(|| group.and_then(|g| g.theme.as_deref()))
-            .or(Some(self.settings.terminal_theme.as_str()));
-        resolve_terminal_theme(raw, self.theme_mode)
+        host.and_then(|h| h.theme.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                host.and_then(|h| self.resolve_inherited_group_theme(h.group_id.as_deref()))
+            })
+            .or_else(|| {
+                let global = self.settings.terminal_theme.trim();
+                (!global.is_empty()).then_some(global)
+            })
+    }
+
+    /// Resolves effective terminal theme preset for a pane (`host.theme` -> `group.theme` -> `settings.terminal_theme`).
+    pub fn resolve_pane_theme(&self, pane: &PaneSession) -> &'static TerminalThemeDef {
+        resolve_terminal_theme(self.resolve_pane_raw_theme(pane), self.theme_mode)
     }
 
     fn handle_host_message(&mut self, message: Message) {
@@ -4598,6 +5047,73 @@ impl GemaApp {
             Message::SetTerminalTheme(id) => {
                 self.apply_settings_update(|s| s.terminal_theme = id);
             }
+            Message::SetActiveTerminalTheme(tab_id, id) => {
+                self.apply_settings_update(|s| s.terminal_theme = id.clone());
+                let host_id = self
+                    .sessions
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.panes.get(t.focused_pane))
+                    .and_then(|p| match &p.target {
+                        SessionTarget::SavedHost(hid) => Some(hid.clone()),
+                        _ => None,
+                    });
+                if let Some(host_id) = host_id {
+                    if let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() {
+                        let desired_host_theme = if let Some(gt) =
+                            self.resolve_inherited_group_theme(host.group_id.as_deref())
+                        {
+                            if id.trim().eq_ignore_ascii_case("auto") {
+                                Some("auto".to_string())
+                            } else if resolve_terminal_theme(Some(gt), self.theme_mode).id
+                                == resolve_terminal_theme(Some(&id), self.theme_mode).id
+                            {
+                                None
+                            } else {
+                                Some(id.clone())
+                            }
+                        } else {
+                            None
+                        };
+                        if host.theme != desired_host_theme {
+                            let input = HostInput {
+                                id: Some(host.id),
+                                label: host.label,
+                                address: host.address,
+                                port: host.port,
+                                group_id: host.group_id,
+                                tags: host.tags,
+                                os_hint: host.os_hint,
+                                username: host.username,
+                                password: SecretUpdate::Keep,
+                                identity_id: host.identity_id,
+                                key_id: host.key_id,
+                                jump_host_id: host.jump_host_id,
+                                theme: desired_host_theme,
+                                agent_forwarding: host.agent_forwarding,
+                                startup_snippet_id: host.startup_snippet_id,
+                                backspace: host.backspace,
+                                mosh_enabled: host.mosh_enabled,
+                                telnet_enabled: host.telnet_enabled,
+                                telnet_port: host.telnet_port,
+                                telnet_username: host.telnet_username,
+                                telnet_password: SecretUpdate::Keep,
+                                proxy_type: host.proxy_type,
+                                proxy_host: host.proxy_host,
+                                proxy_port: host.proxy_port,
+                                proxy_username: host.proxy_username,
+                                proxy_password: SecretUpdate::Keep,
+                                favorite: host.favorite,
+                                vault_id: host.vault_id,
+                            };
+                            match self.store.save_host(input) {
+                                Ok(_) => self.refresh_vault(),
+                                Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
+                            }
+                        }
+                    }
+                }
+            }
             Message::SetCursorStyle(style) => {
                 self.apply_settings_update(|s| s.cursor_style = style);
             }
@@ -4618,6 +5134,20 @@ impl GemaApp {
             }
             Message::SettingsKeyImportDirInput(v) => {
                 self.data_draft.key_import_dir_input = v;
+            }
+            Message::BrowseKeyImportDir => {
+                let initial = self.data_draft.key_import_dir_input.clone();
+                return spawn_native_picker(
+                    "Select Default Key Folder",
+                    Some(initial),
+                    NativePickerMode::Directory,
+                    Message::KeyImportDirPicked,
+                );
+            }
+            Message::KeyImportDirPicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, |app, path| {
+                    app.data_draft.key_import_dir_input = path;
+                });
             }
             Message::SetConfirmBeforeQuit(v) => {
                 self.data_draft.confirm_before_quit = v;
@@ -4759,8 +5289,40 @@ impl GemaApp {
             Message::DataExportPassword(v) => self.data_draft.export_password = v,
             Message::DataExportConfirm(v) => self.data_draft.export_confirm = v,
             Message::DataExportPath(v) => self.data_draft.export_path = v,
+            Message::BrowseDataExportPath => {
+                let initial = self.data_draft.export_path.clone();
+                return spawn_native_picker(
+                    "Save Gema Vault Backup",
+                    Some(initial),
+                    NativePickerMode::SaveFile {
+                        filter: Some("Gema Vault Backup (*.gema.json *.json) | *.gema.json *.json"),
+                    },
+                    Message::DataExportPathPicked,
+                );
+            }
+            Message::DataExportPathPicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, |app, path| {
+                    app.data_draft.export_path = path;
+                });
+            }
             Message::RunExportLintasJson => self.export_vault_file(),
             Message::DataImportPath(v) => self.data_draft.import_path = v,
+            Message::BrowseDataImportPath => {
+                let initial = self.data_draft.import_path.clone();
+                return spawn_native_picker(
+                    "Select Vault Backup File",
+                    Some(initial),
+                    NativePickerMode::OpenFile {
+                        filter: Some("Vault Backup (*.gema.json *.json) | *.gema.json *.json"),
+                    },
+                    Message::DataImportPathPicked,
+                );
+            }
+            Message::DataImportPathPicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, |app, path| {
+                    app.data_draft.import_path = path;
+                });
+            }
             Message::DataImportPassword(v) => self.data_draft.import_password = v,
             Message::RunImportLintasJson => self.import_vault_file(),
             Message::RunImportSshDir => self.import_ssh_dir(),
@@ -4879,6 +5441,7 @@ impl GemaApp {
             focused_pane,
         });
         self.active_tab = ActiveTab::Session(tab_id);
+        self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
 
@@ -4924,6 +5487,7 @@ impl GemaApp {
                 focused_pane,
             });
             self.active_tab = ActiveTab::Session(tab_id);
+            self.terminal_keyboard_focused = true;
             self.drawer = None;
             return;
         }
@@ -5001,6 +5565,7 @@ impl GemaApp {
             focused_pane,
         });
         self.active_tab = ActiveTab::Session(tab_id);
+        self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
 
@@ -5110,6 +5675,7 @@ impl GemaApp {
             focused_pane,
         });
         self.active_tab = ActiveTab::Session(tab_id);
+        self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
 
@@ -5143,6 +5709,7 @@ impl GemaApp {
             focused_pane,
         });
         self.active_tab = ActiveTab::Session(tab_id);
+        self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
 
@@ -5313,6 +5880,7 @@ impl GemaApp {
             focused_pane,
         });
         self.active_tab = ActiveTab::Session(tab_id);
+        self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
 
@@ -5409,6 +5977,7 @@ impl GemaApp {
                 self.split_menu = None;
             }
             Message::SplitTargetSearchChanged(q) => {
+                self.terminal_keyboard_focused = false;
                 self.split_menu_search = q;
             }
             Message::SplitWithDuplicate => {
@@ -5432,6 +6001,7 @@ impl GemaApp {
                 }
             }
             Message::DrawerSnippetSearchChanged(q) => {
+                self.terminal_keyboard_focused = false;
                 self.drawer_snippet_search = q;
             }
             Message::DuplicateFocusedSession => {
@@ -5658,6 +6228,7 @@ impl GemaApp {
                 });
             }
             Message::ClosePaneFind(tab_id, pane) => {
+                self.terminal_keyboard_focused = true;
                 self.update_grid_pane(tab_id, pane, |session| {
                     session.find.open = false;
                     session.find.matches.clear();
@@ -5665,8 +6236,10 @@ impl GemaApp {
                     session.find.error = None;
                     session.cache.clear();
                 });
+                return unfocus_all_inputs();
             }
             Message::PaneFindQueryChanged(tab_id, pane, query) => {
+                self.terminal_keyboard_focused = false;
                 self.update_grid_pane(tab_id, pane, |session| {
                     session.find.query = query;
                     recompute_pane_find(session, true);
@@ -6330,11 +6903,13 @@ impl GemaApp {
             }
             TerminalMessage::StartSelection(pane, col, row) => {
                 tab.focused_pane = pane;
+                self.terminal_keyboard_focused = true;
                 if let Some(session) = tab.panes.get_mut(pane) {
                     session.engine.start_selection(col, row);
                     session.snapshot = session.engine.snapshot();
                     session.cache.clear();
                 }
+                return unfocus_all_inputs();
             }
             TerminalMessage::UpdateSelection(pane, col, row) => {
                 if let Some(session) = tab.panes.get_mut(pane) {
@@ -6700,24 +7275,17 @@ impl GemaApp {
                 filename,
                 content,
             } => {
-                let pane = self.sftp.pane_mut(side);
-                if pane.generation == generation {
-                    pane.loading = false;
-                    self.sftp.modal = Some(SftpModalState::EditFile {
-                        side,
-                        path,
-                        filename,
-                        content: text_editor::Content::with_text(&content),
-                        original_text: content,
-                        is_local: false,
-                        wrap_lines: true,
-                        font_size: 13.0,
-                        show_find: false,
-                        find_query: String::new(),
-                        find_match_index: 0,
-                        dirty: false,
-                        error: None,
-                    });
+                let matches_gen = {
+                    let pane = self.sftp.pane_mut(side);
+                    if pane.generation == generation {
+                        pane.loading = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if matches_gen {
+                    return self.open_sftp_editor_window(side, path, filename, content, false);
                 }
             }
             BridgeEvent::SftpError {
@@ -8447,6 +9015,53 @@ impl GemaApp {
                 self.set_toast(ToastTone::Success, "Copied note Markdown to clipboard");
                 return clipboard::write(text);
             }
+            Message::NotesCopyById(id) => {
+                if let Some(note) = self.notes.iter().find(|n| n.id == id) {
+                    let text = note.content.clone();
+                    self.set_toast(ToastTone::Success, "Copied note content");
+                    return clipboard::write(text);
+                }
+            }
+            Message::NotesEditorCopy => {
+                if let Some(sel) = self.notes_ui.editor.selection().filter(|s| !s.is_empty()) {
+                    self.set_toast(ToastTone::Info, "Copied selection");
+                    return clipboard::write(sel);
+                }
+                let text = self.notes_ui.editor.text();
+                if !text.is_empty() {
+                    self.set_toast(ToastTone::Info, "Copied note content");
+                    return clipboard::write(text);
+                }
+            }
+            Message::NotesEditorCut => {
+                if let Some(sel) = self.notes_ui.editor.selection().filter(|s| !s.is_empty()) {
+                    self.notes_ui
+                        .editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    self.notes_ui.sync_preview();
+                    self.notes_ui.is_editing = true;
+                    self.notes_ui.dirty = true;
+                    self.set_toast(ToastTone::Info, "Cut selection");
+                    return clipboard::write(sel);
+                }
+            }
+            Message::NotesEditorPaste => {
+                return clipboard::read().map(Message::NotesClipboardRead);
+            }
+            Message::NotesClipboardRead(Some(text)) => {
+                if !text.is_empty() {
+                    self.notes_ui.editor.perform(text_editor::Action::Edit(
+                        text_editor::Edit::Paste(Arc::new(text)),
+                    ));
+                    self.notes_ui.sync_preview();
+                    self.notes_ui.is_editing = true;
+                    self.notes_ui.dirty = true;
+                }
+            }
+            Message::NotesClipboardRead(None) => {}
+            Message::NotesEditorSelectAll => {
+                self.notes_ui.editor.perform(text_editor::Action::SelectAll);
+            }
             Message::NotesLinkClicked(uri) => {
                 self.set_toast(ToastTone::Success, format!("Copied link: {uri}"));
                 return clipboard::write(uri);
@@ -8759,6 +9374,21 @@ impl GemaApp {
                 self.command_palette.query.clear();
                 self.command_palette.selected_index = 0;
                 return operation::focus(WidgetId::new(COMMAND_PALETTE_INPUT_ID));
+            }
+        }
+        if matches!(self.active_tab, ActiveTab::Sftp) {
+            let is_hidden_toggle = if is_macos {
+                modifiers.logo()
+                    && modifiers.shift()
+                    && matches!(key.as_ref(), keyboard::Key::Character(c) if c == ".")
+            } else {
+                modifiers.control()
+                    && !modifiers.alt()
+                    && !modifiers.shift()
+                    && matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("h"))
+            };
+            if is_hidden_toggle {
+                return self.update(Message::SftpToggleHiddenAll);
             }
         }
         if is_broadcast_shortcut(&key, modifiers, is_macos) {
@@ -9402,7 +10032,13 @@ impl GemaApp {
             PaletteAction::OpenSettings => self.update(Message::ActivateTab(ActiveTab::Settings)),
             PaletteAction::ConnectHost(id) => self.update(Message::OpenHostTerminal(id)),
             PaletteAction::RunSnippet(id) => self.update(Message::RunSnippet(id)),
-            PaletteAction::ApplyTerminalTheme(id) => self.update(Message::SetTerminalTheme(id)),
+            PaletteAction::ApplyTerminalTheme(id) => {
+                if let ActiveTab::Session(tab_id) = self.active_tab {
+                    self.update(Message::SetActiveTerminalTheme(tab_id, id))
+                } else {
+                    self.update(Message::SetTerminalTheme(id))
+                }
+            }
             PaletteAction::OpenNewHostDrawer => self.update(Message::OpenNewHostDrawer),
             PaletteAction::OpenSerialDrawer => self.update(Message::OpenSerialDrawer),
             PaletteAction::OpenNewNote => {
@@ -9792,6 +10428,12 @@ impl GemaApp {
             }
             Message::ToggleAiPanel => {
                 self.ai_panel.open = !self.ai_panel.open;
+                if self.ai_panel.open {
+                    self.terminal_keyboard_focused = false;
+                } else {
+                    self.terminal_keyboard_focused = true;
+                    return unfocus_all_inputs();
+                }
             }
             Message::AiPromptInputChanged(input) => {
                 self.ai_panel.input = input.clone();
@@ -10866,6 +11508,21 @@ impl GemaApp {
                 self.cloud_import.status = None;
             }
             Message::CloudImportPathChanged(val) => self.cloud_import.file_path = val,
+            Message::BrowseCloudImportPath => {
+                let initial = self.cloud_import.file_path.clone();
+                return spawn_native_picker(
+                    "Select Inventory File",
+                    Some(initial),
+                    NativePickerMode::OpenFile { filter: None },
+                    Message::CloudImportPathPicked,
+                );
+            }
+            Message::CloudImportPathPicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, |app, path| {
+                    app.cloud_import.file_path = path;
+                    app.cloud_import.status = None;
+                });
+            }
             Message::CloudImportTokenChanged(val) => self.cloud_import.api_token = val,
             Message::CloudImportProjectChanged(val) => self.cloud_import.gcp_project = val,
             Message::CloudImportZoneChanged(val) => self.cloud_import.gcp_zone = val,
@@ -11145,7 +11802,7 @@ fn parse_required_port(raw: &str, label: &str) -> Result<u16, String> {
 }
 
 impl GemaApp {
-    fn handle_sftp_message(&mut self, message: Message) {
+    fn handle_sftp_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SftpSelectLocal(side) => {
                 self.sftp_close_pane_transport(side);
@@ -11168,7 +11825,7 @@ impl GemaApp {
             }
             Message::SftpConnectHost(side, host_id) => {
                 let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
-                    return;
+                    return Task::none();
                 };
                 match self.build_saved_host_ssh_plan(&host_id, TermSize::default()) {
                     Ok((jumps, config, key_id)) => {
@@ -11362,6 +12019,13 @@ impl GemaApp {
                 pane.actions_menu_open = false;
                 pane.show_hidden = !pane.show_hidden;
             }
+            Message::SftpToggleHiddenAll => {
+                let next = !(self.sftp.left.show_hidden || self.sftp.right.show_hidden);
+                self.sftp.left.show_hidden = next;
+                self.sftp.right.show_hidden = next;
+                self.sftp.left.actions_menu_open = false;
+                self.sftp.right.actions_menu_open = false;
+            }
             Message::SftpToggleCompare => {
                 self.sftp.compare_mode = !self.sftp.compare_mode;
             }
@@ -11406,7 +12070,7 @@ impl GemaApp {
                     if entry.kind == EntryKind::Dir {
                         self.sftp_navigate_to(side, &entry.path);
                     } else if entry.kind == EntryKind::File {
-                        self.sftp_open_edit_file(side, entry);
+                        return self.sftp_open_edit_file(side, entry);
                     }
                 } else {
                     pane.last_click = Some((entry.path, now));
@@ -11419,7 +12083,7 @@ impl GemaApp {
                 if entry.kind == EntryKind::Dir {
                     self.sftp_navigate_to(side, &entry.path);
                 } else if entry.kind == EntryKind::File {
-                    self.sftp_open_edit_file(side, entry);
+                    return self.sftp_open_edit_file(side, entry);
                 }
             }
             Message::SftpStartTransfer(src_side) => {
@@ -11494,7 +12158,7 @@ impl GemaApp {
                 self.sftp.modal = Some(SftpModalState::DeleteConfirm { side, entry });
             }
             Message::SftpOpenEditFile(side, entry) => {
-                self.sftp_open_edit_file(side, entry);
+                return self.sftp_open_edit_file(side, entry);
             }
             Message::SftpModalInputChanged(val) => match &mut self.sftp.modal {
                 Some(SftpModalState::NewFolder { name, error, .. }) => {
@@ -11525,106 +12189,133 @@ impl GemaApp {
                     *error = None;
                 }
             }
-            Message::SftpEditorAction(action) => {
-                if let Some(SftpModalState::EditFile {
-                    content,
-                    original_text,
-                    dirty,
-                    error,
-                    ..
-                }) = &mut self.sftp.modal
-                {
+            Message::SftpEditorAction(win_id, action) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
                     let edited = action.is_edit();
-                    content.perform(action);
+                    let scroll_delta = match &action {
+                        text_editor::Action::Scroll { lines } => Some(*lines),
+                        _ => None,
+                    };
+                    let tracks_cursor = scroll_delta.is_none();
+                    ed.content.perform(action);
                     if edited {
-                        *dirty = content.text() != *original_text;
-                        *error = None;
+                        ed.mark_edited();
+                    }
+                    if let Some(lines) = scroll_delta {
+                        let max_top = ed.max_scroll_top() as isize;
+                        ed.scroll_top_line = (ed.scroll_top_line as isize + lines as isize)
+                            .clamp(0, max_top)
+                            as usize;
+                    } else if tracks_cursor {
+                        ed.sync_cursor_into_viewport();
                     }
                 }
             }
-            Message::SftpEditorToggleWrap => {
-                if let Some(SftpModalState::EditFile { wrap_lines, .. }) = &mut self.sftp.modal {
-                    *wrap_lines = !*wrap_lines;
+            Message::SftpEditorInsertTab(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    let indent =
+                        crate::views::code_highlight::CodeLanguage::from_filename(&ed.filename)
+                            .indent_unit(&ed.filename);
+                    ed.content
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(indent.to_string()),
+                        )));
+                    ed.mark_edited();
+                    ed.sync_cursor_into_viewport();
                 }
             }
-            Message::SftpEditorToggleFind => {
-                if let Some(SftpModalState::EditFile {
-                    show_find,
-                    find_query,
-                    find_match_index,
-                    ..
-                }) = &mut self.sftp.modal
-                {
-                    *show_find = !*show_find;
-                    if !*show_find {
-                        find_query.clear();
-                        *find_match_index = 0;
+            Message::SftpEditorAutoIndentEnter(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    let insertion = compute_auto_indent_newline(&ed.filename, &ed.content);
+                    ed.content
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(insertion),
+                        )));
+                    ed.mark_edited();
+                    ed.sync_cursor_into_viewport();
+                }
+            }
+            Message::SftpEditorScrollToLine(win_id, target_line) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    let clamped = target_line.min(ed.max_scroll_top());
+                    let delta = clamped as i32 - ed.scroll_top_line as i32;
+                    if delta != 0 {
+                        ed.content
+                            .perform(text_editor::Action::Scroll { lines: delta });
+                        ed.scroll_top_line = clamped;
                     }
                 }
             }
-            Message::SftpEditorFindQuery(q) => {
-                if let Some(SftpModalState::EditFile {
-                    find_query,
-                    find_match_index,
-                    ..
-                }) = &mut self.sftp.modal
-                {
-                    *find_query = q;
-                    *find_match_index = 0;
+            Message::SftpEditorToggleWrap(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.wrap_lines = !ed.wrap_lines;
+                    ed.clamp_scroll_top();
                 }
             }
-            Message::SftpEditorFindStep(delta) => {
-                if let Some(SftpModalState::EditFile {
-                    content,
-                    find_query,
-                    find_match_index,
-                    ..
-                }) = &mut self.sftp.modal
-                {
-                    if !find_query.is_empty() {
-                        let hay = content.text().to_ascii_lowercase();
-                        let needle = find_query.to_ascii_lowercase();
-                        let total = hay.match_indices(&needle).count();
-                        if total > 0 {
-                            let idx =
-                                (*find_match_index as isize + delta).rem_euclid(total as isize);
-                            *find_match_index = idx as usize;
-                        }
+            Message::SftpEditorToggleFind(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.show_find = !ed.show_find;
+                    if !ed.show_find {
+                        ed.find_query.clear();
+                        ed.find_match_index = 0;
+                    }
+                    ed.refresh_find_matches();
+                    ed.clamp_scroll_top();
+                }
+            }
+            Message::SftpEditorFindQuery(win_id, q) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.find_query = q;
+                    ed.find_match_index = 0;
+                    ed.refresh_find_matches();
+                }
+            }
+            Message::SftpEditorFindStep(win_id, delta) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    if !ed.find_query.is_empty() && ed.cached_find_matches > 0 {
+                        let total = ed.cached_find_matches;
+                        let idx = (ed.find_match_index as isize + delta).rem_euclid(total as isize);
+                        ed.find_match_index = idx as usize;
                     }
                 }
             }
-            Message::SftpEditorZoom(delta) => {
-                if let Some(SftpModalState::EditFile { font_size, .. }) = &mut self.sftp.modal {
-                    *font_size = (*font_size + delta).clamp(11.0, 18.0);
+            Message::SftpEditorZoom(win_id, delta) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.font_size = (ed.font_size + delta).clamp(11.0, 20.0);
+                    ed.clamp_scroll_top();
                 }
             }
-            Message::SftpEditorFormat => {
-                if let Some(SftpModalState::EditFile {
-                    filename,
-                    content,
-                    original_text,
-                    dirty,
-                    ..
-                }) = &mut self.sftp.modal
-                {
-                    let formatted = pretty_format_editor_content(filename, &content.text());
-                    *content = text_editor::Content::with_text(&formatted);
-                    *dirty = formatted != *original_text;
+            Message::SftpEditorFormat(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    let formatted = pretty_format_editor_content(&ed.filename, &ed.content.text());
+                    ed.content = text_editor::Content::with_text(&formatted);
+                    ed.scroll_top_line = 0;
+                    ed.recompute_metrics();
+                    ed.dirty = formatted != ed.original_text;
+                    ed.status_note = Some(format!(
+                        "Formatted ({})",
+                        crate::views::code_highlight::CodeLanguage::from_filename(&ed.filename)
+                            .display_name()
+                    ));
+                    ed.error = None;
                 }
             }
-            Message::SftpEditorRevert => {
-                if let Some(SftpModalState::EditFile {
-                    content,
-                    original_text,
-                    dirty,
-                    error,
-                    ..
-                }) = &mut self.sftp.modal
-                {
-                    *content = text_editor::Content::with_text(original_text);
-                    *dirty = false;
-                    *error = None;
+            Message::SftpEditorRevert(win_id) => {
+                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                    ed.content = text_editor::Content::with_text(&ed.original_text);
+                    ed.scroll_top_line = 0;
+                    ed.recompute_metrics();
+                    ed.dirty = false;
+                    ed.status_note = Some("Reverted".to_string());
+                    ed.error = None;
                 }
+            }
+            Message::SftpEditorSave(win_id) => {
+                self.save_sftp_editor_window(win_id);
+            }
+            Message::SftpEditorClose(win_id) => {
+                self.sftp_editors.retain(|e| e.window_id != win_id);
+                return window::close(win_id);
             }
             Message::SftpSubmitModal => self.sftp_submit_modal(),
             Message::SftpCancelModal => {
@@ -11632,6 +12323,7 @@ impl GemaApp {
             }
             _ => {}
         }
+        Task::none()
     }
 
     fn sftp_close_pane_transport(&mut self, side: SftpPaneSide) {
@@ -11709,33 +12401,145 @@ impl GemaApp {
         self.sftp_navigate_raw(side, &cur, false);
     }
 
-    fn sftp_open_edit_file(&mut self, side: SftpPaneSide, entry: FileEntry) {
+    fn open_sftp_editor_window(
+        &mut self,
+        side: SftpPaneSide,
+        path: String,
+        filename: String,
+        text: String,
+        is_local: bool,
+    ) -> Task<Message> {
+        if let Some(existing) = self
+            .sftp_editors
+            .iter()
+            .find(|e| e.side == side && e.path == path && e.is_local == is_local)
+        {
+            return window::gain_focus(existing.window_id);
+        }
+        let (window_id, open_task) = window::open(window::Settings {
+            size: Size::new(920.0, 680.0),
+            min_size: Some(Size::new(560.0, 380.0)),
+            decorations: true,
+            resizable: true,
+            ..window::Settings::default()
+        });
+        let mut doc = SftpEditorDoc {
+            window_id,
+            side,
+            path,
+            filename,
+            content: text_editor::Content::with_text(&text),
+            original_text: text,
+            is_local,
+            wrap_lines: true,
+            font_size: 13.5,
+            window_width: 920.0,
+            window_height: 680.0,
+            line_count: 1,
+            byte_count: 0,
+            longest_line_cols: 0,
+            cached_find_matches: 0,
+            scroll_top_line: 0,
+            show_find: false,
+            find_query: String::new(),
+            find_match_index: 0,
+            dirty: false,
+            status_note: None,
+            error: None,
+        };
+        doc.recompute_metrics();
+        self.sftp_editors.push(doc);
+        open_task.discard()
+    }
+
+    fn save_sftp_editor_window(&mut self, win_id: window::Id) {
+        let Some((side, path, filename, is_local, text)) = self
+            .sftp_editors
+            .iter()
+            .find(|e| e.window_id == win_id)
+            .map(|e| {
+                (
+                    e.side,
+                    e.path.clone(),
+                    e.filename.clone(),
+                    e.is_local,
+                    e.content.text(),
+                )
+            })
+        else {
+            return;
+        };
+
+        if is_local {
+            let ctx = self.sftp.policy_ctx();
+            match local_write_text(Path::new(&path), &text, &ctx) {
+                Ok(()) => {
+                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                        ed.original_text = text;
+                        ed.dirty = false;
+                        ed.error = None;
+                        ed.status_note = Some("Saved".to_string());
+                    }
+                    self.sftp_refresh(side);
+                    self.set_toast(ToastTone::Success, format!("Saved '{filename}'"));
+                }
+                Err(err) => {
+                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                        ed.error = Some(err.to_string());
+                    }
+                }
+            }
+        } else {
+            let tx_opt = match self.sftp.pane(side).mode {
+                SftpPaneMode::Remote { .. } => self.sftp.pane(side).cmd_tx.clone(),
+                _ => None,
+            };
+            if let Some(tx) = tx_opt {
+                if tx
+                    .send(SftpCommand::WriteText {
+                        path,
+                        content: text.clone(),
+                    })
+                    .is_ok()
+                {
+                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                        ed.original_text = text;
+                        ed.dirty = false;
+                        ed.error = None;
+                        ed.status_note = Some("Saved to remote".to_string());
+                    }
+                } else if let Some(ed) =
+                    self.sftp_editors.iter_mut().find(|e| e.window_id == win_id)
+                {
+                    ed.error = Some("Failed to send save request to SFTP session".to_string());
+                }
+            } else if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                ed.error = Some("Remote SFTP session is disconnected".to_string());
+            }
+        }
+    }
+
+    fn sftp_open_edit_file(&mut self, side: SftpPaneSide, entry: FileEntry) -> Task<Message> {
         let mode = self.sftp.pane(side).mode.clone();
         match mode {
             SftpPaneMode::Local => {
                 let ctx = self.sftp.policy_ctx();
                 match local_read_text(Path::new(&entry.path), &ctx) {
                     Ok(text) => {
-                        self.sftp.modal = Some(SftpModalState::EditFile {
-                            side,
-                            path: entry.path,
-                            filename: entry.name,
-                            content: text_editor::Content::with_text(&text),
-                            original_text: text,
-                            is_local: true,
-                            wrap_lines: true,
-                            font_size: 13.0,
-                            show_find: false,
-                            find_query: String::new(),
-                            find_match_index: 0,
-                            dirty: false,
-                            error: None,
-                        });
+                        return self
+                            .open_sftp_editor_window(side, entry.path, entry.name, text, true);
                     }
                     Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
                 }
             }
             SftpPaneMode::Remote { .. } => {
+                if let Some(existing) = self
+                    .sftp_editors
+                    .iter()
+                    .find(|e| e.side == side && e.path == entry.path && !e.is_local)
+                {
+                    return window::gain_focus(existing.window_id);
+                }
                 let tx_opt = {
                     let pane = self.sftp.pane_mut(side);
                     pane.loading = true;
@@ -11750,6 +12554,7 @@ impl GemaApp {
             }
             _ => {}
         }
+        Task::none()
     }
 
     fn sftp_start_transfer(&mut self, src_side: SftpPaneSide) {
@@ -11990,60 +12795,6 @@ impl GemaApp {
                 }
                 _ => {}
             },
-            SftpModalState::EditFile {
-                side,
-                path,
-                filename,
-                content,
-                original_text,
-                is_local,
-                wrap_lines,
-                font_size,
-                show_find,
-                find_query,
-                find_match_index,
-                dirty: _,
-                error: _,
-            } => {
-                let text = content.text();
-                match self.sftp.pane(side).mode {
-                    SftpPaneMode::Local => {
-                        let ctx = self.sftp.policy_ctx();
-                        match local_write_text(Path::new(&path), &text, &ctx) {
-                            Ok(()) => {
-                                self.sftp_refresh(side);
-                                self.set_toast(ToastTone::Success, format!("Saved '{filename}'"));
-                            }
-                            Err(err) => {
-                                self.sftp.modal = Some(SftpModalState::EditFile {
-                                    side,
-                                    path,
-                                    filename,
-                                    content: text_editor::Content::with_text(&text),
-                                    original_text,
-                                    is_local,
-                                    wrap_lines,
-                                    font_size,
-                                    show_find,
-                                    find_query,
-                                    find_match_index,
-                                    dirty: true,
-                                    error: Some(err.to_string()),
-                                });
-                            }
-                        }
-                    }
-                    SftpPaneMode::Remote { .. } => {
-                        if let Some(tx) = &self.sftp.pane(side).cmd_tx {
-                            let _ = tx.send(SftpCommand::WriteText {
-                                path,
-                                content: text,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
     }
 }
@@ -12066,42 +12817,110 @@ fn posix_parent(path: &str) -> String {
     }
 }
 
+fn compute_auto_indent_newline(filename: &str, content: &text_editor::Content) -> String {
+    use crate::views::code_highlight::CodeLanguage;
+    let lang = CodeLanguage::from_filename(filename);
+    let pos = content.cursor().position;
+    let Some(line) = content.line(pos.line) else {
+        return "\n".to_string();
+    };
+    let line_str = line.text.as_ref();
+    let mut col = pos.column.min(line_str.len());
+    while col > 0 && !line_str.is_char_boundary(col) {
+        col -= 1;
+    }
+    let before_cursor = &line_str[..col];
+    let base_indent: String = before_cursor
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trimmed = before_cursor.trim_end();
+    let opens_block = trimmed.ends_with('{')
+        || trimmed.ends_with('[')
+        || trimmed.ends_with('(')
+        || (matches!(lang, CodeLanguage::Python | CodeLanguage::Yaml) && trimmed.ends_with(':'));
+    if opens_block {
+        format!("\n{base_indent}{}", lang.indent_unit(filename))
+    } else {
+        format!("\n{base_indent}")
+    }
+}
+
 fn pretty_format_editor_content(filename: &str, raw: &str) -> String {
-    if filename.to_ascii_lowercase().ends_with(".json") {
-        let mut out = String::with_capacity(raw.len() + 32);
-        let mut indent = 0usize;
-        let mut in_str = false;
-        let mut esc = false;
-        for ch in raw.chars() {
-            if esc {
-                out.push(ch);
-                esc = false;
-                continue;
-            }
-            if in_str {
-                out.push(ch);
-                if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
+    use crate::views::code_highlight::CodeLanguage;
+
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lang = CodeLanguage::from_filename(filename);
+
+    match lang {
+        CodeLanguage::Json => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&normalized) {
+                if let Ok(mut pretty) = serde_json::to_string_pretty(&val) {
+                    pretty.push('\n');
+                    return pretty;
                 }
-                continue;
             }
-            match ch {
-                '"' => {
-                    in_str = true;
-                    out.push(ch);
+            format_json_fallback(&normalized)
+        }
+        CodeLanguage::Markup => format_markup_code(&normalized),
+        CodeLanguage::Rust | CodeLanguage::Go | CodeLanguage::CStyle => {
+            format_brace_code(&normalized, 4, false)
+        }
+        CodeLanguage::JavaScript | CodeLanguage::TypeScript | CodeLanguage::Css => {
+            format_brace_code(&normalized, 2, false)
+        }
+        CodeLanguage::IniConfig if filename.to_ascii_lowercase().ends_with(".conf") => {
+            format_brace_code(&normalized, 2, true)
+        }
+        CodeLanguage::Sql => format_sql_code(&normalized),
+        _ => format_clean_whitespace(&normalized, raw.ends_with('\n')),
+    }
+}
+
+fn format_json_fallback(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut indent = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut prev_non_ws = '\0';
+    for ch in raw.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            continue;
+        }
+        if in_str {
+            out.push(ch);
+            if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+                prev_non_ws = '"';
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                out.push(ch);
+            }
+            '{' | '[' => {
+                out.push(ch);
+                indent += 2;
+                out.push('\n');
+                for _ in 0..indent {
+                    out.push(' ');
                 }
-                '{' | '[' => {
-                    out.push(ch);
-                    indent += 2;
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push(' ');
+                prev_non_ws = ch;
+            }
+            '}' | ']' => {
+                indent = indent.saturating_sub(2);
+                if (prev_non_ws == '{' && ch == '}') || (prev_non_ws == '[' && ch == ']') {
+                    while out.ends_with(' ') || out.ends_with('\n') {
+                        out.pop();
                     }
-                }
-                '}' | ']' => {
-                    indent = indent.saturating_sub(2);
+                    out.push(ch);
+                } else {
                     while out.ends_with(' ') {
                         out.pop();
                     }
@@ -12113,28 +12932,326 @@ fn pretty_format_editor_content(filename: &str, raw: &str) -> String {
                     }
                     out.push(ch);
                 }
-                ',' => {
-                    out.push(',');
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push(' ');
-                    }
+                prev_non_ws = ch;
+            }
+            ',' => {
+                out.push(',');
+                out.push('\n');
+                for _ in 0..indent {
+                    out.push(' ');
                 }
-                ':' => {
-                    out.push_str(": ");
-                }
-                c if c.is_whitespace() => {}
-                c => out.push(c),
+                prev_non_ws = ',';
+            }
+            ':' => {
+                out.push_str(": ");
+                prev_non_ws = ':';
+            }
+            c if c.is_whitespace() => {}
+            c => {
+                out.push(c);
+                prev_non_ws = c;
             }
         }
-        return out;
     }
-    let mut lines: Vec<&str> = raw.lines().map(|l| l.trim_end()).collect();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn format_clean_whitespace(raw: &str, had_trailing_newline: bool) -> String {
+    let mut lines = Vec::new();
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
     let mut res = lines.join("\n");
-    if raw.ends_with('\n') && !res.ends_with('\n') {
+    if !res.is_empty() && (had_trailing_newline || res.contains('\n')) {
         res.push('\n');
     }
-    let _ = &mut lines;
+    res
+}
+
+fn format_brace_code(raw: &str, indent_spaces: usize, hash_comments: bool) -> String {
+    let mut out = Vec::new();
+    let mut indent = 0usize;
+    let mut in_block_comment = false;
+    let mut blank_run = 0usize;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        blank_run = 0;
+
+        let leading_closes = if in_block_comment {
+            0
+        } else {
+            trimmed
+                .chars()
+                .take_while(|c| matches!(c, '}' | ']' | ')'))
+                .count()
+        };
+        let line_indent = indent.saturating_sub(leading_closes);
+        let pad = " ".repeat(line_indent * indent_spaces);
+        out.push(format!("{pad}{trimmed}"));
+
+        let (opens, closes, next_block) =
+            count_code_delimiters(trimmed, in_block_comment, hash_comments);
+        in_block_comment = next_block;
+        indent = indent.saturating_add(opens).saturating_sub(closes);
+    }
+
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    let mut res = out.join("\n");
+    if !res.is_empty() {
+        res.push('\n');
+    }
+    res
+}
+
+fn count_code_delimiters(
+    line: &str,
+    mut in_block_comment: bool,
+    hash_comments: bool,
+) -> (usize, usize, bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut esc = false;
+
+    while i < bytes.len() {
+        if in_block_comment {
+            if bytes[i..].starts_with(b"*/") {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"//") || (hash_comments && bytes[i] == b'#') {
+            break;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => in_quote = Some(bytes[i]),
+            b'{' | b'[' | b'(' => opens += 1,
+            b'}' | b']' | b')' => closes += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (opens, closes, in_block_comment)
+}
+
+fn format_markup_code(raw: &str) -> String {
+    let mut expanded = String::with_capacity(raw.len() + 16);
+    let chars: Vec<char> = raw.chars().collect();
+    let mut in_quote: Option<char> = None;
+    for idx in 0..chars.len() {
+        let ch = chars[idx];
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            expanded.push(ch);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            expanded.push(ch);
+            continue;
+        }
+        expanded.push(ch);
+        if ch == '>' && chars.get(idx + 1) == Some(&'<') {
+            expanded.push('\n');
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut indent = 0usize;
+    for raw_line in expanded.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("</") {
+            indent = indent.saturating_sub(1);
+        }
+        out.push(format!("{}{trimmed}", "  ".repeat(indent)));
+        if opens_markup_block(trimmed) {
+            indent += 1;
+        }
+    }
+    let mut res = out.join("\n");
+    if !res.is_empty() {
+        res.push('\n');
+    }
+    res
+}
+
+fn opens_markup_block(trimmed: &str) -> bool {
+    if !trimmed.starts_with('<')
+        || trimmed.starts_with("</")
+        || trimmed.starts_with("<!")
+        || trimmed.starts_with("<?")
+        || trimmed.ends_with("/>")
+    {
+        return false;
+    }
+    let tag_name: String = trimmed[1..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(
+        tag_name.as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    ) {
+        return false;
+    }
+    let close_pattern = format!("</{tag_name}>");
+    !tag_name.is_empty() && !trimmed.to_ascii_lowercase().contains(&close_pattern)
+}
+
+fn format_sql_code(raw: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "LIKE", "EXISTS", "ORDER", "BY",
+        "GROUP", "HAVING", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+        "DELETE", "CREATE", "TABLE", "ALTER", "DROP", "INDEX", "JOIN", "LEFT", "RIGHT", "INNER",
+        "OUTER", "ON", "AS", "DISTINCT", "UNION", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "NULL", "TRUE", "FALSE", "PRIMARY", "KEY",
+    ];
+    let mut lines_out = Vec::new();
+    let mut blank_run = 0usize;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines_out.is_empty() {
+                lines_out.push(String::new());
+            }
+            continue;
+        }
+        blank_run = 0;
+        let mut line_out = String::with_capacity(trimmed.len());
+        let mut i = 0usize;
+        let mut in_quote: Option<char> = None;
+        let mut esc = false;
+        while i < trimmed.len() {
+            let rest = &trimmed[i..];
+            if in_quote.is_none() && rest.starts_with("--") {
+                line_out.push_str(rest);
+                break;
+            }
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            let next = i + ch.len_utf8();
+            if let Some(q) = in_quote {
+                line_out.push(ch);
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+                i = next;
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                in_quote = Some(ch);
+                line_out.push(ch);
+                i = next;
+                continue;
+            }
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                let mut end = next;
+                while end < trimmed.len() {
+                    if let Some(c2) = trimmed[end..].chars().next() {
+                        if c2.is_ascii_alphanumeric() || c2 == '_' {
+                            end += c2.len_utf8();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let word = &trimmed[i..end];
+                let upper = word.to_ascii_uppercase();
+                if KEYWORDS.contains(&upper.as_str()) {
+                    line_out.push_str(&upper);
+                } else {
+                    line_out.push_str(word);
+                }
+                i = end;
+                continue;
+            }
+            line_out.push(ch);
+            i = next;
+        }
+        lines_out.push(line_out);
+    }
+
+    while lines_out.last().is_some_and(|l| l.is_empty()) {
+        lines_out.pop();
+    }
+    let mut res = lines_out.join("\n");
+    if !res.is_empty() {
+        res.push('\n');
+    }
     res
 }
 
@@ -12186,6 +13303,169 @@ fn parse_optional_port(raw: &str) -> Result<Option<u16>, String> {
         return Err("Port must be between 1 and 65535".to_string());
     }
     Ok(Some(port))
+}
+
+impl GemaApp {
+    fn apply_native_picker_outcome(
+        &mut self,
+        outcome: NativePickerOutcome,
+        on_selected: impl FnOnce(&mut Self, String),
+    ) {
+        match outcome {
+            NativePickerOutcome::Selected(path) => on_selected(self, path),
+            NativePickerOutcome::Cancelled => {}
+            NativePickerOutcome::Unavailable => self.set_toast(
+                ToastTone::Info,
+                "Native file picker unavailable — enter path manually",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NativePickerMode {
+    OpenFile { filter: Option<&'static str> },
+    SaveFile { filter: Option<&'static str> },
+    Directory,
+}
+
+fn spawn_native_picker(
+    title: &'static str,
+    initial_path: Option<String>,
+    mode: NativePickerMode,
+    map_msg: fn(NativePickerOutcome) -> Message,
+) -> Task<Message> {
+    Task::perform(
+        tokio::task::spawn_blocking(move || {
+            run_native_picker(title, initial_path.as_deref(), mode)
+        }),
+        move |res| map_msg(res.unwrap_or(NativePickerOutcome::Unavailable)),
+    )
+}
+
+fn resolve_picker_initial_path(raw: Option<&str>, mode: NativePickerMode) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let expanded = expand_tilde_path(trimmed);
+    let with_trailing_sep = |p: &Path| {
+        let mut s = p.to_string_lossy().into_owned();
+        if !s.ends_with(std::path::MAIN_SEPARATOR) {
+            s.push(std::path::MAIN_SEPARATOR);
+        }
+        s
+    };
+
+    match mode {
+        NativePickerMode::Directory => {
+            if expanded.is_dir() {
+                Some(with_trailing_sep(&expanded))
+            } else {
+                Some(with_trailing_sep(&user_home_dir()))
+            }
+        }
+        NativePickerMode::OpenFile { .. } => {
+            if expanded.is_file() {
+                Some(expanded.to_string_lossy().into_owned())
+            } else if expanded.is_dir() {
+                Some(with_trailing_sep(&expanded))
+            } else if expanded.parent().is_some_and(Path::is_dir) {
+                Some(with_trailing_sep(
+                    expanded.parent().expect("checked parent"),
+                ))
+            } else {
+                Some(with_trailing_sep(&user_home_dir()))
+            }
+        }
+        NativePickerMode::SaveFile { .. } => {
+            if expanded.parent().is_some_and(Path::is_dir) || expanded.is_dir() {
+                Some(expanded.to_string_lossy().into_owned())
+            } else if let Some(name) = expanded.file_name() {
+                Some(user_home_dir().join(name).to_string_lossy().into_owned())
+            } else {
+                Some(with_trailing_sep(&user_home_dir()))
+            }
+        }
+    }
+}
+
+fn run_native_picker(
+    title: &str,
+    initial_path: Option<&str>,
+    mode: NativePickerMode,
+) -> NativePickerOutcome {
+    let resolved_init = resolve_picker_initial_path(initial_path, mode);
+
+    let mut zenity_args = vec!["--file-selection".to_string(), format!("--title={title}")];
+    match mode {
+        NativePickerMode::SaveFile { filter } => {
+            zenity_args.push("--save".to_string());
+            if let Some(f) = filter {
+                zenity_args.push(format!("--file-filter={f}"));
+                zenity_args.push("--file-filter=All files | *".to_string());
+            }
+        }
+        NativePickerMode::OpenFile { filter } => {
+            if let Some(f) = filter {
+                zenity_args.push(format!("--file-filter={f}"));
+                zenity_args.push("--file-filter=All files | *".to_string());
+            }
+        }
+        NativePickerMode::Directory => {
+            zenity_args.push("--directory".to_string());
+        }
+    }
+    if let Some(ref init) = resolved_init {
+        zenity_args.push(format!("--filename={init}"));
+    }
+
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args(&zenity_args)
+        .output()
+    {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return if chosen.is_empty() {
+                NativePickerOutcome::Cancelled
+            } else {
+                NativePickerOutcome::Selected(chosen)
+            };
+        }
+        return NativePickerOutcome::Cancelled;
+    }
+
+    let kdialog_start =
+        resolved_init.unwrap_or_else(|| user_home_dir().to_string_lossy().into_owned());
+    let mut kdialog_args = match mode {
+        NativePickerMode::OpenFile { .. } => {
+            vec!["--getopenfilename".to_string(), kdialog_start]
+        }
+        NativePickerMode::SaveFile { .. } => {
+            vec!["--getsavefilename".to_string(), kdialog_start]
+        }
+        NativePickerMode::Directory => {
+            vec!["--getexistingdirectory".to_string(), kdialog_start]
+        }
+    };
+    kdialog_args.push("--title".to_string());
+    kdialog_args.push(title.to_string());
+
+    match std::process::Command::new("kdialog")
+        .args(&kdialog_args)
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if chosen.is_empty() {
+                    NativePickerOutcome::Cancelled
+                } else {
+                    NativePickerOutcome::Selected(chosen)
+                }
+            } else {
+                NativePickerOutcome::Cancelled
+            }
+        }
+        Err(_) => NativePickerOutcome::Unavailable,
+    }
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
@@ -12894,6 +14174,90 @@ mod tests {
     }
 
     #[test]
+    fn default_app_starts_dark_and_resolves_display_name_and_inherited_host_themes() {
+        let mut app = test_app();
+        assert_eq!(app.settings.theme, ThemePreference::Dark);
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+        assert_eq!(app.settings.terminal_theme, "termius-dark");
+
+        // Even when UI is switched to Light mode, hosts/groups must still honor Gema Dark or inherited themes.
+        let _ = app.update(Message::SetThemePreference(ThemePreference::Light));
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+
+        // 1. Host saved with display name "Gema Dark" must resolve to "termius-dark", not "termius-light".
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel("display-name-host".to_string()));
+        let _ = app.update(Message::HostDraftAddress("10.0.1.10".to_string()));
+        let _ = app.update(Message::HostDraftTheme(Some("Gema Dark".to_string())));
+        let _ = app.update(Message::SaveHostDraft);
+        let host_display = app
+            .hosts
+            .iter()
+            .find(|h| h.label == "display-name-host")
+            .expect("host saved")
+            .clone();
+        let pane_display = PaneSession::new(
+            1,
+            host_display.label.clone(),
+            SessionTarget::SavedHost(host_display.id),
+            PaneStatus::Connected,
+        );
+        assert_eq!(app.resolve_pane_theme(&pane_display).id, "termius-dark");
+
+        // 2. Host with whitespace-only theme inside a group with "dracula" inherits "dracula".
+        let _ = app.update(Message::OpenNewGroupDrawer);
+        let _ = app.update(Message::GroupDraftName("Dracula Group".to_string()));
+        let _ = app.update(Message::GroupDraftTheme(Some("dracula".to_string())));
+        let _ = app.update(Message::SaveGroupDraft);
+        let group_id = app
+            .groups
+            .iter()
+            .find(|g| g.name == "Dracula Group")
+            .expect("group saved")
+            .id
+            .clone();
+
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel("inherited-group-host".to_string()));
+        let _ = app.update(Message::HostDraftAddress("10.0.1.11".to_string()));
+        let _ = app.update(Message::HostDraftGroup(Some(group_id)));
+        let _ = app.update(Message::HostDraftTheme(Some("   ".to_string())));
+        let _ = app.update(Message::SaveHostDraft);
+        let host_inherited = app
+            .hosts
+            .iter()
+            .find(|h| h.label == "inherited-group-host")
+            .expect("host saved")
+            .clone();
+        let pane_inherited = PaneSession::new(
+            2,
+            host_inherited.label.clone(),
+            SessionTarget::SavedHost(host_inherited.id),
+            PaneStatus::Connected,
+        );
+        assert_eq!(app.resolve_pane_theme(&pane_inherited).id, "dracula");
+
+        // 3. Host with None and no group theme resolves to global settings.terminal_theme ("termius-dark"), not "termius-light".
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel("default-host".to_string()));
+        let _ = app.update(Message::HostDraftAddress("10.0.1.12".to_string()));
+        let _ = app.update(Message::SaveHostDraft);
+        let host_default = app
+            .hosts
+            .iter()
+            .find(|h| h.label == "default-host")
+            .expect("host saved")
+            .clone();
+        let pane_default = PaneSession::new(
+            3,
+            host_default.label.clone(),
+            SessionTarget::SavedHost(host_default.id),
+            PaneStatus::Connected,
+        );
+        assert_eq!(app.resolve_pane_theme(&pane_default).id, "termius-dark");
+    }
+
+    #[test]
     fn sftp_local_pane_navigation_mkdir_rename_edit_and_delete_workflow() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
@@ -12940,15 +14304,18 @@ mod tests {
             SftpPaneSide::Left,
             hello_entry.clone(),
         ));
-        assert!(matches!(
-            &app.sftp.modal,
-            Some(SftpModalState::EditFile { filename, .. }) if filename == "hello.txt"
+        assert_eq!(app.sftp_editors.len(), 1);
+        assert_eq!(app.sftp_editors[0].filename, "hello.txt");
+        let editor_win = app.sftp_editors[0].window_id;
+        let _ = app.update(Message::SftpEditorAction(
+            editor_win,
+            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
         ));
-        let _ = app.update(Message::SftpEditorAction(text_editor::Action::Edit(
-            text_editor::Edit::Insert('!'),
-        )));
-        let _ = app.update(Message::SftpSubmitModal);
-        assert!(app.sftp.modal.is_none());
+        assert!(app.sftp_editors[0].dirty);
+        let _ = app.update(Message::SftpEditorSave(editor_win));
+        assert!(!app.sftp_editors[0].dirty);
+        let _ = app.update(Message::SftpEditorClose(editor_win));
+        assert!(app.sftp_editors.is_empty());
         assert!(fs::read_to_string(docs.join("hello.txt"))
             .unwrap()
             .starts_with('!'));
@@ -12989,7 +14356,7 @@ mod tests {
             .expect("key entry");
         let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, key_entry));
         assert!(
-            app.sftp.modal.is_none(),
+            app.sftp.modal.is_none() && app.sftp_editors.is_empty(),
             "private key must never open in editor"
         );
     }
@@ -14438,32 +15805,35 @@ mod tests {
             .cloned()
             .expect("json entry");
         let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, json_entry));
-        let _ = app.update(Message::SftpEditorToggleWrap);
-        let _ = app.update(Message::SftpEditorToggleFind);
-        let _ = app.update(Message::SftpEditorFindQuery("1".into()));
-        let _ = app.update(Message::SftpEditorZoom(2.0));
-        let _ = app.update(Message::SftpEditorFormat);
-        if let Some(SftpModalState::EditFile {
-            wrap_lines,
-            show_find,
-            font_size,
-            content,
-            dirty,
-            ..
-        }) = &app.sftp.modal
+        let win_id = app
+            .sftp_editors
+            .first()
+            .expect("expected SftpEditorDoc window")
+            .window_id;
+        let _ = app.update(Message::SftpEditorToggleWrap(win_id));
+        let _ = app.update(Message::SftpEditorToggleFind(win_id));
+        let _ = app.update(Message::SftpEditorFindQuery(win_id, "1".into()));
+        let _ = app.update(Message::SftpEditorZoom(win_id, 2.0));
+        let _ = app.update(Message::SftpEditorFormat(win_id));
         {
-            assert!(!wrap_lines);
-            assert!(*show_find);
-            assert!((*font_size - 15.0).abs() < 0.01);
-            assert!(*dirty);
-            assert!(content.text().contains('\n'));
-        } else {
-            panic!("expected EditFile modal");
+            let ed = app
+                .sftp_editors
+                .iter()
+                .find(|e| e.window_id == win_id)
+                .expect("editor doc");
+            assert!(!ed.wrap_lines);
+            assert!(ed.show_find);
+            assert!((ed.font_size - 15.5).abs() < 0.01);
+            assert!(ed.dirty);
+            assert!(ed.content.text().contains('\n'));
         }
-        let _ = app.update(Message::SftpEditorRevert);
-        if let Some(SftpModalState::EditFile { dirty, .. }) = &app.sftp.modal {
-            assert!(!dirty);
-        }
+        let _ = app.update(Message::SftpEditorRevert(win_id));
+        let ed = app
+            .sftp_editors
+            .iter()
+            .find(|e| e.window_id == win_id)
+            .expect("editor doc");
+        assert!(!ed.dirty);
     }
 
     #[test]
@@ -14609,5 +15979,572 @@ mod tests {
             .hosts
             .iter()
             .any(|h| h.label == "Tabby Web" && h.port == Some(2200)));
+    }
+
+    #[test]
+    fn notes_editor_context_menu_actions_select_all_cut_and_paste() {
+        let mut app = test_app();
+        let _ = app.update(Message::NotesNew);
+        let _ = app.update(Message::NotesEditorAction(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new("hello world".to_string())),
+        )));
+        assert_eq!(app.notes_ui.editor.text().trim(), "hello world");
+
+        let _ = app.update(Message::NotesEditorSelectAll);
+        let _ = app.update(Message::NotesEditorCut);
+        assert!(app.notes_ui.editor.text().trim().is_empty());
+        assert!(app.notes_ui.dirty);
+
+        let _ = app.update(Message::NotesClipboardRead(Some("pasted text".to_string())));
+        assert_eq!(app.notes_ui.editor.text().trim(), "pasted text");
+        assert!(app.notes_ui.dirty);
+    }
+
+    #[test]
+    fn host_card_hover_and_leave_track_hovered_host_safely() {
+        let mut app = test_app();
+        assert!(app.hovered_host_id.is_none());
+
+        let _ = app.update(Message::HoverHostCard("h1".to_string()));
+        assert_eq!(app.hovered_host_id.as_deref(), Some("h1"));
+
+        let _ = app.update(Message::HoverHostCard("h2".to_string()));
+        let _ = app.update(Message::LeaveHostCard("h1".to_string()));
+        assert_eq!(app.hovered_host_id.as_deref(), Some("h2"));
+
+        let _ = app.update(Message::LeaveHostCard("h2".to_string()));
+        assert!(app.hovered_host_id.is_none());
+    }
+
+    #[test]
+    fn ai_composer_and_panel_unfocus_terminal_keyboard_until_terminal_clicked() {
+        let mut app = test_app();
+        let pane = PaneSession::new(
+            1,
+            "local".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (panes, pane_handle) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 1,
+            title: "local".into(),
+            panes,
+            focused_pane: pane_handle,
+        });
+        app.active_tab = ActiveTab::Session(1);
+
+        assert!(app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::AiComposerAction(text_editor::Action::Click(
+            Point::ORIGIN,
+        )));
+        assert!(!app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::FocusAiPanel);
+        assert!(!app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::Terminal(
+            1,
+            TerminalMessage::StartSelection(pane_handle, 0, 0),
+        ));
+        assert!(app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::ToggleAiPanel);
+        assert!(app.ai_panel.open);
+        assert!(!app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::ToggleAiPanel);
+        assert!(!app.ai_panel.open);
+        assert!(app.terminal_receives_keyboard(true, false));
+    }
+
+    #[test]
+    fn terminal_drawer_theme_overrides_host_and_group_themes_and_persists() {
+        let mut app = test_app();
+
+        // Create group with theme = "novel" and a child host inheriting it.
+        let _ = app.update(Message::OpenNewGroupDrawer);
+        let _ = app.update(Message::GroupDraftName("Novel Group".to_string()));
+        let _ = app.update(Message::GroupDraftTheme(Some("novel".to_string())));
+        let _ = app.update(Message::SaveGroupDraft);
+        let group_id = app
+            .groups
+            .iter()
+            .find(|g| g.name == "Novel Group")
+            .expect("group saved")
+            .id
+            .clone();
+
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel("group-host".to_string()));
+        let _ = app.update(Message::HostDraftAddress("10.0.10.1".to_string()));
+        let _ = app.update(Message::HostDraftGroup(Some(group_id)));
+        let _ = app.update(Message::SaveHostDraft);
+        let group_host_id = app
+            .hosts
+            .iter()
+            .find(|h| h.label == "group-host")
+            .expect("group host saved")
+            .id
+            .clone();
+
+        // Create a standalone host with explicit per-host theme = "novel".
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel("standalone-host".to_string()));
+        let _ = app.update(Message::HostDraftAddress("10.0.10.2".to_string()));
+        let _ = app.update(Message::HostDraftTheme(Some("novel".to_string())));
+        let _ = app.update(Message::SaveHostDraft);
+        let standalone_host_id = app
+            .hosts
+            .iter()
+            .find(|h| h.label == "standalone-host")
+            .expect("standalone host saved")
+            .id
+            .clone();
+
+        // Tab 1: standalone host initially resolves to "novel".
+        let pane1 = PaneSession::new(
+            1,
+            "standalone-host".into(),
+            SessionTarget::SavedHost(standalone_host_id.clone()),
+            PaneStatus::Connected,
+        );
+        let (panes1, focused1) = pane_grid::State::new(pane1);
+        app.sessions.push(SessionTab {
+            id: 101,
+            title: "standalone-host".into(),
+            panes: panes1,
+            focused_pane: focused1,
+        });
+        assert_eq!(
+            app.resolve_pane_theme(app.sessions[0].panes.get(focused1).unwrap())
+                .id,
+            "novel"
+        );
+
+        let _ = app.update(Message::SetActiveTerminalTheme(
+            101,
+            "tokyo-night".to_string(),
+        ));
+        assert_eq!(app.settings.terminal_theme, "tokyo-night");
+        let standalone = app
+            .hosts
+            .iter()
+            .find(|h| h.id == standalone_host_id)
+            .unwrap();
+        assert_eq!(standalone.theme, None);
+        assert_eq!(
+            app.resolve_pane_theme(app.sessions[0].panes.get(focused1).unwrap())
+                .id,
+            "tokyo-night"
+        );
+
+        // Tab 2: host inside "novel" group initially inherits "novel".
+        let pane2 = PaneSession::new(
+            2,
+            "group-host".into(),
+            SessionTarget::SavedHost(group_host_id.clone()),
+            PaneStatus::Connected,
+        );
+        let (panes2, focused2) = pane_grid::State::new(pane2);
+        app.sessions.push(SessionTab {
+            id: 102,
+            title: "group-host".into(),
+            panes: panes2,
+            focused_pane: focused2,
+        });
+        assert_eq!(
+            app.resolve_pane_theme(app.sessions[1].panes.get(focused2).unwrap())
+                .id,
+            "novel"
+        );
+
+        let _ = app.update(Message::SetActiveTerminalTheme(
+            102,
+            "tokyo-night".to_string(),
+        ));
+        let group_host = app.hosts.iter().find(|h| h.id == group_host_id).unwrap();
+        assert_eq!(group_host.theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(
+            app.resolve_pane_theme(app.sessions[1].panes.get(focused2).unwrap())
+                .id,
+            "tokyo-night"
+        );
+
+        let _ = app.update(Message::SetActiveTerminalTheme(102, "auto".to_string()));
+        let group_host = app.hosts.iter().find(|h| h.id == group_host_id).unwrap();
+        assert_eq!(group_host.theme.as_deref(), Some("auto"));
+        let pane2_ref = app.sessions[1].panes.get(focused2).unwrap();
+        assert_eq!(app.resolve_pane_raw_theme(pane2_ref), Some("auto"));
+        assert_eq!(app.resolve_pane_theme(pane2_ref).id, "termius-dark");
+    }
+
+    #[test]
+    fn group_card_hover_and_leave_track_hovered_group_safely() {
+        let mut app = test_app();
+        assert!(app.hovered_group_id.is_none());
+
+        let _ = app.update(Message::HoverGroupCard("g1".to_string()));
+        assert_eq!(app.hovered_group_id.as_deref(), Some("g1"));
+
+        let _ = app.update(Message::HoverGroupCard("g2".to_string()));
+        let _ = app.update(Message::LeaveGroupCard("g1".to_string()));
+        assert_eq!(app.hovered_group_id.as_deref(), Some("g2"));
+
+        let _ = app.update(Message::SelectGroup(Some("g2".to_string())));
+        assert!(app.hovered_group_id.is_none());
+
+        let _ = app.update(Message::HoverGroupCard("g2".to_string()));
+        let _ = app.update(Message::LeaveGroupCard("g2".to_string()));
+        assert!(app.hovered_group_id.is_none());
+
+        let _ = app.update(Message::HoverGroupCard("g1".to_string()));
+        let _ = app.update(Message::SelectSection(VaultSection::Hosts));
+        assert!(app.hovered_group_id.is_none());
+
+        let _ = app.update(Message::HoverGroupCard("g1".to_string()));
+        let _ = app.update(Message::ActivateTab(ActiveTab::Settings));
+        assert!(app.hovered_group_id.is_none());
+    }
+
+    #[test]
+    fn data_and_keychain_native_picker_results_update_paths_and_handle_cancel() {
+        let mut app = test_app();
+
+        assert!(app
+            .data_draft
+            .export_path
+            .ends_with("gema-backup.gema.json"));
+        assert!(app
+            .data_draft
+            .import_path
+            .ends_with("gema-backup.gema.json"));
+        assert!(!app.data_draft.export_path.to_lowercase().contains("lintas"));
+        assert!(!app.data_draft.import_path.to_lowercase().contains("lintas"));
+        assert!(!ImportFormat::LintasJson
+            .label()
+            .to_lowercase()
+            .contains("lintas"));
+        assert!(!ImportFormat::LintasJson
+            .badge_hint()
+            .to_lowercase()
+            .contains("lintas"));
+
+        let _ = app.update(Message::DataExportPathPicked(
+            NativePickerOutcome::Selected("/tmp/my-vault.gema.json".to_string()),
+        ));
+        assert_eq!(app.data_draft.export_path, "/tmp/my-vault.gema.json");
+
+        let toasts_before = app.toasts.len();
+        let _ = app.update(Message::DataExportPathPicked(
+            NativePickerOutcome::Cancelled,
+        ));
+        assert_eq!(app.data_draft.export_path, "/tmp/my-vault.gema.json");
+        assert_eq!(app.toasts.len(), toasts_before);
+
+        let _ = app.update(Message::DataImportPathPicked(
+            NativePickerOutcome::Selected("/tmp/restore.gema.json".to_string()),
+        ));
+        assert_eq!(app.data_draft.import_path, "/tmp/restore.gema.json");
+
+        let _ = app.update(Message::CloudImportPathPicked(
+            NativePickerOutcome::Selected("/tmp/inventory.ini".to_string()),
+        ));
+        assert_eq!(app.cloud_import.file_path, "/tmp/inventory.ini");
+
+        let _ = app.update(Message::KeyImportDirPicked(NativePickerOutcome::Selected(
+            "/tmp/my-keys".to_string(),
+        )));
+        assert_eq!(app.data_draft.key_import_dir_input, "/tmp/my-keys");
+
+        let _ = app.update(Message::DataImportPathPicked(
+            NativePickerOutcome::Unavailable,
+        ));
+        assert!(app.toasts.len() > toasts_before);
+    }
+
+    #[test]
+    fn focus_ai_composer_unfocuses_terminal_keyboard() {
+        let mut app = test_app();
+        let pane = PaneSession::new(
+            1,
+            "local".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (panes, pane_handle) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 1,
+            title: "local".into(),
+            panes,
+            focused_pane: pane_handle,
+        });
+        app.active_tab = ActiveTab::Session(1);
+        assert!(app.terminal_receives_keyboard(true, false));
+
+        let _ = app.update(Message::FocusAiComposer);
+        assert!(!app.terminal_keyboard_focused);
+        assert!(!app.terminal_receives_keyboard(true, false));
+    }
+
+    #[test]
+    fn sftp_editor_supports_multiple_independent_windows_and_focuses_duplicate_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let user_data = dir.path().join("appdata");
+        let docs = home.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("one.txt"), "hello world\nsecond line").unwrap();
+        fs::write(docs.join("two.json"), "{\"ok\":true}").unwrap();
+
+        let store =
+            Arc::new(VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).unwrap());
+        let mut app = GemaApp::new_with_store(store).0;
+        app.sftp.home_dir = home.clone();
+        app.sftp.user_data_dir = user_data;
+        let _ = app.update(Message::SftpNavigateTo(
+            SftpPaneSide::Left,
+            docs.to_string_lossy().to_string(),
+        ));
+
+        let one = app
+            .sftp
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "one.txt")
+            .cloned()
+            .expect("one.txt");
+        let two = app
+            .sftp
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "two.json")
+            .cloned()
+            .expect("two.json");
+
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, one.clone()));
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, two));
+        assert_eq!(app.sftp_editors.len(), 2);
+
+        let win1 = app.sftp_editors[0].window_id;
+        let win2 = app.sftp_editors[1].window_id;
+        assert_ne!(win1, win2);
+        assert_eq!(
+            app.sftp_editors[0].content.text(),
+            "hello world\nsecond line"
+        );
+        assert_eq!(app.sftp_editors[1].content.text(), "{\"ok\":true}");
+
+        // Re-opening the same file must focus existing window rather than spawning a duplicate.
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, one));
+        assert_eq!(app.sftp_editors.len(), 2);
+
+        assert_eq!(app.title_for_window(win1), "one.txt — Gema Editor");
+        assert_eq!(app.title_for_window(win2), "two.json — Gema Editor");
+
+        let _ = app.update(Message::SftpEditorAction(
+            win1,
+            text_editor::Action::Edit(text_editor::Edit::Insert('#')),
+        ));
+        assert!(app.sftp_editors[0].dirty);
+        assert!(!app.sftp_editors[1].dirty);
+        assert_eq!(app.title_for_window(win1), "● one.txt — Gema Editor");
+
+        let _ = app.update(Message::SftpEditorSave(win1));
+        assert!(!app.sftp_editors[0].dirty);
+        assert_eq!(app.title_for_window(win1), "one.txt — Gema Editor");
+        assert!(fs::read_to_string(docs.join("one.txt"))
+            .unwrap()
+            .starts_with('#'));
+        assert_eq!(app.sftp_editors[1].content.text(), "{\"ok\":true}");
+
+        // Closing one editor window removes only that window.
+        let _ = app.update(Message::WindowClosed(win1));
+        assert_eq!(app.sftp_editors.len(), 1);
+        assert_eq!(app.sftp_editors[0].window_id, win2);
+    }
+
+    #[test]
+    fn multi_language_auto_formatter_handles_json_brace_markup_sql_and_python() {
+        let json = pretty_format_editor_content("config.json", r#"{"b":[1,2],"a":{"x":true}}"#);
+        assert_eq!(
+            json,
+            "{\n  \"a\": {\n    \"x\": true\n  },\n  \"b\": [\n    1,\n    2\n  ]\n}\n"
+        );
+
+        let jsonc = pretty_format_editor_content("settings.jsonc", r#"{"empty":{},"arr":[1,2]}"#);
+        assert!(jsonc.contains("\"empty\": {}"));
+        assert!(jsonc.ends_with('\n'));
+
+        let nginx = pretty_format_editor_content(
+            "nginx.conf",
+            "server {\nlisten 80;\nlocation / {\nproxy_pass http://127.0.0.1:8080; # {ignored}\n}\n}",
+        );
+        assert_eq!(
+            nginx,
+            "server {\n  listen 80;\n  location / {\n    proxy_pass http://127.0.0.1:8080; # {ignored}\n  }\n}\n"
+        );
+
+        let rust = pretty_format_editor_content(
+            "main.rs",
+            "fn main() {\nlet s = \"}\";\nprintln!(\"{s}\");\n}",
+        );
+        assert_eq!(
+            rust,
+            "fn main() {\n    let s = \"}\";\n    println!(\"{s}\");\n}\n"
+        );
+
+        let html = pretty_format_editor_content(
+            "index.html",
+            "<html><head><meta charset=\"utf-8\"><title>Gema</title></head><body><p>Hi</p><br></body></html>",
+        );
+        assert!(html.contains("<html>\n  <head>\n    <meta"));
+        assert!(html.contains("  <body>\n    <p>Hi</p>\n    <br>\n  </body>\n</html>\n"));
+
+        let sql = pretty_format_editor_content(
+            "query.sql",
+            "select id, 'from user' from users where active = true;",
+        );
+        assert_eq!(
+            sql,
+            "SELECT id, 'from user' FROM users WHERE active = TRUE;\n"
+        );
+
+        let py =
+            pretty_format_editor_content("app.py", "def hi():  \r\n    return 1  \r\n\r\n\r\n");
+        assert_eq!(py, "def hi():\n    return 1\n");
+    }
+
+    #[test]
+    fn sftp_editor_tab_auto_indent_and_window_resize_work() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _rt_guard = rt.enter();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let docs = temp.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("main.rs"), "fn main() {").unwrap();
+
+        let mut app = test_app();
+        app.sftp.home_dir = temp.path().to_path_buf();
+        let _ = app.update(Message::SftpNavigateTo(
+            SftpPaneSide::Left,
+            docs.to_string_lossy().to_string(),
+        ));
+        let entry = app
+            .sftp
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "main.rs")
+            .cloned()
+            .expect("main.rs entry");
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, entry));
+        let win_id = app.sftp_editors[0].window_id;
+
+        let _ = app.update(Message::WindowResizedFor(win_id, 1280.0, 720.0));
+        assert!((app.sftp_editors[0].window_width - 1280.0).abs() < 0.01);
+        assert!((app.sftp_editors[0].window_height - 720.0).abs() < 0.01);
+
+        let _ = app.update(Message::SftpEditorAction(
+            win_id,
+            text_editor::Action::Move(text_editor::Motion::End),
+        ));
+        let _ = app.update(Message::SftpEditorAutoIndentEnter(win_id));
+        assert_eq!(app.sftp_editors[0].content.text(), "fn main() {\n    ");
+
+        let _ = app.update(Message::SftpEditorInsertTab(win_id));
+        assert_eq!(app.sftp_editors[0].content.text(), "fn main() {\n        ");
+        assert_eq!(app.sftp_editors[0].line_count, 2);
+        assert_eq!(app.sftp_editors[0].longest_line_cols, 11);
+
+        // Large file cached metrics and vertical scroll tracking
+        let big_body = (1..=300)
+            .map(|i| format!("line_{i:03} = \"val\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(docs.join("big.toml"), &big_body).unwrap();
+        let _ = app.update(Message::SftpRefresh(SftpPaneSide::Left));
+        let big_entry = app
+            .sftp
+            .left
+            .entries
+            .iter()
+            .find(|e| e.name == "big.toml")
+            .cloned()
+            .expect("big.toml entry");
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, big_entry));
+        let big_win = app.sftp_editors[1].window_id;
+        assert_eq!(app.sftp_editors[1].line_count, 300);
+        assert_eq!(app.sftp_editors[1].scroll_top_line, 0);
+
+        let _ = app.update(Message::SftpEditorScrollToLine(big_win, 120));
+        assert_eq!(app.sftp_editors[1].scroll_top_line, 120);
+        let _ = app.update(Message::SftpEditorAction(
+            big_win,
+            text_editor::Action::Scroll { lines: -10 },
+        ));
+        assert_eq!(app.sftp_editors[1].scroll_top_line, 110);
+    }
+
+    #[test]
+    fn sftp_hidden_files_toggle_and_dot_env_edit_workflow() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _rt_guard = rt.enter();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let proj = temp.path().join("project");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("README.md"), "# Project\n").unwrap();
+        fs::write(proj.join(".env"), "APP_PORT=8080\nDB_HOST=127.0.0.1\n").unwrap();
+
+        let mut app = test_app();
+        app.sftp.home_dir = temp.path().to_path_buf();
+        let _ = app.update(Message::SftpNavigateTo(
+            SftpPaneSide::Left,
+            proj.to_string_lossy().to_string(),
+        ));
+
+        // Hidden by default
+        assert!(!app.sftp.left.show_hidden);
+        assert!(app
+            .sftp
+            .left
+            .visible_entries()
+            .iter()
+            .all(|e| e.name != ".env"));
+
+        // Toolbar / menu toggle reveals .env
+        let _ = app.update(Message::SftpToggleHidden(SftpPaneSide::Left));
+        assert!(app.sftp.left.show_hidden);
+        let dot_env = app
+            .sftp
+            .left
+            .visible_entries()
+            .into_iter()
+            .find(|e| e.name == ".env")
+            .cloned()
+            .expect(".env visible after toggle");
+
+        // Opening .env works cleanly and resolves Config language
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, dot_env));
+        assert_eq!(app.sftp_editors.len(), 1);
+        assert!(app.sftp_editors[0].content.text().contains("APP_PORT=8080"));
+        assert_eq!(
+            crate::views::code_highlight::CodeLanguage::from_filename(
+                &app.sftp_editors[0].filename
+            ),
+            crate::views::code_highlight::CodeLanguage::IniConfig
+        );
+
+        // Shortcut toggles hidden files ONLY on ActiveTab::Sftp, never inside Terminal
+        app.active_tab = ActiveTab::Sftp;
+        let _ = app.update(Message::SftpToggleHiddenAll);
+        assert!(!app.sftp.left.show_hidden);
+        assert!(!app.sftp.right.show_hidden);
+        let _ = app.update(Message::SftpToggleHiddenAll);
+        assert!(app.sftp.left.show_hidden);
+        assert!(app.sftp.right.show_hidden);
     }
 }

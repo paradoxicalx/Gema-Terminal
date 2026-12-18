@@ -1,18 +1,16 @@
 //! Keychain screen matching Lintas Terminal (`KeychainScreen.tsx`).
 
 use gema_core::domain::{HostsViewPref, Identity, KeyType, SshKey};
-use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, stack, text, Column,
-};
+use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::icons;
 use crate::state::{ContextMenuItem, DrawerState, GemaApp, KeyDraftMode, Message};
 use crate::theme::Palette;
 use crate::views::{
-    dropdown_menu_card, ghost_btn, modern_input_resting, responsive_grid, screen_toolbar,
-    section_heading, split_action_btn, toolbar_icon_btn, truncate_ellipsis, FONT_SEMIBOLD,
-    SIDEBAR_WIDTH,
+    clipped_col, dropdown_menu_card, ghost_btn, modern_input_resting, modern_scrollable,
+    responsive_grid, screen_toolbar, section_heading, split_action_btn, toolbar_icon_btn,
+    truncate_visual_width, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn key_type_label(t: KeyType) -> &'static str {
@@ -201,9 +199,12 @@ pub fn view_keychain_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
 
     let mut base = column![
         toolbar,
-        scrollable(container(content).padding([16, 20]).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill),
+        modern_scrollable(
+            container(content).padding([16, 20]).width(Length::Fill),
+            palette
+        )
+        .width(Length::Fill)
+        .height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -273,7 +274,8 @@ fn view_key_card<'a>(
             ..container::Style::default()
         });
 
-    let label_str = truncate_ellipsis(&key.label, 34);
+    let title_units = if is_list { 90 } else { 36 };
+    let label_str = truncate_visual_width(&key.label, title_units);
     let sub_str = key_type_label(key.key_type);
     let height = if is_list { 50.0 } else { 62.0 };
 
@@ -281,19 +283,23 @@ fn view_key_card<'a>(
         container(
             row![
                 icon_badge,
-                column![
-                    text(label_str)
-                        .size(13.5)
-                        .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(sub_str)
-                        .size(12.0)
-                        .color(palette.fg_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
+                clipped_col(
+                    column![
+                        text(label_str)
+                            .size(13.5)
+                            .font(FONT_SEMIBOLD)
+                            .color(palette.fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text(sub_str)
+                            .size(12.0)
+                            .color(palette.fg_muted)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ),
                 toolbar_icon_btn(
                     icons::COPY,
                     false,
@@ -302,12 +308,14 @@ fn view_key_card<'a>(
                 ),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding([0, 12])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .clip(true),
     )
     .width(Length::Fill)
     .height(Length::Fixed(height))
@@ -402,35 +410,43 @@ fn view_identity_card<'a>(
             ..container::Style::default()
         });
 
-    let title_str = truncate_ellipsis(&ident.label, 34);
-    let sub_str = truncate_ellipsis(&identity_subtitle(ident), 36);
+    let title_units = if is_list { 90 } else { 36 };
+    let sub_units = if is_list { 100 } else { 38 };
+    let title_str = truncate_visual_width(&ident.label, title_units);
+    let sub_str = truncate_visual_width(&identity_subtitle(ident), sub_units);
     let height = if is_list { 50.0 } else { 62.0 };
 
     let card_btn = button(
         container(
             row![
                 icon_badge,
-                column![
-                    text(title_str)
-                        .size(13.5)
-                        .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(sub_str)
-                        .size(12.0)
-                        .color(palette.fg_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
+                clipped_col(
+                    column![
+                        text(title_str)
+                            .size(13.5)
+                            .font(FONT_SEMIBOLD)
+                            .color(palette.fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text(sub_str)
+                            .size(12.0)
+                            .color(palette.fg_muted)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding([0, 12])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .clip(true),
     )
     .width(Length::Fill)
     .height(Length::Fixed(height))

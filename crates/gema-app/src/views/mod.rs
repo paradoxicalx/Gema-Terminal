@@ -2,6 +2,7 @@
 //! styles, and modal/toast overlays matching Lintas Terminal.
 
 pub mod ai_panel;
+pub mod code_highlight;
 pub mod command_palette;
 pub mod drawers;
 pub mod hermes;
@@ -37,6 +38,161 @@ pub const SIDEBAR_WIDTH: f32 = 211.0;
 pub const DRAWER_WIDTH: f32 = 396.0;
 pub const PF_DRAWER_WIDTH: f32 = 440.0;
 pub const TERMINAL_DRAWER_WIDTH: f32 = 320.0;
+pub const MODERN_SCROLLBAR_WIDTH: f32 = 5.0;
+pub const MODERN_SCROLLBAR_MARGIN: f32 = 2.0;
+
+pub fn modern_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(MODERN_SCROLLBAR_WIDTH)
+        .scroller_width(MODERN_SCROLLBAR_WIDTH)
+        .margin(MODERN_SCROLLBAR_MARGIN)
+}
+
+pub fn modern_scrollable_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style {
+    let is_dark = palette.mode == ThemeMode::Dark;
+    move |theme, status| {
+        let base = scrollable::default(theme, status);
+        let thumb_color = |alpha: f32| {
+            if is_dark {
+                Color::from_rgba(1.0, 1.0, 1.0, alpha)
+            } else {
+                Color::from_rgba(0.11, 0.13, 0.19, alpha)
+            }
+        };
+        let rail_hover_bg = if is_dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        } else {
+            Color::from_rgba(0.11, 0.13, 0.19, 0.05)
+        };
+        let make_rail =
+            |disabled: bool, scroller_active: bool, dragged: bool, area_hovered: bool| {
+                let alpha = if disabled {
+                    0.0
+                } else if dragged {
+                    if is_dark {
+                        0.52
+                    } else {
+                        0.56
+                    }
+                } else if scroller_active {
+                    if is_dark {
+                        0.38
+                    } else {
+                        0.42
+                    }
+                } else if area_hovered {
+                    if is_dark {
+                        0.24
+                    } else {
+                        0.26
+                    }
+                } else {
+                    0.16
+                };
+                let bg = if !disabled && (scroller_active || dragged) {
+                    Some(Background::Color(rail_hover_bg))
+                } else {
+                    None
+                };
+                scrollable::Rail {
+                    background: bg,
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
+                    },
+                    scroller: scrollable::Scroller {
+                        background: Background::Color(if disabled {
+                            Color::TRANSPARENT
+                        } else {
+                            thumb_color(alpha)
+                        }),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 0.0,
+                            color: Color::TRANSPARENT,
+                        },
+                    },
+                }
+            };
+
+        let (vertical_rail, horizontal_rail) = match status {
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled,
+                is_vertical_scrollbar_disabled,
+            } => (
+                make_rail(is_vertical_scrollbar_disabled, false, false, false),
+                make_rail(is_horizontal_scrollbar_disabled, false, false, false),
+            ),
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_disabled,
+                is_vertical_scrollbar_disabled,
+            } => (
+                make_rail(
+                    is_vertical_scrollbar_disabled,
+                    is_vertical_scrollbar_hovered,
+                    false,
+                    true,
+                ),
+                make_rail(
+                    is_horizontal_scrollbar_disabled,
+                    is_horizontal_scrollbar_hovered,
+                    false,
+                    true,
+                ),
+            ),
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_disabled,
+                is_vertical_scrollbar_disabled,
+            } => (
+                make_rail(
+                    is_vertical_scrollbar_disabled,
+                    false,
+                    is_vertical_scrollbar_dragged,
+                    true,
+                ),
+                make_rail(
+                    is_horizontal_scrollbar_disabled,
+                    false,
+                    is_horizontal_scrollbar_dragged,
+                    true,
+                ),
+            ),
+        };
+
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail,
+            horizontal_rail,
+            gap: None,
+            auto_scroll: base.auto_scroll,
+        }
+    }
+}
+
+pub fn modern_scrollable<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    palette: Palette,
+) -> scrollable::Scrollable<'a, M> {
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(modern_scrollbar()))
+        .style(modern_scrollable_style(palette))
+}
+
+pub fn modern_scrollable_horizontal<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    palette: Palette,
+) -> scrollable::Scrollable<'a, M> {
+    scrollable(content)
+        .direction(scrollable::Direction::Horizontal(modern_scrollbar()))
+        .style(modern_scrollable_style(palette))
+}
 
 pub const FONT_BOLD: Font = Font {
     weight: font::Weight::Bold,
@@ -145,20 +301,26 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
 
 fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
     let is_macos = cfg!(target_os = "macos");
-    let menu_btn = button(centered_icon(icons::MENU, 18.0, palette.titlebar_fg))
+    let settings_active = app.active_tab == ActiveTab::Settings;
+    let settings_fg = if settings_active {
+        Color::WHITE
+    } else {
+        palette.titlebar_fg
+    };
+    let settings_btn = button(centered_icon(icons::SETTINGS, 16.0, settings_fg))
         .width(Length::Fixed(32.0))
         .height(Length::Fixed(32.0))
         .padding(0)
         .on_press(Message::ActivateTab(ActiveTab::Settings))
         .style(move |_, status| button::Style {
-            background: Some(Background::Color(
-                if matches!(status, button::Status::Hovered) {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.1)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )),
-            text_color: palette.titlebar_fg,
+            background: Some(Background::Color(if settings_active {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: settings_fg,
             border: Border {
                 radius: 6.0.into(),
                 ..Border::default()
@@ -169,7 +331,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
     let vaults_active = app.active_tab == ActiveTab::Vaults;
     let vaults_chip = title_tab_chip(
         icons::SERVER,
-        "Vaults",
+        "Workspace",
         vaults_active,
         false,
         palette,
@@ -493,24 +655,23 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         palette,
         Some(Message::ToggleAiPanel),
     );
-    let drawer_btn = titlebar_action_btn(
-        icons::PANEL_RIGHT,
-        15.0,
-        app.terminal_drawer_open && is_session,
-        is_session,
-        palette,
-        if is_session {
-            Some(Message::ToggleTerminalDrawer)
-        } else {
-            None
-        },
-    );
 
     let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
     if !is_macos {
-        bar = bar.push(menu_btn);
+        bar = bar.push(settings_btn);
     }
-    bar = bar.push(tabs_and_drag).push(ai_btn).push(drawer_btn);
+    bar = bar.push(tabs_and_drag).push(ai_btn);
+    if is_session {
+        let drawer_btn = titlebar_action_btn(
+            icons::PANEL_RIGHT,
+            15.0,
+            app.terminal_drawer_open,
+            true,
+            palette,
+            Some(Message::ToggleTerminalDrawer),
+        );
+        bar = bar.push(drawer_btn);
+    }
 
     if !is_macos {
         let win_min = icon_btn(
@@ -1204,7 +1365,7 @@ fn view_sidebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         items = items.push(item);
     }
 
-    container(scrollable(items).height(Length::Fill))
+    container(modern_scrollable(items, palette).height(Length::Fill))
         .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
@@ -2079,7 +2240,7 @@ pub fn drawer_shell_ex<'a>(
         column![
             header,
             h_divider(palette.drawer_border),
-            scrollable(body).height(Length::Fill),
+            modern_scrollable(body, palette).height(Length::Fill),
             container(footer).padding(Padding::from([14, 16])),
         ]
         .width(Length::Fill)
@@ -2097,33 +2258,6 @@ pub fn drawer_shell_ex<'a>(
         .width(Length::Fixed(width))
         .height(Length::Fill)
         .into()
-}
-
-pub fn editor_style(
-    palette: Palette,
-) -> impl Fn(&iced::Theme, iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
-    move |_, status| {
-        let (bg, border_color) = match status {
-            iced::widget::text_editor::Status::Focused { .. } => {
-                (palette.input_focus_bg, palette.input_border_focus)
-            }
-            iced::widget::text_editor::Status::Hovered => {
-                (palette.input_bg, palette.input_border_hover)
-            }
-            _ => (palette.input_bg, palette.input_border),
-        };
-        iced::widget::text_editor::Style {
-            background: Background::Color(bg),
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            placeholder: palette.fg_muted,
-            value: palette.fg,
-            selection: palette.accent,
-        }
-    }
 }
 
 pub fn modern_input_resting<'a>(
@@ -2178,6 +2312,39 @@ pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
         let prefix: String = s.chars().take(max_chars - 1).collect();
         format!("{prefix}…")
     }
+}
+
+pub fn char_visual_units(ch: char) -> usize {
+    match ch {
+        'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '1' | '.' | ',' | ':' | ';' | '!' | '|'
+        | '\'' | '"' | '(' | ')' | '[' | ']' | '/' | '-' | ' ' => 1,
+        'W' | 'M' | '@' | '%' | '&' | 'm' | 'w' => 3,
+        c if c.is_ascii_uppercase() => 3,
+        _ => 2,
+    }
+}
+
+pub fn truncate_visual_width(s: &str, max_units: usize) -> String {
+    let total_units: usize = s.chars().map(char_visual_units).sum();
+    if total_units <= max_units {
+        return s.to_string();
+    }
+    let budget = max_units.saturating_sub(2);
+    let mut used = 0usize;
+    let mut prefix = String::new();
+    for ch in s.chars() {
+        let w = char_visual_units(ch);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        prefix.push(ch);
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+pub fn clipped_col<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).width(Length::Fill).clip(true).into()
 }
 
 pub fn screen_toolbar<'a>(
@@ -2682,13 +2849,29 @@ pub fn password_field_with_toggle<'a>(
 
 pub fn view_theme_preview_card<'a>(
     selected_theme: Option<&'a str>,
+    inherited_theme: &'a str,
     picker_open: bool,
     palette: Palette,
     on_toggle_picker: Message,
     on_select: impl Fn(Option<String>) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let resolved = crate::theme::resolve_terminal_theme(selected_theme, palette.mode);
-    let label = selected_theme.unwrap_or("Inherit / Auto");
+    let custom_raw = selected_theme.map(str::trim).filter(|s| !s.is_empty());
+    let effective_raw = custom_raw.unwrap_or(inherited_theme);
+    let resolved = crate::theme::resolve_terminal_theme(Some(effective_raw), palette.mode);
+    let primary_label = if custom_raw.is_some() {
+        resolved.name
+    } else {
+        "Inherit / Auto"
+    };
+    let secondary_label = if custom_raw.is_some() {
+        if resolved.is_dark {
+            "Dark"
+        } else {
+            "Light"
+        }
+    } else {
+        resolved.name
+    };
 
     let mini_swatch = |bg: Color, c1: Color, c2: Color, c3: Color| {
         container(
@@ -2750,8 +2933,11 @@ pub fn view_theme_preview_card<'a>(
                     resolved.foreground,
                 ),
                 column![
-                    text(label).size(13.0).font(FONT_SEMIBOLD).color(palette.fg),
-                    text(resolved.name).size(11.5).color(palette.fg_muted),
+                    text(primary_label)
+                        .size(13.0)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette.fg),
+                    text(secondary_label).size(11.5).color(palette.fg_muted),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
@@ -2799,7 +2985,7 @@ pub fn view_theme_preview_card<'a>(
     }
 
     let mut list_col = Column::new().spacing(4).width(Length::Fill);
-    let auto_active = selected_theme.is_none();
+    let auto_active = custom_raw.is_none();
     list_col = list_col.push(
         button(
             container(
@@ -2844,8 +3030,9 @@ pub fn view_theme_preview_card<'a>(
     );
 
     for t in crate::theme::TERMINAL_THEMES {
-        let active = selected_theme == Some(t.name) || selected_theme == Some(t.id);
-        let msg = on_select(Some(t.name.to_string()));
+        let active = custom_raw
+            .is_some_and(|s| s.eq_ignore_ascii_case(t.id) || s.eq_ignore_ascii_case(t.name));
+        let msg = on_select(Some(t.id.to_string()));
         list_col = list_col.push(
             button(
                 container(
@@ -2901,7 +3088,7 @@ pub fn view_theme_preview_card<'a>(
 
     column![
         trigger,
-        container(scrollable(list_col).width(Length::Fill))
+        container(modern_scrollable(list_col, palette).width(Length::Fill))
             .max_height(180.0)
             .padding(6)
             .width(Length::Fill)
@@ -3124,6 +3311,166 @@ mod tests {
         assert!(
             violations.is_empty(),
             "Misaligned button layout(s) found:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn modern_scrollable_style_uses_slim_pill_thumb_and_transparent_rest_track() {
+        use iced::widget::scrollable::Status;
+        use iced::{Background, Color, Theme};
+
+        const {
+            assert!(super::MODERN_SCROLLBAR_WIDTH >= 4.0 && super::MODERN_SCROLLBAR_WIDTH <= 5.0);
+        }
+
+        for palette in [
+            crate::theme::Palette::dark(),
+            crate::theme::Palette::light(),
+        ] {
+            let style_fn = super::modern_scrollable_style(palette);
+
+            let active = style_fn(
+                &Theme::Dark,
+                Status::Active {
+                    is_horizontal_scrollbar_disabled: true,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            assert!(active.vertical_rail.background.is_none());
+            assert!(active.vertical_rail.scroller.border.radius.top_left >= 99.0);
+            let active_alpha = match active.vertical_rail.scroller.background {
+                Background::Color(c) => c.a,
+                _ => panic!("expected solid color thumb"),
+            };
+            assert!(active_alpha > 0.0 && active_alpha < 0.30);
+
+            let disabled = style_fn(
+                &Theme::Dark,
+                Status::Active {
+                    is_horizontal_scrollbar_disabled: true,
+                    is_vertical_scrollbar_disabled: true,
+                },
+            );
+            assert_eq!(
+                disabled.vertical_rail.scroller.background,
+                Background::Color(Color::TRANSPARENT)
+            );
+
+            let hovered = style_fn(
+                &Theme::Dark,
+                Status::Hovered {
+                    is_horizontal_scrollbar_hovered: false,
+                    is_vertical_scrollbar_hovered: true,
+                    is_horizontal_scrollbar_disabled: true,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            let hovered_alpha = match hovered.vertical_rail.scroller.background {
+                Background::Color(c) => c.a,
+                _ => panic!("expected solid color thumb"),
+            };
+            assert!(hovered_alpha > active_alpha);
+
+            let dragged = style_fn(
+                &Theme::Dark,
+                Status::Dragged {
+                    is_horizontal_scrollbar_dragged: false,
+                    is_vertical_scrollbar_dragged: true,
+                    is_horizontal_scrollbar_disabled: true,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            let dragged_alpha = match dragged.vertical_rail.scroller.background {
+                Background::Color(c) => c.a,
+                _ => panic!("expected solid color thumb"),
+            };
+            assert!(dragged_alpha > hovered_alpha);
+        }
+    }
+
+    #[test]
+    fn all_visible_scrollables_use_modern_scrollable() {
+        let views_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut violations = Vec::new();
+        let mut entries: Vec<_> = fs::read_dir(&views_dir)
+            .expect("read src/views")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let full_src = fs::read_to_string(&path).expect("read view file");
+            let code = match full_src.find("#[cfg(test)]") {
+                Some(idx) => &full_src[..idx],
+                None => full_src.as_str(),
+            };
+            let bytes = code.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"scrollable(") {
+                    let prev_ok = i == 0 || {
+                        let p = bytes[i - 1];
+                        !(p.is_ascii_alphanumeric() || p == b'_')
+                    };
+                    if prev_ok {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown");
+                        let is_helper_def = fname == "mod.rs"
+                            && code[..i]
+                                .rfind("\npub fn ")
+                                .or_else(|| code[..i].rfind("\nfn "))
+                                .is_some_and(|p| code[p..i].contains("fn modern_scrollable"));
+                        let open = i + "scrollable".len();
+                        if !is_helper_def {
+                            if let Some(close) = find_matching_paren(bytes, open) {
+                                let chain_end = find_chain_end(bytes, close + 1);
+                                let chain = &code[close + 1..chain_end];
+                                let hidden = chain.contains("Scrollbar::hidden()")
+                                    || chain.contains(".width(0)");
+                                if !hidden {
+                                    let line =
+                                        code[..i].bytes().filter(|&b| b == b'\n').count() + 1;
+                                    violations.push(format!(
+                                        "{fname}:{line}: raw scrollable() call should use modern_scrollable"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Non-modern scrollable(s) found:\n{}",
             violations.join("\n")
         );
     }

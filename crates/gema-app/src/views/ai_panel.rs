@@ -11,10 +11,12 @@ use gema_ai::client::AiRole;
 use gema_core::domain::AiAgentMode;
 use iced::mouse;
 use iced::widget::{
-    button, column, container, markdown, mouse_area, pick_list, row, scrollable, space, stack,
-    text, text_editor, Column, Row,
+    button, column, container, markdown, mouse_area, pick_list, row, space, stack, text,
+    text_editor, Column, Row,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Shadow, Vector,
+};
 
 use crate::icons;
 use crate::state::{
@@ -22,9 +24,28 @@ use crate::state::{
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
-    centered_icon, dialog_shell, dropdown_menu_style, dropdown_style, editor_style, h_divider,
+    centered_icon, dialog_shell, dropdown_menu_style, dropdown_style, h_divider, modern_scrollable,
     pill_btn, transparent_btn, truncate_ellipsis, FONT_MEDIUM, FONT_SEMIBOLD,
 };
+
+pub const AI_COMPOSER_WIDGET_ID: &str = "__gema_ai_composer_input__";
+pub const AI_COMPOSER_LINE_HEIGHT: f32 = 18.0;
+pub const AI_COMPOSER_MIN_LINES: usize = 1;
+pub const AI_COMPOSER_MAX_LINES: usize = 3;
+pub const AI_COMPOSER_MIN_HEIGHT: f32 = AI_COMPOSER_LINE_HEIGHT * AI_COMPOSER_MIN_LINES as f32;
+pub const AI_COMPOSER_MAX_HEIGHT: f32 = AI_COMPOSER_LINE_HEIGHT * AI_COMPOSER_MAX_LINES as f32;
+
+fn ai_composer_editor_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style {
+    move |_, _| text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        placeholder: palette.fg_muted,
+        value: palette.fg,
+        selection: palette.accent,
+    }
+}
 
 const QUICK_PROMPTS: [(&str, &str, Color); 4] = [
     (
@@ -442,9 +463,12 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
     }
 
     let timeline = container(
-        scrollable(container(feed).padding([12, 14]).width(Length::Fill))
-            .height(Length::Fill)
-            .width(Length::Fill),
+        modern_scrollable(
+            container(feed).padding([12, 14]).width(Length::Fill),
+            palette,
+        )
+        .height(Length::Fill)
+        .width(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -498,25 +522,34 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         sb.into()
     };
 
-    let editor_box = container(
-        text_editor(&app.ai_composer_content)
-            .placeholder("Ask AI (e.g. why is nginx failing?)…")
-            .size(13.0)
-            .height(Length::Fixed(64.0))
-            .padding([8, 10])
-            .style(editor_style(palette))
-            .on_action(Message::AiComposerAction),
+    let editor_box = mouse_area(
+        container(
+            text_editor(&app.ai_composer_content)
+                .id(AI_COMPOSER_WIDGET_ID)
+                .placeholder("Ask AI (e.g. why is nginx failing?)…")
+                .size(13.0)
+                .line_height(text::LineHeight::Absolute(Pixels(AI_COMPOSER_LINE_HEIGHT)))
+                .height(Length::Shrink)
+                .min_height(AI_COMPOSER_MIN_HEIGHT)
+                .max_height(AI_COMPOSER_MAX_HEIGHT)
+                .padding(0)
+                .style(ai_composer_editor_style(palette))
+                .on_action(Message::AiComposerAction),
+        )
+        .width(Length::Fill)
+        .padding([10, 10])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(timeline_bg)),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        }),
     )
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(timeline_bg)),
-        border: Border {
-            color: palette.border,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..container::Style::default()
-    });
+    .on_press(Message::FocusAiComposer)
+    .interaction(mouse::Interaction::Text);
 
     let composer = container(
         row![editor_box, action_btn]
@@ -692,22 +725,25 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
     .on_press(Message::AiPanelResizeStart)
     .interaction(mouse::Interaction::ResizingHorizontally);
 
-    container(
-        row![
-            resize_handle,
-            container(main_panel)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
+    mouse_area(
+        container(
+            row![
+                resize_handle,
+                container(main_panel)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(app.ai_panel_width))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(panel_bar_bg)),
+            ..container::Style::default()
+        }),
     )
-    .width(Length::Fixed(app.ai_panel_width))
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(panel_bar_bg)),
-        ..container::Style::default()
-    })
+    .on_press(Message::FocusAiPanel)
     .into()
 }
 
@@ -1141,4 +1177,36 @@ fn view_command_proposal<'a>(
             ..container::Style::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeMode;
+    use iced::widget::text_editor;
+
+    #[test]
+    fn ai_composer_auto_size_bounds_and_borderless_editor_style() {
+        assert_eq!(AI_COMPOSER_MIN_LINES, 1);
+        assert_eq!(AI_COMPOSER_MAX_LINES, 3);
+        assert!((AI_COMPOSER_MIN_HEIGHT - AI_COMPOSER_LINE_HEIGHT).abs() < f32::EPSILON);
+        assert!((AI_COMPOSER_MAX_HEIGHT - AI_COMPOSER_LINE_HEIGHT * 3.0).abs() < f32::EPSILON);
+        assert!((AI_COMPOSER_MIN_HEIGHT + 20.0 + 2.0 - 40.0).abs() < f32::EPSILON);
+
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let style_fn = ai_composer_editor_style(palette);
+        let theme = iced::Theme::Dark;
+
+        for status in [
+            text_editor::Status::Active,
+            text_editor::Status::Hovered,
+            text_editor::Status::Focused { is_hovered: false },
+            text_editor::Status::Focused { is_hovered: true },
+            text_editor::Status::Disabled,
+        ] {
+            let st = style_fn(&theme, status);
+            assert_eq!(st.background, Background::Color(Color::TRANSPARENT));
+            assert!((st.border.width - 0.0).abs() < f32::EPSILON);
+        }
+    }
 }

@@ -3,16 +3,16 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gema_ai::hermes::{HermesLaunchMode, HermesSession, HERMES_INSTALL_CMD};
-use iced::widget::{button, column, container, row, scrollable, space, text, Column, Row};
+use iced::widget::{button, column, container, row, space, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
 use crate::icons;
 use crate::state::{GemaApp, HermesTab, Message};
 use crate::theme::Palette;
 use crate::views::{
-    card_style, centered_icon, h_divider, pill_btn, responsive_grid, screen_toolbar,
-    search_input_box, segmented_control, toolbar_icon_btn, transparent_btn, FONT_BOLD, FONT_MEDIUM,
-    FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    card_style, centered_icon, clipped_col, h_divider, modern_scrollable, pill_btn,
+    responsive_grid, screen_toolbar, search_input_box, segmented_control, toolbar_icon_btn,
+    transparent_btn, truncate_visual_width, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -431,6 +431,7 @@ fn view_overview_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         )
         .padding(14)
         .width(Length::FillPortion(1))
+        .clip(true)
         .style(card_style(palette))
         .into()
     };
@@ -544,7 +545,7 @@ fn view_overview_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
             .push(recent_col);
     }
 
-    scrollable(page)
+    modern_scrollable(page, palette)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -590,11 +591,12 @@ fn view_sessions_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         }
     }
 
-    scrollable(
+    modern_scrollable(
         column![filter_bar, list]
             .spacing(12)
             .padding([12, 20])
             .width(Length::Fill),
+        palette,
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -619,16 +621,20 @@ fn view_skills_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Messag
                 container(
                     row![
                         icons::icon(icons::SPARKLES, 16.0, violet),
-                        text(skill)
+                        text(truncate_visual_width(skill, 30))
                             .size(13.0)
                             .font(Font::MONOSPACE)
-                            .color(palette.fg),
+                            .color(palette.fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
                     ]
                     .spacing(9)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .padding([10, 14])
                 .width(Length::Fill)
+                .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(palette.bg_elev)),
                     border: Border {
@@ -644,7 +650,7 @@ fn view_skills_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Messag
         responsive_grid(avail_w, 200.0, 10.0, cards)
     };
 
-    scrollable(
+    modern_scrollable(
         column![
             text(format!(
                 "Installed Hermes Skills ({})",
@@ -660,6 +666,7 @@ fn view_skills_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Messag
         ]
         .spacing(10)
         .padding([12, 20]),
+        palette,
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -803,27 +810,29 @@ fn view_session_row<'a>(sess: &'a HermesSession, palette: Palette) -> Element<'a
             .push(text(cwd).size(11.0).color(palette.fg_muted));
     }
 
-    button(column![top, meta].spacing(3).width(Length::Fill))
-        .width(Length::Fill)
-        .padding([8, 14])
-        .on_press(Message::HermesSessionRowClick(
-            sess.id.clone(),
-            sess.title.clone(),
-        ))
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(
-                if matches!(status, button::Status::Hovered) {
-                    palette.hover
-                } else {
-                    palette.bg_elev
-                },
-            )),
-            border: Border {
-                color: palette.border,
-                width: 1.0,
-                radius: 8.0.into(),
+    button(clipped_col(
+        column![top, meta].spacing(3).width(Length::Fill),
+    ))
+    .width(Length::Fill)
+    .padding([8, 14])
+    .on_press(Message::HermesSessionRowClick(
+        sess.id.clone(),
+        sess.title.clone(),
+    ))
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                palette.bg_elev
             },
-            ..button::Style::default()
-        })
-        .into()
+        )),
+        border: Border {
+            color: palette.border,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    })
+    .into()
 }

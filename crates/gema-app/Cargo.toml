@@ -17,6 +17,7 @@ gema-sync.workspace = true
 gema-term.workspace = true
 iced.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

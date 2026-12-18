@@ -1,15 +1,14 @@
 //! Fuzzy Command Palette modal (`Ctrl+K` / `Ctrl+Shift+P` or `Cmd+K` / `Cmd+Shift+P`).
 
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, text, text_input, Column,
-    Id as WidgetId,
+    button, column, container, mouse_area, row, text, text_input, Column, Id as WidgetId,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::icons;
 use crate::state::{GemaApp, Message, PaletteAction, PaletteEntry, COMMAND_PALETTE_INPUT_ID};
 use crate::theme::{Palette, ThemeMode};
-use crate::views::{FONT_MEDIUM, FONT_SEMIBOLD};
+use crate::views::{modern_scrollable, FONT_MEDIUM, FONT_SEMIBOLD};
 
 pub fn view_command_palette<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let entries = app.filtered_palette_entries();
@@ -96,7 +95,7 @@ pub fn view_command_palette<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
         }
     }
 
-    let results = scrollable(list_col)
+    let results = modern_scrollable(list_col, palette)
         .width(Length::Fill)
         .height(Length::Shrink);
 

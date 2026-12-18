@@ -1,17 +1,17 @@
 //! Vault Markdown Notes master-detail workspace matching Lintas Terminal (`NotesScreen.tsx`).
 
 use iced::widget::{
-    button, column, container, markdown, row, scrollable, space, text, text_editor, text_input,
-    Column, Row,
+    button, column, container, markdown, mouse_area, row, scrollable, space, text, text_editor,
+    text_input, Column, Row,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
-use crate::state::{GemaApp, Message, NotesViewMode};
+use crate::state::{ContextMenuItem, GemaApp, Message, NotesViewMode};
 use crate::theme::Palette;
 use crate::views::{
-    editor_style, ghost_btn, h_divider, search_input_box, segmented_control, toolbar_icon_btn,
-    truncate_ellipsis, v_divider, FONT_MEDIUM, FONT_SEMIBOLD,
+    ghost_btn, h_divider, modern_scrollable, search_input_box, segmented_control, toolbar_icon_btn,
+    truncate_ellipsis, truncate_visual_width, v_divider, FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -64,7 +64,12 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
 
     let mut list_col = Column::new()
         .spacing(6)
-        .padding([8, 10])
+        .padding(Padding {
+            top: 8.0,
+            right: 12.0,
+            bottom: 10.0,
+            left: 10.0,
+        })
         .width(Length::Fill);
     if filtered.is_empty() {
         list_col = list_col.push(
@@ -82,43 +87,31 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
     } else {
         for note in filtered {
             let is_active = app.notes_ui.selected_id.as_deref() == Some(note.id.as_str());
-            let title_text = if note.title.trim().is_empty() {
-                "Untitled note".to_string()
-            } else {
-                truncate_ellipsis(&note.title, 34)
-            };
-            let cleaned_preview: String = note
-                .content
-                .chars()
-                .map(|c| match c {
-                    '#' | '*' | '`' | '>' | '\n' | '\r' => ' ',
-                    other => other,
-                })
-                .collect();
-            let trimmed_preview = cleaned_preview
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let preview_str = if trimmed_preview.is_empty() {
-                "Empty note".to_string()
-            } else {
-                truncate_ellipsis(&trimmed_preview, 72)
-            };
+            let title_text = format_note_title(&note.title);
+            let preview_str = format_note_preview(&note.content);
             let short_date = format_short_date(&note.updated_at);
 
             let mut meta_row = Row::new()
                 .spacing(8)
+                .width(Length::Fill)
                 .align_y(Alignment::Center)
-                .push(text(short_date).size(11.0).color(palette.fg_muted));
+                .push(
+                    text(short_date)
+                        .size(11.0)
+                        .color(palette.fg_muted)
+                        .wrapping(text::Wrapping::None),
+                );
             if !note.tags.is_empty() {
                 let mut t_row = Row::new().spacing(4).align_y(Alignment::Center);
                 for tag in note.tags.iter().take(2) {
+                    let tag_label = format!("#{}", truncate_ellipsis(tag, 14));
                     t_row = t_row.push(
                         container(
-                            text(format!("#{tag}"))
+                            text(tag_label)
                                 .size(10.5)
                                 .font(FONT_MEDIUM)
-                                .color(palette.accent),
+                                .color(palette.accent)
+                                .wrapping(text::Wrapping::None),
                         )
                         .padding([1, 6])
                         .style(move |_| container::Style {
@@ -134,25 +127,32 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
                 meta_row = meta_row.push(space::horizontal()).push(t_row);
             }
 
-            let card = button(
-                container(
-                    column![
-                        text(title_text)
-                            .size(13.5)
-                            .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .wrapping(text::Wrapping::None),
-                        text(preview_str)
-                            .size(12.0)
-                            .color(palette.fg_muted)
-                            .wrapping(text::Wrapping::None),
-                        meta_row,
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
-                )
-                .padding([10, 12])
+            let card_body = container(
+                column![
+                    text(title_text)
+                        .size(13.5)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette.fg)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None),
+                    text(preview_str)
+                        .size(12.0)
+                        .color(palette.fg_muted)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None),
+                    meta_row,
+                ]
+                .spacing(4)
                 .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .clip(true);
+
+            let card = button(
+                container(card_body)
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .clip(true),
             )
             .width(Length::Fill)
             .padding(0)
@@ -180,7 +180,33 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
                 }
             });
 
-            list_col = list_col.push(card);
+            let card_ctx_items = vec![
+                ContextMenuItem {
+                    label: "Open".to_string(),
+                    icon: Some(icons::FILE_TEXT),
+                    danger: false,
+                    divider_before: false,
+                    action: Box::new(Message::NotesSelect(note.id.clone())),
+                },
+                ContextMenuItem {
+                    label: "Copy Content".to_string(),
+                    icon: Some(icons::COPY),
+                    danger: false,
+                    divider_before: false,
+                    action: Box::new(Message::NotesCopyById(note.id.clone())),
+                },
+                ContextMenuItem {
+                    label: "Delete".to_string(),
+                    icon: Some(icons::TRASH),
+                    danger: true,
+                    divider_before: true,
+                    action: Box::new(Message::NotesDelete(note.id.clone())),
+                },
+            ];
+
+            let wrapped_card =
+                mouse_area(card).on_right_press(Message::OpenContextMenu(card_ctx_items));
+            list_col = list_col.push(wrapped_card);
         }
     }
 
@@ -188,7 +214,7 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
         column![
             master_header,
             h_divider(palette.border),
-            scrollable(list_col)
+            modern_scrollable(list_col, palette)
                 .width(Length::Fill)
                 .height(Length::Fill),
         ]
@@ -197,6 +223,7 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
     )
     .width(Length::Fixed(320.0))
     .height(Length::Fill)
+    .clip(true)
     .style(move |_| container::Style {
         background: Some(Background::Color(palette.bg_elev)),
         ..container::Style::default()
@@ -412,18 +439,67 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
             ..container::Style::default()
         });
 
-        let editor_widget = container(
-            text_editor(&app.notes_ui.editor)
-                .placeholder("Write Markdown notes here…")
-                .on_action(Message::NotesEditorAction)
-                .font(Font::MONOSPACE)
-                .size(13.5)
-                .height(Length::Fill)
-                .style(editor_style(palette)),
+        let editor_ctx_items = vec![
+            ContextMenuItem {
+                label: "Copy".to_string(),
+                icon: Some(icons::COPY),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::NotesEditorCopy),
+            },
+            ContextMenuItem {
+                label: "Cut".to_string(),
+                icon: Some(icons::PENCIL),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::NotesEditorCut),
+            },
+            ContextMenuItem {
+                label: "Paste".to_string(),
+                icon: Some(icons::DOWNLOAD),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::NotesEditorPaste),
+            },
+            ContextMenuItem {
+                label: "Select All".to_string(),
+                icon: Some(icons::FILE_TEXT),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::NotesEditorSelectAll),
+            },
+            ContextMenuItem {
+                label: "Copy Full Note".to_string(),
+                icon: Some(icons::COPY),
+                danger: false,
+                divider_before: true,
+                action: Box::new(Message::NotesCopyContent),
+            },
+            ContextMenuItem {
+                label: "Save Note".to_string(),
+                icon: Some(icons::CHECK),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::NotesSave),
+            },
+        ];
+
+        let editor_widget: Element<'a, Message> = mouse_area(
+            container(
+                text_editor(&app.notes_ui.editor)
+                    .placeholder("Write Markdown notes here…")
+                    .on_action(Message::NotesEditorAction)
+                    .font(Font::MONOSPACE)
+                    .size(13.5)
+                    .padding([16, 20])
+                    .height(Length::Fill)
+                    .style(notes_editor_style(palette)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(14);
+        .on_right_press(Message::OpenContextMenu(editor_ctx_items))
+        .into();
 
         let preview_content: Element<'a, Message> = if app.notes_ui.preview_items.is_empty() {
             container(
@@ -439,14 +515,14 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
                 markdown::Settings::with_text_size(14, app.theme()),
             )
             .map(Message::NotesLinkClicked);
-            scrollable(container(md).padding([18, 24]).width(Length::Fill))
+            modern_scrollable(container(md).padding([18, 24]).width(Length::Fill), palette)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         };
 
         let body: Element<'a, Message> = match app.notes_ui.view_mode {
-            NotesViewMode::Edit => editor_widget.into(),
+            NotesViewMode::Edit => editor_widget,
             NotesViewMode::Preview => preview_content,
             NotesViewMode::Split => row![
                 container(editor_widget).width(Length::FillPortion(1)),
@@ -480,6 +556,18 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn notes_editor_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style {
+    move |_, _| text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        placeholder: palette.placeholder,
+        value: palette.fg,
+        selection: palette.selection_bg,
+    }
 }
 
 fn tag_chip<'a>(
@@ -520,6 +608,34 @@ fn tag_chip<'a>(
     .into()
 }
 
+const NOTE_CARD_TITLE_MAX_UNITS: usize = 54;
+const NOTE_CARD_PREVIEW_MAX_UNITS: usize = 66;
+
+fn format_note_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        "Untitled note".to_string()
+    } else {
+        truncate_visual_width(trimmed, NOTE_CARD_TITLE_MAX_UNITS)
+    }
+}
+
+fn format_note_preview(content: &str) -> String {
+    let cleaned: String = content
+        .chars()
+        .map(|c| match c {
+            '#' | '*' | '`' | '>' | '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        "Empty note".to_string()
+    } else {
+        truncate_visual_width(&trimmed, NOTE_CARD_PREVIEW_MAX_UNITS)
+    }
+}
+
 fn format_short_date(raw: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
         dt.with_timezone(&chrono::Local)
@@ -529,5 +645,70 @@ fn format_short_date(raw: &str) -> String {
         raw[..10].to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::char_visual_units;
+
+    #[test]
+    fn note_card_title_and_preview_truncate_cleanly_for_320px_card() {
+        assert_eq!(format_note_title(""), "Untitled note");
+        assert_eq!(format_note_title("   "), "Untitled note");
+        assert_eq!(format_note_title("Mikrotik Client"), "Mikrotik Client");
+
+        let long_caps_title = format_note_title("CLEAN MALWARE PANTINUGROHO PRODUCTION SERVER");
+        assert!(long_caps_title.ends_with('…'));
+        let caps_units: usize = long_caps_title.chars().map(char_visual_units).sum();
+        assert!(caps_units <= NOTE_CARD_TITLE_MAX_UNITS);
+
+        assert_eq!(format_note_preview(""), "Empty note");
+        assert_eq!(format_note_preview("###   \n***"), "Empty note");
+
+        let samples = [
+            "103.180.196.68:2277 AAK-Server serversiakad @@KmZ9911223344",
+            "## Development :\n`MONGODB_HOST = 103.180.196.244` MONGODB_PORT=27017",
+            "Act as a Senior Full-Stack Software Quality Assurance Engineer reviewing code",
+        ];
+        for sample in samples {
+            let preview = format_note_preview(sample);
+            assert!(preview.ends_with('…'), "expected ellipsis in {preview:?}");
+            assert!(!preview.contains('#') && !preview.contains('`') && !preview.contains('\n'));
+            assert!(
+                preview.chars().count() <= 42,
+                "preview too long ({} chars): {preview:?}",
+                preview.chars().count()
+            );
+            let units: usize = preview.chars().map(char_visual_units).sum();
+            assert!(
+                units <= NOTE_CARD_PREVIEW_MAX_UNITS,
+                "preview visual units {units} exceeded budget: {preview:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notes_editor_style_is_borderless_and_transparent_in_all_states() {
+        use iced::widget::text_editor::Status;
+        use iced::Theme;
+
+        for palette in [Palette::dark(), Palette::light()] {
+            let style_fn = notes_editor_style(palette);
+            for status in [
+                Status::Active,
+                Status::Hovered,
+                Status::Focused { is_hovered: false },
+                Status::Focused { is_hovered: true },
+                Status::Disabled,
+            ] {
+                let style = style_fn(&Theme::Dark, status);
+                assert_eq!(style.background, Background::Color(Color::TRANSPARENT));
+                assert_eq!(style.border.width, 0.0);
+                assert_eq!(style.border.color, Color::TRANSPARENT);
+                assert_eq!(style.value, palette.fg);
+            }
+        }
     }
 }

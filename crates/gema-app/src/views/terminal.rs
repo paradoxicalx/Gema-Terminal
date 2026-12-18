@@ -5,8 +5,7 @@
 use gema_ssh::ConnectionStep;
 use iced::widget::pane_grid::{self, Axis, PaneGrid};
 use iced::widget::{
-    button, canvas, column, container, mouse_area, row, scrollable, space, stack, text, text_input,
-    Column, Row,
+    button, canvas, column, container, mouse_area, row, space, stack, text, text_input, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
@@ -22,8 +21,8 @@ use crate::terminal_view::{
 use crate::theme::{Palette, ThemeMode, TERMINAL_THEMES};
 use crate::views::{
     centered_icon, dialog_shell, field_card_style, h_divider, modern_checkbox, modern_field,
-    pill_btn, primary_action_btn, search_input_box, transparent_btn, truncate_ellipsis, v_divider,
-    FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, TERMINAL_DRAWER_WIDTH,
+    modern_scrollable, pill_btn, primary_action_btn, search_input_box, transparent_btn,
+    truncate_ellipsis, v_divider, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, TERMINAL_DRAWER_WIDTH,
 };
 
 pub fn view_session_tab<'a>(
@@ -278,7 +277,7 @@ fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 Message::SplitTargetSearchChanged,
             ),
             container(
-                scrollable(host_list)
+                modern_scrollable(host_list, palette)
                     .width(Length::Fill)
                     .height(Length::Shrink),
             )
@@ -364,7 +363,7 @@ fn view_connection_logs_box<'a>(
     }
 
     container(
-        scrollable(log_col)
+        modern_scrollable(log_col, palette)
             .width(Length::Fill)
             .height(Length::Shrink),
     )
@@ -586,7 +585,8 @@ fn view_pane_body<'a>(
         }
         PaneStatus::Connected | PaneStatus::Exited(_) => {
             let tab_id = tab.id;
-            let show_autocomplete = is_focused
+            let term_kbd_focused = app.terminal_receives_keyboard(is_focused, session.find.open);
+            let show_autocomplete = term_kbd_focused
                 && app.settings.terminal_autocomplete
                 && !session.snapshot.is_alt_screen
                 && !session.autocomplete.suggestions.is_empty();
@@ -594,7 +594,7 @@ fn view_pane_body<'a>(
             let term_canvas: Element<'_, crate::terminal_view::TerminalMessage> =
                 canvas(TerminalCanvas {
                     pane,
-                    is_focused,
+                    is_focused: term_kbd_focused,
                     autocomplete_open: show_autocomplete,
                     font_size: f32::from(app.settings.terminal_font_size),
                     line_height: app.settings.terminal_line_height,
@@ -1131,12 +1131,16 @@ fn view_terminal_drawer<'a>(
                             .color(palette.fg_muted),
                     );
                 }
-                container(scrollable(lcol).width(Length::Fill).height(Length::Shrink))
-                    .max_height(140.0)
-                    .padding(8)
-                    .width(Length::Fill)
-                    .style(field_card_style(palette))
-                    .into()
+                container(
+                    modern_scrollable(lcol, palette)
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                )
+                .max_height(140.0)
+                .padding(8)
+                .width(Length::Fill)
+                .style(field_card_style(palette))
+                .into()
             };
 
             let hist_enabled = app.settings.save_command_history;
@@ -1270,7 +1274,19 @@ fn view_terminal_drawer<'a>(
             .width(Length::Fill)
             .style(field_card_style(palette));
 
-            let auto_active = app.settings.terminal_theme == "auto";
+            let active_pane = tab.panes.get(tab.focused_pane);
+            let raw_theme = active_pane
+                .and_then(|p| app.resolve_pane_raw_theme(p))
+                .unwrap_or(app.settings.terminal_theme.as_str());
+            let auto_active = raw_theme.eq_ignore_ascii_case("auto");
+            let effective_theme = active_pane
+                .map(|p| app.resolve_pane_theme(p))
+                .unwrap_or_else(|| {
+                    crate::theme::resolve_terminal_theme(
+                        Some(&app.settings.terminal_theme),
+                        app.theme_mode,
+                    )
+                });
             let mut col = Column::new().spacing(8).push(font_row).push(pill_btn(
                 None,
                 "Auto (Follow UI Theme)",
@@ -1290,12 +1306,12 @@ fn view_terminal_drawer<'a>(
                     palette.fg
                 },
                 palette.border,
-                Message::SetTerminalTheme("auto".to_string()),
+                Message::SetActiveTerminalTheme(tab.id, "auto".to_string()),
             ));
 
             let cyan = Color::from_rgb8(0x38, 0xbd, 0xf8);
             for t in TERMINAL_THEMES {
-                let active = app.settings.terminal_theme == t.id;
+                let active = !auto_active && effective_theme.id == t.id;
                 let mini_preview = container(
                     column![
                         text("$ ls -la")
@@ -1348,7 +1364,7 @@ fn view_terminal_drawer<'a>(
                     button(card_row)
                         .padding([8, 10])
                         .width(Length::Fill)
-                        .on_press(Message::SetTerminalTheme(t.id.to_string()))
+                        .on_press(Message::SetActiveTerminalTheme(tab.id, t.id.to_string()))
                         .style(move |_, status| button::Style {
                             background: Some(Background::Color(if active {
                                 palette.selected
@@ -1380,20 +1396,26 @@ fn view_terminal_drawer<'a>(
         }
     };
 
-    let body =
-        scrollable(container(tab_content).padding(12).width(Length::Fill)).height(Length::Fill);
+    let body = modern_scrollable(
+        container(tab_content).padding(12).width(Length::Fill),
+        palette,
+    )
+    .height(Length::Fill);
 
-    container(column![
-        single_header,
-        h_divider(palette.drawer_border),
-        body,
-    ])
-    .width(Length::Fixed(TERMINAL_DRAWER_WIDTH))
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(drawer_bg)),
-        ..container::Style::default()
-    })
+    mouse_area(
+        container(column![
+            single_header,
+            h_divider(palette.drawer_border),
+            body,
+        ])
+        .width(Length::Fixed(TERMINAL_DRAWER_WIDTH))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(drawer_bg)),
+            ..container::Style::default()
+        }),
+    )
+    .on_press(Message::UnfocusTerminal)
     .into()
 }
 
@@ -2378,7 +2400,7 @@ fn view_autocomplete_popup<'a>(
 
     let card = container(
         column![
-            container(scrollable(rows_col).height(Length::Shrink)).padding(6),
+            container(modern_scrollable(rows_col, palette).height(Length::Shrink),).padding(6),
             footer,
         ]
         .spacing(0),

@@ -1,0 +1,8 @@
+{$GEMA_DOMAIN:sync.example.com} {
+	encode gzip
+
+	reverse_proxy gema-server:8080 {
+		header_up Host {upstream_hostport}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

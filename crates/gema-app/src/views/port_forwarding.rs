@@ -1,17 +1,16 @@
 //! Port Forwarding screen matching Lintas Terminal (`PortForwardingScreen.tsx`).
 
 use gema_core::domain::{HostsViewPref, PortForward, PortForwardType};
-use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, stack, text, Column,
-};
+use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, PfSortPref};
 use crate::theme::Palette;
 use crate::views::{
-    dropdown_menu_card, responsive_grid, screen_toolbar, search_input_box, section_heading,
-    split_action_btn, toolbar_icon_btn, truncate_ellipsis, FONT_BOLD, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    clipped_col, dropdown_menu_card, modern_scrollable, responsive_grid, screen_toolbar,
+    search_input_box, section_heading, split_action_btn, toolbar_icon_btn, truncate_visual_width,
+    FONT_BOLD, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_port_forwarding_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -88,9 +87,12 @@ pub fn view_port_forwarding_screen<'a>(app: &'a GemaApp, palette: Palette) -> El
 
     let base = column![
         toolbar,
-        scrollable(container(content).padding([16, 24]).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill),
+        modern_scrollable(
+            container(content).padding([16, 24]).width(Length::Fill),
+            palette
+        )
+        .width(Length::Fill)
+        .height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -345,35 +347,43 @@ fn view_pf_card<'a>(
     );
 
     let height = if is_list { 52.0 } else { 66.0 };
+    let label_units = if is_list { 90 } else { 42 };
+    let map_units = if is_list { 120 } else { 46 };
     let card_btn = button(
         container(
             row![
                 badge,
-                column![
-                    text(truncate_ellipsis(&pf.label, 34))
-                        .size(13.5)
-                        .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(truncate_ellipsis(&mapping, 42))
-                        .size(11.5)
-                        .font(Font::MONOSPACE)
-                        .color(palette.fg_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
+                clipped_col(
+                    column![
+                        text(truncate_visual_width(&pf.label, label_units))
+                            .size(13.5)
+                            .font(FONT_SEMIBOLD)
+                            .color(palette.fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text(truncate_visual_width(&mapping, map_units))
+                            .size(11.5)
+                            .font(Font::MONOSPACE)
+                            .color(palette.fg_muted)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ),
                 row![toggle_btn, more_btn]
                     .spacing(4)
                     .align_y(Alignment::Center),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding([0, 12])
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .clip(true),
     )
     .width(Length::Fill)
     .height(Length::Fixed(height))

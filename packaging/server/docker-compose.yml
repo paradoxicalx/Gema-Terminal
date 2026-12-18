@@ -1,0 +1,35 @@
+services:
+  gema-server:
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    container_name: gema-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      GEMA_BIND_ADDR: 0.0.0.0:8080
+      GEMA_DB_PATH: /data/gema-server.db
+    volumes:
+      - gema_data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: gema-caddy
+    restart: unless-stopped
+    depends_on:
+      - gema-server
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  gema_data:
+  caddy_data:
+  caddy_config:

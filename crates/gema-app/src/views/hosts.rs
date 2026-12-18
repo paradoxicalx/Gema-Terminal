@@ -2,9 +2,9 @@
 
 use gema_core::domain::{Group, Host, HostsSortPref, HostsViewPref};
 use gema_core::quick_connect::parse_quick_connect;
+use iced::mouse;
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, stack, text, text_input, Column,
-    Row,
+    button, column, container, mouse_area, row, space, stack, text, text_input, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
@@ -16,8 +16,8 @@ use crate::state::{
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
-    dialog_shell, ghost_btn, h_divider, modern_field, modern_input, responsive_grid,
-    section_heading, toolbar_icon_btn, truncate_ellipsis, v_divider_fixed,
+    clipped_col, dialog_shell, ghost_btn, h_divider, modern_field, modern_input, modern_scrollable,
+    responsive_grid, section_heading, toolbar_icon_btn, truncate_visual_width, v_divider_fixed,
     view_vault_switcher_chip, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
@@ -381,7 +381,7 @@ pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
         ));
     }
 
-    let scroll = scrollable(
+    let scroll = modern_scrollable(
         container(sections)
             .padding(Padding {
                 top: 4.0,
@@ -390,6 +390,7 @@ pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
                 left: 20.0,
             })
             .width(Length::Fill),
+        palette,
     )
     .height(Length::Fill);
 
@@ -643,7 +644,7 @@ fn view_tag_filter_popover_overlay<'a>(app: &'a GemaApp, palette: Palette) -> El
         container(
             column![
                 search_row,
-                container(scrollable(list_col).width(Length::Fill))
+                container(modern_scrollable(list_col, palette).width(Length::Fill))
                     .max_height(220.0)
                     .width(Length::Fill),
                 h_divider(palette.border),
@@ -752,52 +753,53 @@ fn view_group_card<'a>(
         format!("{count} Hosts")
     };
 
-    let edit_btn = toolbar_icon_btn(
-        icons::PENCIL,
-        false,
-        palette,
-        Message::OpenEditGroupDrawer(group.id.clone()),
-    );
-
+    let hovered = app.hovered_group_id.as_deref() == Some(group.id.as_str());
     let min_h = if is_list { 50.0 } else { 64.0 };
 
-    let card_btn = button(
-        container(
-            row![
-                badge,
-                column![
-                    text(truncate_ellipsis(&group.name, 28))
-                        .size(13.5)
-                        .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(sub)
-                        .size(12.0)
-                        .color(palette.fg_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                edit_btn,
+    let title_units = if is_list { 90 } else { 36 };
+    let sub_units = if is_list { 100 } else { 38 };
+    let mut card_row = row![
+        badge,
+        clipped_col(
+            column![
+                text(truncate_visual_width(&group.name, title_units))
+                    .size(13.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.fg)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
+                text(truncate_visual_width(&sub, sub_units))
+                    .size(12.0)
+                    .color(palette.fg_muted)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
             ]
-            .spacing(12)
-            .align_y(Alignment::Center)
+            .spacing(2)
             .width(Length::Fill),
-        )
+        ),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    if hovered {
+        card_row = card_row.push(toolbar_icon_btn(
+            icons::PENCIL,
+            false,
+            palette,
+            Message::OpenEditGroupDrawer(group.id.clone()),
+        ));
+    }
+
+    let card_container = container(card_row)
         .padding([0.0, 14.0])
         .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(min_h))
-    .padding(0)
-    .on_press(Message::SelectGroup(Some(group.id.clone())))
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
+        .height(Length::Fixed(min_h))
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(move |_| container::Style {
             background: Some(Background::Color(palette.bg_elev)),
-            text_color: palette.fg,
+            text_color: Some(palette.fg),
             border: Border {
                 color: if hovered {
                     palette.accent
@@ -821,9 +823,8 @@ fn view_group_card<'a>(
             } else {
                 palette.shadow_card()
             },
-            ..button::Style::default()
-        }
-    });
+            ..container::Style::default()
+        });
 
     let ctx_items = vec![
         ContextMenuItem {
@@ -849,8 +850,12 @@ fn view_group_card<'a>(
         },
     ];
 
-    mouse_area(container(card_btn).width(Length::Fill))
+    mouse_area(card_container)
+        .on_enter(Message::HoverGroupCard(group.id.clone()))
+        .on_exit(Message::LeaveGroupCard(group.id.clone()))
+        .on_press(Message::SelectGroup(Some(group.id.clone())))
         .on_right_press(Message::OpenContextMenu(ctx_items))
+        .interaction(mouse::Interaction::Pointer)
         .into()
 }
 
@@ -892,9 +897,12 @@ fn view_host_card<'a>(
     if !host.tags.is_empty() {
         parts.push(host.tags.join(", "));
     }
-    let subtitle = truncate_ellipsis(&parts.join(", "), 34);
+    let title_units = if is_list { 90 } else { 36 };
+    let sub_units = if is_list { 100 } else { 38 };
+    let subtitle = truncate_visual_width(&parts.join(", "), sub_units);
 
     let selected = app.selected_host_id.as_deref() == Some(host.id.as_str());
+    let hovered = app.hovered_host_id.as_deref() == Some(host.id.as_str());
 
     let mut right_icons = Row::new().spacing(4).align_y(Alignment::Center);
     if host.favorite {
@@ -904,78 +912,71 @@ fn view_host_card<'a>(
             Color::from_rgb8(0xf5, 0x9e, 0x0b),
         )));
     }
-    right_icons = right_icons.push(toolbar_icon_btn(
-        icons::PENCIL,
-        false,
-        palette,
-        Message::OpenEditHostDrawer(host.id.clone()),
-    ));
+    if hovered {
+        right_icons = right_icons.push(toolbar_icon_btn(
+            icons::PENCIL,
+            false,
+            palette,
+            Message::OpenEditHostDrawer(host.id.clone()),
+        ));
+    }
 
     let min_h = if is_list { 50.0 } else { 64.0 };
+    let highlighted = selected || hovered;
 
-    let card_btn = button(
-        container(
-            row![
-                badge,
+    let card_container = container(
+        row![
+            badge,
+            clipped_col(
                 column![
-                    text(truncate_ellipsis(&host.label, 28))
+                    text(truncate_visual_width(&host.label, title_units))
                         .size(13.5)
                         .font(FONT_SEMIBOLD)
                         .color(palette.fg)
+                        .width(Length::Fill)
                         .wrapping(text::Wrapping::None),
                     text(subtitle)
                         .size(12.0)
                         .color(palette.fg_muted)
+                        .width(Length::Fill)
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                right_icons,
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .padding([0.0, 14.0])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Alignment::Center),
+            ),
+            right_icons,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fixed(min_h))
-    .padding(0)
-    .on_press(Message::SelectHostCard(Some(host.id.clone())))
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let highlighted = selected || hovered;
-        button::Style {
-            background: Some(Background::Color(palette.bg_elev)),
-            text_color: palette.fg,
-            border: Border {
-                color: if highlighted {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-                width: if selected || hovered { 1.5 } else { 1.0 },
-                radius: 12.0.into(),
-            },
-            shadow: if highlighted {
-                Shadow {
-                    color: Color::from_rgba(
-                        palette.accent.r,
-                        palette.accent.g,
-                        palette.accent.b,
-                        0.32,
-                    ),
-                    offset: Vector::new(0.0, 1.0),
-                    blur_radius: 5.0,
-                }
+    .padding([0.0, 14.0])
+    .align_y(Alignment::Center)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg_elev)),
+        text_color: Some(palette.fg),
+        border: Border {
+            color: if highlighted {
+                palette.accent
             } else {
-                palette.shadow_card()
+                palette.border
             },
-            ..button::Style::default()
-        }
+            width: if highlighted { 1.5 } else { 1.0 },
+            radius: 12.0.into(),
+        },
+        shadow: if highlighted {
+            Shadow {
+                color: Color::from_rgba(palette.accent.r, palette.accent.g, palette.accent.b, 0.32),
+                offset: Vector::new(0.0, 1.0),
+                blur_radius: 5.0,
+            }
+        } else {
+            palette.shadow_card()
+        },
+        ..container::Style::default()
     });
 
     let ctx_items = vec![
@@ -1027,9 +1028,13 @@ fn view_host_card<'a>(
         },
     ];
 
-    mouse_area(container(card_btn).width(Length::Fill))
+    mouse_area(card_container)
+        .on_enter(Message::HoverHostCard(host.id.clone()))
+        .on_exit(Message::LeaveHostCard(host.id.clone()))
+        .on_press(Message::SelectHostCard(Some(host.id.clone())))
         .on_double_click(Message::OpenHostTerminal(host.id.clone()))
         .on_right_press(Message::OpenContextMenu(ctx_items))
+        .interaction(mouse::Interaction::Pointer)
         .into()
 }
 
@@ -1571,7 +1576,7 @@ pub fn view_import_modal<'a>(
             actions = row![
                 ghost_btn(None, "Later", palette, Message::CloseImportModal),
                 button(
-                    text("Import .lintas.json")
+                    text("Import Gema Backup")
                         .size(13.0)
                         .font(FONT_SEMIBOLD)
                         .color(palette.accent),
@@ -2359,7 +2364,7 @@ pub fn view_import_modal<'a>(
                 row![filter_bar, select_all_btn]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                container(scrollable(scroll_col).width(Length::Fill))
+                container(modern_scrollable(scroll_col, palette).width(Length::Fill))
                     .max_height(300.0)
                     .width(Length::Fill),
             ]

@@ -1114,6 +1114,8 @@ pub fn view_host_drawer<'a>(
                     .color(palette.fg_muted),
                 view_theme_preview_card(
                     draft.theme.as_deref(),
+                    app.resolve_inherited_group_theme(draft.group_id.as_deref())
+                        .unwrap_or(app.settings.terminal_theme.as_str()),
                     draft.show_theme_picker,
                     palette,
                     Message::HostDraftToggleThemePicker,
@@ -1514,6 +1516,8 @@ pub fn view_group_drawer<'a>(
                 .color(palette.fg_muted),
             view_theme_preview_card(
                 draft.theme.as_deref(),
+                app.resolve_inherited_group_theme(draft.parent_id.as_deref())
+                    .unwrap_or(app.settings.terminal_theme.as_str()),
                 draft.show_theme_picker,
                 palette,
                 Message::GroupDraftToggleThemePicker,

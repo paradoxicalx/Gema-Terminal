@@ -1,15 +1,15 @@
 //! Known Hosts screen matching Lintas Terminal (`KnownHostsScreen.tsx`).
 
 use gema_core::domain::HostsViewPref;
-use iced::widget::{button, column, container, row, scrollable, space, text, Column};
+use iced::widget::{button, column, container, row, space, text, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::icons;
 use crate::state::{GemaApp, Message};
 use crate::theme::Palette;
 use crate::views::{
-    ghost_btn, responsive_grid, screen_toolbar, search_input_box, section_heading,
-    toolbar_icon_btn, truncate_ellipsis, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    clipped_col, ghost_btn, modern_scrollable, responsive_grid, screen_toolbar, search_input_box,
+    section_heading, toolbar_icon_btn, truncate_visual_width, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -87,8 +87,13 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
                 } else {
                     format!("{}:{}", kh.host, kh.port)
                 };
-                let fp = truncate_ellipsis(&kh.fingerprint, 28);
-                let sub = format!("{} · {}", kh.key_type, fp);
+                let title_units = if is_list { 90 } else { 36 };
+                let sub_units = if is_list { 120 } else { 36 };
+                let host_text = truncate_visual_width(&host_label, title_units);
+                let sub_text = truncate_visual_width(
+                    &format!("{} · {}", kh.key_type, kh.fingerprint),
+                    sub_units,
+                );
 
                 let icon_badge = container(icons::icon(icons::FINGERPRINT, 18.0, Color::WHITE))
                     .width(Length::Fixed(38.0))
@@ -134,28 +139,34 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
                 container(
                     row![
                         icon_badge,
-                        column![
-                            text(truncate_ellipsis(&host_label, 34))
-                                .size(13.5)
-                                .font(FONT_SEMIBOLD)
-                                .color(palette.fg)
-                                .wrapping(text::Wrapping::None),
-                            text(sub)
-                                .size(11.5)
-                                .color(palette.fg_muted)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
+                        clipped_col(
+                            column![
+                                text(host_text)
+                                    .size(13.5)
+                                    .font(FONT_SEMIBOLD)
+                                    .color(palette.fg)
+                                    .width(Length::Fill)
+                                    .wrapping(text::Wrapping::None),
+                                text(sub_text)
+                                    .size(11.5)
+                                    .color(palette.fg_muted)
+                                    .width(Length::Fill)
+                                    .wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                        ),
                         remove_btn,
                     ]
                     .spacing(12)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
                 )
                 .width(Length::Fill)
                 .height(Length::Fixed(height))
                 .padding([0, 12])
                 .align_y(Alignment::Center)
+                .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(palette.bg_elev)),
                     border: Border {
@@ -177,15 +188,18 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
             }
             content = content.push(list_col);
         } else {
-            content = content.push(responsive_grid(avail_w, 230.0, 12.0, cards));
+            content = content.push(responsive_grid(avail_w, 250.0, 12.0, cards));
         }
     }
 
     column![
         toolbar,
-        scrollable(container(content).padding([16, 20]).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill),
+        modern_scrollable(
+            container(content).padding([16, 20]).width(Length::Fill),
+            palette
+        )
+        .width(Length::Fill)
+        .height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)

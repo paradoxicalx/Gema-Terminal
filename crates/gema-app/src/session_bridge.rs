@@ -771,9 +771,17 @@ impl SessionBridge {
                 tab_id,
                 pane_id,
                 jumps,
-                host_id,
+                host_id.clone(),
                 key_id,
             );
+
+            let detect_host_id = host_id.filter(|hid| {
+                store
+                    .get_host(hid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.os_hint.as_deref().is_none_or(|s| s.trim().is_empty()))
+            });
 
             let connect_res =
                 SshSession::connect_interactive_via_jumps(hop_configs, config, prompter).await;
@@ -799,12 +807,32 @@ impl SessionBridge {
             });
 
             let mut active_capture: Option<CaptureTracker> = None;
+            let mut os_detect_buf = String::new();
+            let mut os_detected = detect_host_id.is_none();
+            let mut os_probe_pending = detect_host_id.is_some();
+            let os_probe_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
 
             loop {
                 tokio::select! {
                     maybe_ev = ssh.recv_event() => {
                         match maybe_ev {
                             Some(SessionEvent::Output(bytes)) => {
+                                if !os_detected {
+                                    if os_detect_buf.len() < 4096 {
+                                        let remaining = 4096 - os_detect_buf.len();
+                                        let chunk = &bytes[..bytes.len().min(remaining)];
+                                        os_detect_buf.push_str(&String::from_utf8_lossy(chunk));
+                                    }
+                                    if let Some(os_key) = crate::os_badge::detect_os_from_banner(&os_detect_buf) {
+                                        os_detected = true;
+                                        os_probe_pending = false;
+                                        if let Some(ref hid) = detect_host_id {
+                                            if persist_detected_host_os(&store, hid, os_key) {
+                                                let _ = event_tx.send(BridgeEvent::VaultChanged);
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(cap) = active_capture.as_mut() {
                                     if cap.on_output_bytes(&bytes) {
                                         if let Some(done) = active_capture.take() {
@@ -837,6 +865,31 @@ impl SessionBridge {
                                 }
                                 let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code: None });
                                 break;
+                            }
+                        }
+                    }
+                    _ = async {
+                        if os_probe_pending && !os_detected {
+                            tokio::time::sleep_until(os_probe_deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        os_probe_pending = false;
+                        if let Some(ref hid) = detect_host_id {
+                            if let Ok(raw) = ssh
+                                .exec_command(
+                                    "cat /etc/os-release 2>/dev/null || uname -s 2>/dev/null",
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                            {
+                                if let Some(os_key) = crate::os_badge::detect_os_from_os_release(&raw) {
+                                    os_detected = true;
+                                    if persist_detected_host_os(&store, hid, os_key) {
+                                        let _ = event_tx.send(BridgeEvent::VaultChanged);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1542,6 +1595,50 @@ impl SshPrompter for UiSshPrompter {
     }
 }
 
+pub(crate) fn persist_detected_host_os(store: &VaultStore, host_id: &str, os_key: &str) -> bool {
+    let Ok(Some(host)) = store.get_host(host_id) else {
+        return false;
+    };
+    if host
+        .os_hint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let input = HostInput {
+        id: Some(host.id),
+        label: host.label,
+        address: host.address,
+        port: host.port,
+        group_id: host.group_id,
+        tags: host.tags,
+        os_hint: Some(os_key.to_string()),
+        username: host.username,
+        password: SecretUpdate::Keep,
+        identity_id: host.identity_id,
+        key_id: host.key_id,
+        jump_host_id: host.jump_host_id,
+        theme: host.theme,
+        agent_forwarding: host.agent_forwarding,
+        startup_snippet_id: host.startup_snippet_id,
+        backspace: host.backspace,
+        mosh_enabled: host.mosh_enabled,
+        telnet_enabled: host.telnet_enabled,
+        telnet_port: host.telnet_port,
+        telnet_username: host.telnet_username,
+        telnet_password: SecretUpdate::Keep,
+        proxy_type: host.proxy_type,
+        proxy_host: host.proxy_host,
+        proxy_port: host.proxy_port,
+        proxy_username: host.proxy_username,
+        proxy_password: SecretUpdate::Keep,
+        favorite: host.favorite,
+        vault_id: host.vault_id,
+    };
+    store.save_host(input).is_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_prompters(
     store: &Arc<VaultStore>,
@@ -1940,5 +2037,60 @@ mod tests {
         assert_eq!(res.output, "Linux host 6.8");
         assert!(!res.timed_out);
         assert!(!res.stopped);
+    }
+
+    #[test]
+    fn persist_detected_host_os_sets_empty_hint_and_preserves_existing_hint_and_secrets() {
+        use gema_core::domain::{BackspaceMode, HostInput};
+        use gema_storage::InMemorySecretStore;
+        use zeroize::Zeroizing;
+
+        let store =
+            VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("in-memory");
+        let saved = store
+            .save_host(HostInput {
+                id: None,
+                label: "Speedtest".to_string(),
+                address: "10.0.0.50".to_string(),
+                port: Some(22),
+                group_id: None,
+                tags: Vec::new(),
+                os_hint: None,
+                username: Some("root".to_string()),
+                password: SecretUpdate::Set(Zeroizing::new("s3cr3t!".to_string())),
+                identity_id: None,
+                key_id: None,
+                jump_host_id: None,
+                theme: None,
+                agent_forwarding: false,
+                startup_snippet_id: None,
+                backspace: BackspaceMode::Default,
+                mosh_enabled: false,
+                telnet_enabled: false,
+                telnet_port: None,
+                telnet_username: None,
+                telnet_password: SecretUpdate::Keep,
+                proxy_type: None,
+                proxy_host: None,
+                proxy_port: None,
+                proxy_username: None,
+                proxy_password: SecretUpdate::Keep,
+                favorite: false,
+                vault_id: None,
+            })
+            .expect("save host");
+
+        assert!(persist_detected_host_os(&store, &saved.id, "ubuntu"));
+        let updated = store.get_host(&saved.id).expect("get").expect("exists");
+        assert_eq!(updated.os_hint.as_deref(), Some("ubuntu"));
+        let secrets = store.get_host_secrets(&saved.id).expect("secrets");
+        assert_eq!(
+            secrets.password.as_deref().map(String::as_str),
+            Some("s3cr3t!")
+        );
+
+        assert!(!persist_detected_host_os(&store, &saved.id, "debian"));
+        let still_ubuntu = store.get_host(&saved.id).expect("get").expect("exists");
+        assert_eq!(still_ubuntu.os_hint.as_deref(), Some("ubuntu"));
     }
 }

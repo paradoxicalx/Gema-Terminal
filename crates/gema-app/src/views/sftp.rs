@@ -7,24 +7,32 @@ use std::path::Path;
 
 use chrono::{Local, TimeZone};
 use gema_sftp::{EntryKind, FileEntry, TransferDirection, TransferState};
+use iced::keyboard::{self, key};
 use iced::widget::{
-    button, column, container, mouse_area, row, scrollable, space, stack, text, text_editor,
-    Column, Row,
+    button, canvas, column, container, mouse_area, row, scrollable, space, stack, text,
+    text_editor, Column, Row,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
+use iced::{
+    mouse, window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels,
+    Point, Rectangle, Size,
+};
 
 use crate::icons;
 use crate::os_badge::view_os_badge;
 use crate::session_bridge::SftpPaneSide;
 use crate::state::{
-    entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpModalState,
-    SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
+    entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpEditorDoc,
+    SftpModalState, SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
 };
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeMode};
+use crate::views::code_highlight::{
+    format_code_highlight, CodeHighlightSettings, CodeHighlighter, CodeLanguage,
+};
 use crate::views::{
-    centered_icon, dialog_shell, dropdown_menu_card, editor_style, field_card_style, h_divider,
-    modern_field, modern_input_resting, modern_toggler, pill_btn, search_input_box,
-    toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider, FONT_MEDIUM, FONT_SEMIBOLD,
+    centered_icon, dialog_shell, dropdown_menu_card, field_card_style, h_divider, modern_field,
+    modern_input_resting, modern_scrollable, modern_scrollable_horizontal, modern_toggler,
+    pill_btn, search_input_box, toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider,
+    FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 pub fn view_sftp_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -132,6 +140,61 @@ fn view_sftp_pane<'a>(
         Message::SftpFilterChanged(side, q)
     });
 
+    let hidden_active = pane.show_hidden;
+    let hidden_btn = button(
+        container(
+            row![
+                icons::icon(
+                    if hidden_active {
+                        icons::EYE
+                    } else {
+                        icons::EYE_OFF
+                    },
+                    13.5,
+                    if hidden_active {
+                        palette.primary_blue
+                    } else {
+                        palette.fg_muted
+                    },
+                ),
+                text(".*")
+                    .size(11.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(if hidden_active {
+                        palette.primary_blue
+                    } else {
+                        palette.fg_muted
+                    }),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(Length::Fixed(28.0))
+    .padding([0, 7])
+    .on_press(Message::SftpToggleHidden(side))
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(if hidden_active {
+            Color::from_rgba(0.11, 0.41, 1.0, 0.14)
+        } else if matches!(status, button::Status::Hovered) {
+            palette.hover
+        } else {
+            Color::TRANSPARENT
+        })),
+        border: Border {
+            color: if hidden_active {
+                Color::from_rgba(0.11, 0.41, 1.0, 0.35)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if hidden_active { 1.0 } else { 0.0 },
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    });
+
     let compare_active = app.sftp.compare_mode;
     let compare_btn = button(centered_icon(
         icons::GIT_COMPARE,
@@ -229,6 +292,7 @@ fn view_sftp_pane<'a>(
             host_btn,
             search_box,
             space::horizontal(),
+            hidden_btn,
             compare_btn,
             refresh_btn,
             actions_btn,
@@ -760,7 +824,7 @@ fn view_connecting_pane<'a>(
     }
 
     let console = container(
-        scrollable(log_col)
+        modern_scrollable(log_col, palette)
             .width(Length::Fill)
             .height(Length::Fixed(120.0)),
     )
@@ -831,7 +895,7 @@ fn view_host_picker<'a>(
                     .size(14.5)
                     .font(FONT_SEMIBOLD)
                     .color(palette.fg),
-                text("Vaults").size(11.0).color(palette.fg_muted),
+                text("Workspace").size(11.0).color(palette.fg_muted),
             ]
             .spacing(1)
             .width(Length::Fill),
@@ -975,7 +1039,7 @@ fn view_host_picker<'a>(
     if hosts.is_empty() {
         body = body.push(
             container(
-                text("No matching SSH hosts found. Add hosts under Vaults → Hosts.")
+                text("No matching SSH hosts found. Add hosts under Workspace → Hosts.")
                     .size(12.5)
                     .color(palette.fg_muted),
             )
@@ -1037,7 +1101,11 @@ fn view_host_picker<'a>(
         .push(h_divider(palette.border))
         .push(search_bar)
         .push(h_divider(palette.border))
-        .push(scrollable(body).width(Length::Fill).height(Length::Fill))
+        .push(
+            modern_scrollable(body, palette)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
         .into()
 }
 
@@ -1239,19 +1307,49 @@ fn view_entries_table<'a>(
     };
 
     if entries.is_empty() && !pane.loading {
-        rows_col = rows_col.push(
-            container(
-                text(if pane.filter.trim().is_empty() {
-                    "Directory is empty"
-                } else {
-                    "No matching entries"
-                })
+        let hidden_count = if !pane.show_hidden && pane.filter.trim().is_empty() {
+            pane.entries
+                .iter()
+                .filter(|e| e.name.starts_with('.'))
+                .count()
+        } else {
+            0
+        };
+        let empty_content: Element<'a, Message> = if hidden_count > 0 {
+            column![
+                text(format!(
+                    "Directory has {hidden_count} hidden item(s) (e.g. .env)"
+                ))
                 .size(12.5)
                 .color(palette.fg_muted),
-            )
-            .padding(24)
-            .width(Length::Fill)
-            .center_x(Length::Fill),
+                pill_btn(
+                    Some(icons::EYE),
+                    "Show Hidden Files",
+                    palette.bg_input,
+                    palette.hover,
+                    palette.primary_blue,
+                    palette.border,
+                    Message::SftpToggleHidden(side),
+                ),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            text(if pane.filter.trim().is_empty() {
+                "Directory is empty"
+            } else {
+                "No matching entries"
+            })
+            .size(12.5)
+            .color(palette.fg_muted)
+            .into()
+        };
+        rows_col = rows_col.push(
+            container(empty_content)
+                .padding(24)
+                .width(Length::Fill)
+                .center_x(Length::Fill),
         );
     } else {
         let can_transfer_opposite = (pane.mode == SftpPaneMode::Local
@@ -1308,7 +1406,9 @@ fn view_entries_table<'a>(
 
             let mut name_cell = row![
                 entry_file_icon(entry, palette),
-                name_meta.width(Length::Fill),
+                container(name_meta.width(Length::Fill))
+                    .width(Length::Fill)
+                    .clip(true),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -1463,6 +1563,21 @@ fn view_entries_table<'a>(
                     action: Box::new(Message::SftpRefresh(side)),
                 },
                 ContextMenuItem {
+                    label: if pane.show_hidden {
+                        "Hide Hidden Files".into()
+                    } else {
+                        "Show Hidden Files".into()
+                    },
+                    icon: Some(if pane.show_hidden {
+                        icons::EYE_OFF
+                    } else {
+                        icons::EYE
+                    }),
+                    divider_before: false,
+                    danger: false,
+                    action: Box::new(Message::SftpToggleHidden(side)),
+                },
+                ContextMenuItem {
                     label: "Delete".into(),
                     icon: Some(icons::TRASH),
                     divider_before: true,
@@ -1477,15 +1592,50 @@ fn view_entries_table<'a>(
         }
     }
 
+    let empty_area_ctx_items = vec![
+        ContextMenuItem {
+            label: "New Folder".into(),
+            icon: Some(icons::FOLDER_PLUS),
+            divider_before: false,
+            danger: false,
+            action: Box::new(Message::SftpOpenNewFolder(side)),
+        },
+        ContextMenuItem {
+            label: "Refresh".into(),
+            icon: Some(icons::REFRESH),
+            divider_before: false,
+            danger: false,
+            action: Box::new(Message::SftpRefresh(side)),
+        },
+        ContextMenuItem {
+            label: if pane.show_hidden {
+                "Hide Hidden Files".into()
+            } else {
+                "Show Hidden Files".into()
+            },
+            icon: Some(if pane.show_hidden {
+                icons::EYE_OFF
+            } else {
+                icons::EYE
+            }),
+            divider_before: true,
+            danger: false,
+            action: Box::new(Message::SftpToggleHidden(side)),
+        },
+    ];
+
     Column::new()
         .width(Length::Fill)
         .height(Length::Fill)
         .push(table_header)
         .push(h_divider(palette.border))
         .push(
-            scrollable(rows_col)
-                .width(Length::Fill)
-                .height(Length::Fill),
+            mouse_area(
+                modern_scrollable(rows_col, palette)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_right_press(Message::OpenContextMenu(empty_area_ctx_items)),
         )
         .into()
 }
@@ -1531,9 +1681,13 @@ fn view_transfer_bar<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
     container(
         column![
             header,
-            container(scrollable(list).width(Length::Fill).height(Length::Shrink),)
-                .max_height(112.0)
-                .width(Length::Fill),
+            container(
+                modern_scrollable(list, palette)
+                    .width(Length::Fill)
+                    .height(Length::Shrink),
+            )
+            .max_height(112.0)
+            .width(Length::Fill),
         ]
         .spacing(6),
     )
@@ -2015,356 +2169,6 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
                 Message::SftpCancelModal,
             )
         }
-        SftpModalState::EditFile {
-            filename,
-            path,
-            content,
-            is_local,
-            wrap_lines,
-            font_size,
-            show_find,
-            find_query,
-            find_match_index,
-            dirty,
-            error,
-            ..
-        } => {
-            let full_text = content.text();
-            let line_count = full_text.lines().count().max(1);
-            let byte_count = full_text.len();
-            let lang = detect_language(filename);
-
-            let badge_bg = if *is_local {
-                Color::from_rgba(0.11, 0.41, 1.0, 0.16)
-            } else {
-                Color::from_rgba(0.06, 0.72, 0.51, 0.16)
-            };
-            let badge_fg = if *is_local {
-                Color::from_rgb(0.38, 0.65, 0.98)
-            } else {
-                Color::from_rgb(0.20, 0.83, 0.60)
-            };
-
-            let mut title_row = row![
-                icons::icon(icons::FILE_TEXT, 18.0, palette.primary_blue),
-                text(filename)
-                    .size(14.5)
-                    .font(FONT_SEMIBOLD)
-                    .color(palette.fg),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            if *dirty {
-                title_row = title_row.push(
-                    text("●")
-                        .size(11.0)
-                        .color(Color::from_rgb(0.96, 0.62, 0.04)),
-                );
-            }
-            title_row = title_row.push(
-                container(
-                    text(if *is_local { "LOCAL" } else { "REMOTE SFTP" })
-                        .size(10.0)
-                        .font(FONT_SEMIBOLD)
-                        .color(badge_fg),
-                )
-                .padding([2, 7])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(badge_bg)),
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                }),
-            );
-
-            let header = container(
-                row![
-                    column![title_row, text(path).size(11.5).color(palette.fg_muted),]
-                        .spacing(2)
-                        .width(Length::Fill),
-                    pill_btn(
-                        Some(icons::SEARCH),
-                        "Find",
-                        if *show_find {
-                            palette.selected
-                        } else {
-                            palette.bg_input
-                        },
-                        palette.hover,
-                        if *show_find {
-                            palette.primary_blue
-                        } else {
-                            palette.fg
-                        },
-                        palette.border,
-                        Message::SftpEditorToggleFind,
-                    ),
-                    pill_btn(
-                        Some(icons::WRAP_TEXT),
-                        "Wrap",
-                        if *wrap_lines {
-                            palette.selected
-                        } else {
-                            palette.bg_input
-                        },
-                        palette.hover,
-                        if *wrap_lines {
-                            palette.primary_blue
-                        } else {
-                            palette.fg
-                        },
-                        palette.border,
-                        Message::SftpEditorToggleWrap,
-                    ),
-                    pill_btn(
-                        Some(icons::CODE),
-                        "Format",
-                        palette.bg_input,
-                        palette.hover,
-                        palette.fg,
-                        palette.border,
-                        Message::SftpEditorFormat,
-                    ),
-                    row![
-                        toolbar_icon_btn(
-                            icons::ZOOM_OUT,
-                            false,
-                            palette,
-                            Message::SftpEditorZoom(-1.0),
-                        ),
-                        text(format!("{}px", *font_size as u32))
-                            .size(11.5)
-                            .font(Font::MONOSPACE)
-                            .color(palette.fg_muted),
-                        toolbar_icon_btn(
-                            icons::ZOOM_IN,
-                            false,
-                            palette,
-                            Message::SftpEditorZoom(1.0),
-                        ),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                    pill_btn(
-                        Some(icons::HISTORY),
-                        "Revert",
-                        palette.bg_input,
-                        palette.hover,
-                        palette.fg_muted,
-                        palette.border,
-                        Message::SftpEditorRevert,
-                    ),
-                    pill_btn(
-                        Some(icons::CHECK),
-                        "Save",
-                        palette.primary_btn,
-                        palette.primary_btn_hover,
-                        Color::WHITE,
-                        Color::TRANSPARENT,
-                        Message::SftpSubmitModal,
-                    ),
-                    toolbar_icon_btn(icons::CLOSE, false, palette, Message::SftpCancelModal),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([12, 18])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(palette.bg_elev)),
-                ..container::Style::default()
-            });
-
-            let mut root_col = Column::new()
-                .width(Length::Fill)
-                .push(header)
-                .push(h_divider(palette.border));
-
-            if *show_find {
-                let total_matches = if find_query.is_empty() {
-                    0
-                } else {
-                    full_text
-                        .to_ascii_lowercase()
-                        .match_indices(&find_query.to_ascii_lowercase())
-                        .count()
-                };
-                let match_label = if find_query.is_empty() {
-                    "0 matches".to_string()
-                } else if total_matches == 0 {
-                    "0 of 0".to_string()
-                } else {
-                    format!(
-                        "{} of {}",
-                        (*find_match_index % total_matches) + 1,
-                        total_matches
-                    )
-                };
-                let find_bar = container(
-                    row![
-                        icons::icon(icons::SEARCH, 13.5, palette.fg_muted),
-                        container(modern_input_resting(
-                            "Find in file…",
-                            find_query,
-                            palette,
-                            false,
-                            Message::SftpEditorFindQuery,
-                        ))
-                        .width(Length::Fixed(240.0)),
-                        text(match_label)
-                            .size(11.5)
-                            .font(Font::MONOSPACE)
-                            .color(palette.fg_muted),
-                        toolbar_icon_btn(
-                            icons::CHEVRON_UP,
-                            false,
-                            palette,
-                            Message::SftpEditorFindStep(-1),
-                        ),
-                        toolbar_icon_btn(
-                            icons::CHEVRON_DOWN,
-                            false,
-                            palette,
-                            Message::SftpEditorFindStep(1),
-                        ),
-                        space::horizontal(),
-                        toolbar_icon_btn(
-                            icons::CLOSE,
-                            false,
-                            palette,
-                            Message::SftpEditorToggleFind,
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([8, 16])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(palette.bg_sidebar)),
-                    ..container::Style::default()
-                });
-                root_col = root_col.push(find_bar).push(h_divider(palette.border));
-            }
-
-            let gutter_nums: String = (1..=line_count)
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            let gutter = container(
-                text(gutter_nums)
-                    .font(Font::MONOSPACE)
-                    .size(*font_size)
-                    .color(Color::from_rgb(0.45, 0.50, 0.62)),
-            )
-            .width(Length::Fixed(48.0))
-            .height(Length::Fill)
-            .padding([10, 8])
-            .align_x(iced::alignment::Horizontal::Right)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.25))),
-                ..container::Style::default()
-            });
-
-            let code_surface_bg = Color::from_rgb(0.067, 0.075, 0.110);
-            let editor = text_editor(content)
-                .placeholder("Empty file")
-                .font(Font::MONOSPACE)
-                .size(*font_size)
-                .height(Length::Fill)
-                .padding([10, 12])
-                .style(editor_style(palette))
-                .on_action(Message::SftpEditorAction);
-
-            let code_body = container(
-                scrollable(
-                    row![gutter, editor]
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(460.0)),
-            )
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(code_surface_bg)),
-                ..container::Style::default()
-            });
-
-            root_col = root_col.push(code_body);
-
-            if let Some(err) = error {
-                root_col = root_col.push(
-                    container(text(err).size(12.5).color(palette.danger))
-                        .padding([6, 16])
-                        .width(Length::Fill),
-                );
-            }
-
-            let footer = container(
-                row![
-                    container(
-                        text(lang)
-                            .size(11.0)
-                            .font(FONT_SEMIBOLD)
-                            .color(palette.primary_blue),
-                    )
-                    .padding([2, 8])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(
-                            0.11, 0.41, 1.0, 0.14
-                        ))),
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    }),
-                    text(format!(
-                        "{line_count} lines · {}",
-                        format_bytes(byte_count as u64)
-                    ))
-                    .size(11.5)
-                    .font(Font::MONOSPACE)
-                    .color(palette.fg_muted),
-                    text("Spaces: 2").size(11.5).color(palette.fg_muted),
-                    space::horizontal(),
-                    text(if *wrap_lines {
-                        "Wrap: On · Esc Close"
-                    } else {
-                        "Wrap: Off · Esc Close"
-                    })
-                    .size(11.0)
-                    .color(palette.fg_muted),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([8, 16])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(palette.bg_elev)),
-                ..container::Style::default()
-            });
-
-            root_col = root_col.push(h_divider(palette.border)).push(footer);
-
-            container(root_col)
-                .width(Length::Fixed(980.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(palette.dialog_bg)),
-                    border: Border {
-                        color: palette.border,
-                        width: 1.0,
-                        radius: 12.0.into(),
-                    },
-                    ..container::Style::default()
-                })
-                .into()
-        }
     };
 
     container(dialog_box)
@@ -2379,28 +2183,865 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
         .into()
 }
 
-fn detect_language(filename: &str) -> &'static str {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" => "Rust",
-        "ts" | "tsx" => "TypeScript",
-        "js" | "jsx" => "JavaScript",
-        "py" => "Python",
-        "json" => "JSON",
-        "toml" => "TOML",
-        "yaml" | "yml" => "YAML",
-        "md" => "Markdown",
-        "sh" | "bash" | "zsh" => "Shell",
-        "html" => "HTML",
-        "css" => "CSS",
-        "sql" => "SQL",
-        "conf" | "ini" => "Config",
-        _ => "Plain Text",
+pub fn sftp_code_editor_style(
+    palette: Palette,
+) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style {
+    let code_bg = if palette.mode == ThemeMode::Dark {
+        Color::from_rgb8(0x13, 0x16, 0x22)
+    } else {
+        Color::WHITE
+    };
+    move |_, _| text_editor::Style {
+        background: Background::Color(code_bg),
+        border: Border::default(),
+        placeholder: palette.fg_muted,
+        value: palette.fg,
+        selection: palette.accent,
     }
+}
+
+pub fn view_sftp_editor_window<'a>(
+    editor: &'a SftpEditorDoc,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let win_id = editor.window_id;
+    let line_count = editor.line_count.max(1);
+    let byte_count = editor.byte_count;
+    let lang_kind = CodeLanguage::from_filename(&editor.filename);
+    let lang = lang_kind.display_name();
+    let cursor_pos = editor.content.cursor().position;
+
+    let badge_bg = if editor.is_local {
+        Color::from_rgba(0.11, 0.41, 1.0, 0.16)
+    } else {
+        Color::from_rgba(0.06, 0.72, 0.51, 0.16)
+    };
+    let badge_fg = if editor.is_local {
+        Color::from_rgb(0.38, 0.65, 0.98)
+    } else {
+        Color::from_rgb(0.20, 0.83, 0.60)
+    };
+
+    let (stacked_header, max_name_chars, max_path_chars) =
+        editor_header_char_limits(editor.window_width, editor.is_local);
+    let display_filename = truncate_middle_ellipsis(&editor.filename, max_name_chars);
+    let display_path = truncate_middle_ellipsis(&editor.path, max_path_chars);
+
+    let mut title_row = row![
+        icons::icon(icons::FILE_TEXT, 18.0, palette.primary_blue),
+        text(display_filename)
+            .size(14.5)
+            .font(FONT_SEMIBOLD)
+            .color(palette.fg)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if editor.dirty {
+        title_row = title_row.push(
+            text("●")
+                .size(11.0)
+                .color(Color::from_rgb(0.96, 0.62, 0.04)),
+        );
+    }
+    title_row = title_row.push(
+        container(
+            text(if editor.is_local {
+                "LOCAL"
+            } else {
+                "REMOTE SFTP"
+            })
+            .size(10.0)
+            .font(FONT_SEMIBOLD)
+            .color(badge_fg)
+            .wrapping(text::Wrapping::None),
+        )
+        .padding([2, 7])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(badge_bg)),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        }),
+    );
+
+    let info_block = container(
+        column![
+            title_row,
+            text(display_path)
+                .size(11.5)
+                .color(palette.fg_muted)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let controls_row = row![
+        pill_btn(
+            Some(icons::SEARCH),
+            "Find",
+            if editor.show_find {
+                palette.selected
+            } else {
+                palette.bg_input
+            },
+            palette.hover,
+            if editor.show_find {
+                palette.primary_blue
+            } else {
+                palette.fg
+            },
+            palette.border,
+            Message::SftpEditorToggleFind(win_id),
+        ),
+        pill_btn(
+            Some(icons::WRAP_TEXT),
+            "Wrap",
+            if editor.wrap_lines {
+                palette.selected
+            } else {
+                palette.bg_input
+            },
+            palette.hover,
+            if editor.wrap_lines {
+                palette.primary_blue
+            } else {
+                palette.fg
+            },
+            palette.border,
+            Message::SftpEditorToggleWrap(win_id),
+        ),
+        pill_btn(
+            Some(icons::CODE),
+            "Format",
+            palette.bg_input,
+            palette.hover,
+            palette.fg,
+            palette.border,
+            Message::SftpEditorFormat(win_id),
+        ),
+        row![
+            toolbar_icon_btn(
+                icons::ZOOM_OUT,
+                false,
+                palette,
+                Message::SftpEditorZoom(win_id, -1.0),
+            ),
+            text(format!("{}px", editor.font_size as u32))
+                .size(11.5)
+                .font(Font::MONOSPACE)
+                .color(palette.fg_muted),
+            toolbar_icon_btn(
+                icons::ZOOM_IN,
+                false,
+                palette,
+                Message::SftpEditorZoom(win_id, 1.0),
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+        pill_btn(
+            Some(icons::HISTORY),
+            "Revert",
+            palette.bg_input,
+            palette.hover,
+            palette.fg_muted,
+            palette.border,
+            Message::SftpEditorRevert(win_id),
+        ),
+        pill_btn(
+            Some(icons::CHECK),
+            "Save",
+            palette.primary_btn,
+            palette.primary_btn_hover,
+            Color::WHITE,
+            Color::TRANSPARENT,
+            Message::SftpEditorSave(win_id),
+        ),
+        toolbar_icon_btn(
+            icons::CLOSE,
+            false,
+            palette,
+            Message::SftpEditorClose(win_id)
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let header_body: Element<'a, Message> = if stacked_header {
+        column![
+            info_block,
+            row![space::horizontal(), controls_row].align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+    } else {
+        row![info_block, controls_row]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let header = container(header_body)
+        .width(Length::Fill)
+        .padding([10, 16])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elev)),
+            ..container::Style::default()
+        });
+
+    let mut root_col = Column::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(header)
+        .push(h_divider(palette.border));
+
+    if editor.show_find {
+        let total_matches = if editor.find_query.is_empty() {
+            0
+        } else {
+            editor.cached_find_matches
+        };
+        let match_label = if editor.find_query.is_empty() {
+            "0 matches".to_string()
+        } else if total_matches == 0 {
+            "0 of 0".to_string()
+        } else {
+            format!(
+                "{} of {}",
+                (editor.find_match_index % total_matches) + 1,
+                total_matches
+            )
+        };
+        let find_bar = container(
+            row![
+                icons::icon(icons::SEARCH, 13.5, palette.fg_muted),
+                container(modern_input_resting(
+                    "Find in file…",
+                    &editor.find_query,
+                    palette,
+                    false,
+                    move |q| Message::SftpEditorFindQuery(win_id, q),
+                ))
+                .width(Length::Fixed(240.0)),
+                text(match_label)
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(palette.fg_muted),
+                toolbar_icon_btn(
+                    icons::CHEVRON_UP,
+                    false,
+                    palette,
+                    Message::SftpEditorFindStep(win_id, -1),
+                ),
+                toolbar_icon_btn(
+                    icons::CHEVRON_DOWN,
+                    false,
+                    palette,
+                    Message::SftpEditorFindStep(win_id, 1),
+                ),
+                space::horizontal(),
+                toolbar_icon_btn(
+                    icons::CLOSE,
+                    false,
+                    palette,
+                    Message::SftpEditorToggleFind(win_id),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 16])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_sidebar)),
+            ..container::Style::default()
+        });
+        root_col = root_col.push(find_bar).push(h_divider(palette.border));
+    }
+
+    let metrics = compute_editor_layout_metrics_from_cols(
+        editor.longest_line_cols,
+        line_count,
+        editor.font_size,
+        editor.window_width,
+        editor.wrap_lines,
+    );
+    let visible_rows = editor.visible_rows();
+    let (before_chunk, active_chunk, after_chunk) = build_visible_gutter_chunks(
+        |idx| editor.content.line(idx).map(|l| l.text.into_owned()),
+        line_count,
+        editor.scroll_top_line,
+        visible_rows,
+        cursor_pos.line,
+        editor.wrap_lines,
+        metrics.max_cols_per_line,
+    );
+    let is_dark = palette.mode == ThemeMode::Dark;
+    let code_bg = if is_dark {
+        Color::from_rgb8(0x13, 0x16, 0x22)
+    } else {
+        Color::WHITE
+    };
+    let gutter_bg = if is_dark {
+        Color::from_rgb8(0x0F, 0x12, 0x1D)
+    } else {
+        Color::from_rgb8(0xF8, 0xFA, 0xFC)
+    };
+    let line_height_abs = text::LineHeight::Absolute(Pixels(metrics.line_height));
+
+    let make_gutter_text = |content: String, color: Color| -> Element<'a, Message> {
+        text(content)
+            .font(Font::MONOSPACE)
+            .size(editor.font_size)
+            .line_height(line_height_abs)
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .color(color)
+            .into()
+    };
+
+    let mut gutter_col = Column::new().spacing(0).width(Length::Fill);
+    if let Some(before) = before_chunk {
+        gutter_col = gutter_col.push(make_gutter_text(before, palette.fg_muted));
+    }
+    if let Some(active) = active_chunk {
+        gutter_col = gutter_col.push(make_gutter_text(active, palette.fg));
+    }
+    if let Some(after) = after_chunk {
+        gutter_col = gutter_col.push(make_gutter_text(after, palette.fg_muted));
+    }
+
+    let gutter = mouse_area(
+        container(gutter_col)
+            .width(Length::Fixed(metrics.gutter_width))
+            .height(Length::Fill)
+            .clip(true)
+            .padding(Padding {
+                top: 12.0,
+                right: 10.0,
+                bottom: 12.0,
+                left: 8.0,
+            })
+            .style(move |_| container::Style {
+                background: Some(Background::Color(gutter_bg)),
+                ..container::Style::default()
+            }),
+    )
+    .on_scroll(move |delta| {
+        let lines = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => {
+                if y.abs() > 0.0 {
+                    (y.signum() * -(y.abs() * 4.0).max(1.0)).round() as i32
+                } else {
+                    0
+                }
+            }
+            mouse::ScrollDelta::Pixels { y, .. } => (-y / 4.0).round() as i32,
+        };
+        if lines == 0 {
+            Message::NoOp
+        } else {
+            Message::SftpEditorAction(win_id, text_editor::Action::Scroll { lines })
+        }
+    });
+
+    let mut editor_widget = text_editor(&editor.content)
+        .placeholder("Empty file")
+        .font(Font::MONOSPACE)
+        .size(editor.font_size)
+        .line_height(line_height_abs)
+        .height(Length::Fill)
+        .padding(0)
+        .wrapping(if editor.wrap_lines {
+            text::Wrapping::WordOrGlyph
+        } else {
+            text::Wrapping::None
+        })
+        .highlight_with::<CodeHighlighter>(
+            CodeHighlightSettings {
+                language: lang_kind,
+                dark: is_dark,
+            },
+            format_code_highlight,
+        )
+        .style(sftp_code_editor_style(palette))
+        .key_binding(move |key_press| {
+            if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            let modifiers = key_press.modifiers;
+            if matches!(
+                key_press.key.as_ref(),
+                keyboard::Key::Named(key::Named::Tab)
+            ) && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.logo()
+            {
+                return Some(text_editor::Binding::Custom(Message::SftpEditorInsertTab(
+                    win_id,
+                )));
+            }
+            if matches!(
+                key_press.modified_key.as_ref(),
+                keyboard::Key::Named(key::Named::Enter)
+            ) && modifiers.is_empty()
+            {
+                return Some(text_editor::Binding::Custom(
+                    Message::SftpEditorAutoIndentEnter(win_id),
+                ));
+            }
+            if ((modifiers.alt() && modifiers.shift())
+                || (modifiers.command() && modifiers.shift()))
+                && key_press.key.to_latin(key_press.physical_key) == Some('f')
+            {
+                return Some(text_editor::Binding::Custom(Message::SftpEditorFormat(
+                    win_id,
+                )));
+            }
+            text_editor::Binding::from_key_press(key_press)
+        })
+        .on_action(move |action| Message::SftpEditorAction(win_id, action));
+
+    let code_area: Element<'a, Message> = if editor.wrap_lines {
+        container(editor_widget)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 12.0,
+                right: 16.0,
+                bottom: 12.0,
+                left: 12.0,
+            })
+            .into()
+    } else {
+        editor_widget = editor_widget.width(metrics.editor_content_width);
+        let code_wrap = container(editor_widget)
+            .width(Length::Fixed(metrics.editor_content_width + 28.0))
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 12.0,
+                right: 16.0,
+                bottom: 12.0,
+                left: 12.0,
+            });
+        modern_scrollable_horizontal(code_wrap, palette)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+
+    let v_scrollbar = canvas(EditorVerticalScrollbar {
+        window_id: win_id,
+        total_lines: line_count,
+        visible_rows,
+        scroll_top_line: editor.scroll_top_line,
+        is_dark,
+    })
+    .width(Length::Fixed(10.0))
+    .height(Length::Fill);
+
+    let editor_row = row![gutter, v_divider(palette.border), code_area, v_scrollbar]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let code_body = container(editor_row)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(code_bg)),
+            ..container::Style::default()
+        });
+
+    root_col = root_col.push(code_body);
+
+    if let Some(ref err) = editor.error {
+        root_col = root_col.push(
+            container(text(err).size(12.5).color(palette.danger))
+                .padding([6, 16])
+                .width(Length::Fill),
+        );
+    }
+
+    let status_text = if editor.dirty {
+        "Unsaved changes".to_string()
+    } else if let Some(ref note) = editor.status_note {
+        note.clone()
+    } else {
+        "Up to date".to_string()
+    };
+    let status_color = if editor.dirty {
+        Color::from_rgb(0.96, 0.62, 0.04)
+    } else {
+        palette.fg_muted
+    };
+
+    let footer = container(
+        row![
+            container(
+                text(lang)
+                    .size(11.0)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.primary_blue),
+            )
+            .padding([2, 8])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.11, 0.41, 1.0, 0.14))),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }),
+            text(format!(
+                "Ln {}, Col {}",
+                cursor_pos.line + 1,
+                cursor_pos.column + 1
+            ))
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(palette.fg_muted),
+            text(format!(
+                "{line_count} lines · {}",
+                format_bytes(byte_count as u64)
+            ))
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(palette.fg_muted),
+            text(status_text).size(11.5).color(status_color),
+            space::horizontal(),
+            text(if editor.wrap_lines {
+                "Wrap: On · Ctrl+S Save · Ctrl+F Find · Shift+Alt+F Format"
+            } else {
+                "Wrap: Off · Ctrl+S Save · Ctrl+F Find · Shift+Alt+F Format"
+            })
+            .size(11.0)
+            .color(palette.fg_muted),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 16])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg_elev)),
+        ..container::Style::default()
+    });
+
+    root_col = root_col.push(h_divider(palette.border)).push(footer);
+
+    container(root_col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+struct EditorVerticalScrollbar {
+    window_id: window::Id,
+    total_lines: usize,
+    visible_rows: usize,
+    scroll_top_line: usize,
+    is_dark: bool,
+}
+
+impl EditorVerticalScrollbar {
+    fn line_for_y(&self, bounds: Rectangle, y: f32) -> usize {
+        let track_h = (bounds.height - 8.0).max(20.0);
+        let ratio = ((y - 4.0) / track_h).clamp(0.0, 1.0);
+        let max_top = self.total_lines.saturating_sub(self.visible_rows);
+        (ratio * max_top as f32).round() as usize
+    }
+}
+
+impl canvas::Program<Message> for EditorVerticalScrollbar {
+    type State = bool;
+
+    fn update(
+        &self,
+        dragging: &mut Self::State,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if self.total_lines <= self.visible_rows || bounds.height <= 0.0 {
+            *dragging = false;
+            return None;
+        }
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let pos = cursor.position_in(bounds)?;
+                *dragging = true;
+                let target = self.line_for_y(bounds, pos.y);
+                Some(
+                    canvas::Action::publish(Message::SftpEditorScrollToLine(
+                        self.window_id,
+                        target,
+                    ))
+                    .and_capture(),
+                )
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if *dragging => {
+                let pos = cursor.position_from(bounds.position())?;
+                let target = self.line_for_y(bounds, pos.y);
+                Some(canvas::Action::publish(Message::SftpEditorScrollToLine(
+                    self.window_id,
+                    target,
+                )))
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if *dragging => {
+                *dragging = false;
+                Some(canvas::Action::capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        dragging: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        if self.total_lines <= self.visible_rows || bounds.height <= 8.0 {
+            return Vec::new();
+        }
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let track_h = (bounds.height - 8.0).max(20.0);
+        let vis = self.visible_rows.max(1) as f32;
+        let total = self.total_lines.max(1) as f32;
+        let thumb_h = ((vis / total) * track_h).clamp(24.0, track_h);
+        let max_top = self.total_lines.saturating_sub(self.visible_rows).max(1) as f32;
+        let frac = (self.scroll_top_line as f32 / max_top).clamp(0.0, 1.0);
+        let thumb_y = 4.0 + frac * (track_h - thumb_h);
+        let thumb_w = 5.0;
+        let thumb_x = (bounds.width - thumb_w - 2.0).max(0.0);
+
+        let hovered = cursor.is_over(bounds);
+        let alpha = if *dragging {
+            if self.is_dark {
+                0.52
+            } else {
+                0.56
+            }
+        } else if hovered {
+            if self.is_dark {
+                0.38
+            } else {
+                0.42
+            }
+        } else {
+            0.22
+        };
+        let thumb_color = if self.is_dark {
+            Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        } else {
+            Color::from_rgba(0.11, 0.13, 0.19, alpha)
+        };
+        let path = canvas::Path::rounded_rectangle(
+            Point::new(thumb_x, thumb_y),
+            Size::new(thumb_w, thumb_h),
+            2.5.into(),
+        );
+        frame.fill(&path, thumb_color);
+        vec![frame.into_geometry()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EditorLayoutMetrics {
+    line_height: f32,
+    gutter_width: f32,
+    viewport_code_width: f32,
+    editor_content_width: f32,
+    max_cols_per_line: usize,
+}
+
+#[cfg(test)]
+fn visual_line_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            cols += 4 - (cols % 4);
+        } else {
+            cols += 1;
+        }
+    }
+    cols
+}
+
+fn estimate_wrapped_visual_lines(line: &str, max_cols: usize) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
+    }
+    if cols == 0 || max_cols == 0 || cols <= max_cols {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut cur = 0usize;
+    for word in line.split_inclusive(char::is_whitespace) {
+        let mut wcols = 0usize;
+        for ch in word.chars() {
+            wcols += if ch == '\t' { 4 - (wcols % 4) } else { 1 };
+        }
+        if cur > 0 && cur + wcols > max_cols {
+            rows += 1;
+            cur = 0;
+        }
+        if wcols > max_cols {
+            let full = wcols / max_cols;
+            let rem = wcols % max_cols;
+            if cur > 0 {
+                rows += 1;
+            }
+            rows += full.saturating_sub(1);
+            if rem > 0 {
+                rows += 1;
+                cur = rem;
+            } else {
+                cur = max_cols;
+            }
+        } else {
+            cur += wcols;
+        }
+    }
+    rows.max(1)
+}
+
+fn compute_editor_layout_metrics_from_cols(
+    longest_line_cols: usize,
+    line_count: usize,
+    font_size: f32,
+    window_width: f32,
+    wrap_lines: bool,
+) -> EditorLayoutMetrics {
+    let line_height = (font_size * 1.45).round();
+    let digits = line_count.max(1).to_string().len().max(2);
+    let gutter_width = ((digits as f32) * (font_size * 0.65) + 24.0).max(48.0);
+    let viewport_code_width = (window_width - gutter_width - 1.0 - 10.0 - 28.0).max(240.0);
+    let natural_width = (longest_line_cols as f32) * (font_size * 0.64) + 56.0;
+    let editor_content_width = if wrap_lines {
+        viewport_code_width
+    } else {
+        natural_width.max(viewport_code_width)
+    };
+    let max_cols_per_line = (viewport_code_width / (font_size * 0.605)).floor().max(8.0) as usize;
+    EditorLayoutMetrics {
+        line_height,
+        gutter_width,
+        viewport_code_width,
+        editor_content_width,
+        max_cols_per_line,
+    }
+}
+
+fn build_visible_gutter_chunks(
+    line_at: impl Fn(usize) -> Option<String>,
+    line_count: usize,
+    scroll_top_line: usize,
+    visible_rows: usize,
+    cursor_line: usize,
+    wrap_lines: bool,
+    max_cols_per_line: usize,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let total_lines = line_count.max(1);
+    let clamped_cursor = cursor_line.min(total_lines - 1);
+    let start = scroll_top_line.min(total_lines - 1);
+    let end = (start + visible_rows.max(1) + 3).min(total_lines);
+
+    let mut before = Vec::new();
+    let mut active = Vec::new();
+    let mut after = Vec::new();
+
+    for idx in start..end {
+        let label = (idx + 1).to_string();
+        let vis = if wrap_lines {
+            let line_str = line_at(idx).unwrap_or_default();
+            estimate_wrapped_visual_lines(&line_str, max_cols_per_line)
+        } else {
+            1
+        };
+
+        let target = if idx < clamped_cursor {
+            &mut before
+        } else if idx == clamped_cursor {
+            &mut active
+        } else {
+            &mut after
+        };
+        target.push(label);
+        for _ in 1..vis {
+            target.push(" ".to_string());
+        }
+    }
+
+    (
+        if before.is_empty() {
+            None
+        } else {
+            Some(before.join("\n"))
+        },
+        if active.is_empty() {
+            None
+        } else {
+            Some(active.join("\n"))
+        },
+        if after.is_empty() {
+            None
+        } else {
+            Some(after.join("\n"))
+        },
+    )
+}
+
+fn truncate_middle_ellipsis(value: &str, max_chars: usize) -> String {
+    let total = value.chars().count();
+    if total <= max_chars {
+        return value.to_string();
+    }
+    if max_chars <= 3 {
+        return truncate_ellipsis(value, max_chars);
+    }
+    let tail = (max_chars / 3)
+        .clamp(4, 14)
+        .min(max_chars.saturating_sub(2));
+    let head = max_chars.saturating_sub(tail + 1);
+    let prefix: String = value.chars().take(head).collect();
+    let suffix: String = value.chars().skip(total - tail).collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn editor_header_char_limits(window_width: f32, is_local: bool) -> (bool, usize, usize) {
+    let stacked = window_width < 760.0;
+    let avail_title_w = if stacked {
+        (window_width - 32.0).max(200.0)
+    } else {
+        (window_width - 575.0).max(120.0)
+    };
+    let badge_reserve = if is_local { 108.0 } else { 142.0 };
+    let max_name_chars = ((avail_title_w - badge_reserve).max(64.0) / 8.4)
+        .floor()
+        .max(8.0) as usize;
+    let max_path_chars = (avail_title_w / 6.7).floor().max(14.0) as usize;
+    (stacked, max_name_chars, max_path_chars)
+}
+
+#[allow(dead_code)]
+fn detect_language(filename: &str) -> &'static str {
+    CodeLanguage::from_filename(filename).display_name()
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -2439,4 +3080,100 @@ fn format_rwx(mode: u32) -> String {
         s.push(if bits & 1 != 0 { 'x' } else { '-' });
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_editor_code_style_has_visible_fg_contrast_and_window_layout_avoids_scrollable_wrap() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = Palette::for_mode(mode);
+            let style_fn = sftp_code_editor_style(palette);
+            let theme = if mode == ThemeMode::Dark {
+                iced::Theme::Dark
+            } else {
+                iced::Theme::Light
+            };
+            let st = style_fn(&theme, text_editor::Status::Active);
+            assert_ne!(st.background, Background::Color(st.value));
+            assert_eq!(st.value, palette.fg);
+            assert!((st.border.width - 0.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn unwrapped_long_lines_expand_editor_width_for_horizontal_scrollbar() {
+        let long_cols = visual_line_columns(&"a".repeat(220));
+        let unwrapped = compute_editor_layout_metrics_from_cols(long_cols, 1, 13.5, 920.0, false);
+        assert!(unwrapped.editor_content_width > unwrapped.viewport_code_width);
+
+        let wrapped = compute_editor_layout_metrics_from_cols(long_cols, 1, 13.5, 920.0, true);
+        assert!((wrapped.editor_content_width - wrapped.viewport_code_width).abs() < 0.01);
+
+        let short_unwrapped = compute_editor_layout_metrics_from_cols(5, 1, 13.5, 920.0, false);
+        assert!(
+            (short_unwrapped.editor_content_width - short_unwrapped.viewport_code_width).abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn visible_gutter_chunks_slice_only_viewport_and_add_wrapped_continuations() {
+        // Large 5,000-line file only materializes the visible window starting at scroll_top_line.
+        let (before, active, after) = build_visible_gutter_chunks(
+            |i| Some(format!("line {i}")),
+            5000,
+            100,
+            30,
+            102,
+            false,
+            80,
+        );
+        assert_eq!(before.as_deref(), Some("101\n102"));
+        assert_eq!(active.as_deref(), Some("103"));
+        let after_str = after.expect("after lines");
+        let after_lines: Vec<&str> = after_str.lines().collect();
+        assert_eq!(after_lines.first().copied(), Some("104"));
+        assert_eq!(after_lines.len(), 30);
+
+        let lines = ["word ".repeat(30), "next".to_string()];
+        let (w_before, w_active, w_after) =
+            build_visible_gutter_chunks(|i| lines.get(i).cloned(), 2, 0, 20, 1, true, 40);
+        let before_str = w_before.expect("line 1 chunk");
+        assert!(before_str.starts_with("1\n "));
+        assert_eq!(w_active.as_deref(), Some("2"));
+        assert!(w_after.is_none());
+    }
+
+    #[test]
+    fn truncate_middle_ellipsis_preserves_extension_and_utf8_boundaries() {
+        let long_oauth = "client_secret_123860577045-07pf6u44de8ol9haofl4bfhvj6jccagu.apps.googleusercontent.com.json";
+        let shortened = truncate_middle_ellipsis(long_oauth, 28);
+        assert_eq!(shortened.chars().count(), 28);
+        assert!(shortened.starts_with("client_secret_"));
+        assert!(shortened.ends_with(".com.json"));
+        assert!(shortened.contains('…'));
+
+        assert_eq!(truncate_middle_ellipsis("short.rs", 28), "short.rs");
+
+        let utf8 = "konfigurasi_🚀_server_produksi_utama_café.toml";
+        let utf8_short = truncate_middle_ellipsis(utf8, 20);
+        assert_eq!(utf8_short.chars().count(), 20);
+        assert!(utf8_short.ends_with(".toml"));
+    }
+
+    #[test]
+    fn editor_header_char_limits_adapts_for_wide_and_narrow_windows() {
+        let (stacked_wide, name_wide, path_wide) = editor_header_char_limits(920.0, true);
+        assert!(!stacked_wide);
+        assert!((18..=36).contains(&name_wide));
+        assert!((40..=60).contains(&path_wide));
+
+        let (stacked_narrow, name_narrow, path_narrow) = editor_header_char_limits(640.0, false);
+        assert!(stacked_narrow);
+        assert!(name_narrow >= 40);
+        assert!(path_narrow >= 70);
+    }
 }

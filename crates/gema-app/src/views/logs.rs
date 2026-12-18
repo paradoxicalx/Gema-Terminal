@@ -3,8 +3,7 @@
 use chrono::{DateTime, Local};
 use gema_core::domain::SessionLogType;
 use iced::widget::{
-    button, column, container, mouse_area, rich_text, row, scrollable, space, span, text, Column,
-    Row,
+    button, column, container, mouse_area, rich_text, row, space, span, text, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
@@ -13,8 +12,8 @@ use crate::os_badge;
 use crate::state::{format_byte_count, GemaApp, LogViewMode, Message};
 use crate::theme::{resolve_cell_color_with_theme, resolve_terminal_theme, Palette};
 use crate::views::{
-    ghost_btn, h_divider, screen_toolbar, search_input_box, segmented_control, toolbar_icon_btn,
-    truncate_ellipsis, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
+    clipped_col, ghost_btn, h_divider, modern_scrollable, screen_toolbar, search_input_box,
+    segmented_control, toolbar_icon_btn, truncate_ellipsis, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 fn format_log_date(iso: &str) -> String {
@@ -412,21 +411,27 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
 
             let user_col = row![
                 avatar,
-                column![
-                    text(truncate_ellipsis(user_title, 26))
-                        .size(13.0)
-                        .font(FONT_MEDIUM)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(truncate_ellipsis(&user_sub, 28))
-                        .size(11.5)
-                        .color(palette.fg_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2),
+                clipped_col(
+                    column![
+                        text(truncate_ellipsis(user_title, 26))
+                            .size(13.0)
+                            .font(FONT_MEDIUM)
+                            .color(palette.fg)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        text(truncate_ellipsis(&user_sub, 28))
+                            .size(11.5)
+                            .color(palette.fg_muted)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ),
             ]
             .spacing(10)
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
             let host_badge: Element<'a, Message> = if let Some(h) = matched_host {
                 os_badge::view_os_badge(
@@ -473,31 +478,36 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
 
             let host_col = row![
                 host_badge,
-                column![
-                    row![
-                        text(truncate_ellipsis(&log.host_label, 28))
-                            .size(13.5)
-                            .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .wrapping(text::Wrapping::None),
-                        proto_pill,
+                clipped_col(
+                    column![
+                        row![
+                            text(truncate_ellipsis(&log.host_label, 28))
+                                .size(13.5)
+                                .font(FONT_SEMIBOLD)
+                                .color(palette.fg)
+                                .wrapping(text::Wrapping::None),
+                            proto_pill,
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(format!(
+                            "{}, {} · {}",
+                            log.session_type.as_str(),
+                            username,
+                            format_byte_count(log.byte_count)
+                        ))
+                        .size(11.5)
+                        .color(palette.fg_muted)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::None),
                     ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    text(format!(
-                        "{}, {} · {}",
-                        log.session_type.as_str(),
-                        username,
-                        format_byte_count(log.byte_count)
-                    ))
-                    .size(11.5)
-                    .color(palette.fg_muted)
-                    .wrapping(text::Wrapping::None),
-                ]
-                .spacing(2),
+                    .spacing(2)
+                    .width(Length::Fill),
+                ),
             ]
             .spacing(10)
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
             let bookmark_icon = if log.saved {
                 icons::BOOKMARK_FILLED
@@ -591,7 +601,7 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
 
     column![
         toolbar,
-        scrollable(
+        modern_scrollable(
             container(
                 column![heading_row, body_content]
                     .spacing(16)
@@ -599,6 +609,7 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
             )
             .padding([18, 22])
             .width(Length::Fill),
+            palette,
         )
         .width(Length::Fill)
         .height(Length::Fill),
@@ -800,9 +811,12 @@ pub fn view_log_viewer_tab<'a>(
             }
         }
         mouse_area(
-            scrollable(container(lines_col).padding([8, 12]).width(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            modern_scrollable(
+                container(lines_col).padding([8, 12]).width(Length::Fill),
+                palette,
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .into()
     } else {
@@ -837,10 +851,13 @@ pub fn view_log_viewer_tab<'a>(
                 .color(palette.fg_muted),
             );
         }
-        scrollable(container(lines_col).padding([14, 18]).width(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        modern_scrollable(
+            container(lines_col).padding([14, 18]).width(Length::Fill),
+            palette,
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     };
 
     column![
