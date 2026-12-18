@@ -8,19 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gema_ai::agent::{
-    run_bounded_agent_loop, AgentProgressEvent, AgentProgressState, AgentTurnResult,
-    AutopilotManager,
+    run_interactive_agent_turn, AgentProgressEvent, AgentProgressState, AutopilotManager,
+    InteractiveAgentOutcome,
 };
 use gema_ai::audit::{append_audit_entry, AiAuditAction, AiAuditEntry, AiAuditResult};
 use gema_ai::classifier::{
     classify_command, is_production_host, CommandClassification, CommandTier, EffectiveAgentMode,
 };
 use gema_ai::client::{
-    build_system_prompt, extract_shell_commands, send_chat, test_connection, AiMessage,
+    build_agent_system_prompt, extract_shell_commands, test_connection, AiConversationMessage,
     AiRequestConfig, AiRole,
 };
 use gema_ai::hermes::{
     HermesLaunchMode, HermesService, HermesSession, HermesStatus, HERMES_INSTALL_CMD,
+};
+use gema_ai::tools::{
+    compute_unified_diff, AgentEnvironmentContext, AgentStepRecord, AgentToolCall, AgentToolOutput,
+    AgentToolRequest, ApprovalDecision,
 };
 use gema_core::ansi::strip_ansi_sequences;
 use gema_core::autocomplete::{
@@ -72,6 +76,10 @@ use gema_sync::engine::{
     login_account, refresh_account, register_account, share_vault_with_member, sync_vault_now,
     SyncSummary,
 };
+use gema_sync::share::{
+    create_terminal_share, stop_terminal_share, update_terminal_share_mode, CreateShareRequest,
+    CreatedShare, ShareAccessMode, ShareHostOutbound,
+};
 use gema_term::{CellColor, SearchMatch, SearchOptions, TerminalEngine, TerminalSnapshot};
 use iced::keyboard;
 use iced::widget::canvas::Cache;
@@ -91,8 +99,8 @@ use crate::paths::{
     user_home_dir, write_private_file,
 };
 use crate::session_bridge::{
-    BridgeEvent, HopLaunchSpec, PendingPrompt, PromptKind, PromptReply, SessionBridge,
-    SessionCommand, SftpCommand, SftpPaneSide,
+    BridgeEvent, ExecShellKind, HopLaunchSpec, PendingAiApproval, PendingPrompt, PromptKind,
+    PromptReply, SessionBridge, SessionCommand, SftpCommand, SftpPaneSide,
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
 use crate::terminal_view::TerminalMessage;
@@ -1818,6 +1826,15 @@ pub struct AiChatEntry {
     pub raw_content: String,
     pub markdown_items: Vec<markdown::Item>,
     pub commands: Vec<AiCommandProposal>,
+    pub steps: Vec<AgentStepRecord>,
+    pub expanded_steps: HashSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiPendingApprovalUi {
+    pub approval: PendingAiApproval,
+    pub command_draft: String,
+    pub armed_critical: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1828,6 +1845,9 @@ pub struct AiPanelState {
     pub busy: bool,
     pub error: Option<String>,
     pub messages: Vec<AiChatEntry>,
+    pub streaming_draft: String,
+    pub live_steps: Vec<AgentStepRecord>,
+    pub expanded_live_steps: HashSet<usize>,
 }
 
 impl Default for AiPanelState {
@@ -1839,8 +1859,37 @@ impl Default for AiPanelState {
             busy: false,
             error: None,
             messages: Vec::new(),
+            streaming_draft: String::new(),
+            live_steps: Vec::new(),
+            expanded_live_steps: HashSet::new(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveShareState {
+    pub share_id: String,
+    pub public_url: String,
+    pub server_url: String,
+    pub mode: ShareAccessMode,
+    pub viewer_count: usize,
+    pub expires_at: String,
+    pub out_tx: mpsc::UnboundedSender<ShareHostOutbound>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareModalState {
+    pub pane_id: u64,
+    pub tab_id: u64,
+    pub title: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub server_url: Option<String>,
+    pub mode: ShareAccessMode,
+    pub ttl_minutes: u64,
+    pub passcode: String,
+    pub creating: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2498,9 +2547,15 @@ pub enum Message {
     AiToggleIncludeContext(bool),
     AiSendPrompt,
     AiQuickPrompt(String),
+    AiFixLastError,
     AiStopAgent,
     AiChatCompleted(Result<String, String>),
-    AiAgentTurnCompleted(Result<AgentTurnResult, String>),
+    AiAgentV2TurnCompleted(Result<InteractiveAgentOutcome, String>),
+    AiApprovalEditCommand(String),
+    AiApprovePending,
+    AiRejectPending,
+    AiToggleStepExpand(usize, usize),
+    AiToggleLiveStepExpand(usize),
     AiClearChat,
     AiRunProposedCommand(usize, usize),
     AiInsertProposedCommand(usize, usize),
@@ -2534,6 +2589,20 @@ pub enum Message {
     ToggleVaultSwitcher,
     ToggleVaultSwitcherFrom(VaultSwitcherAnchor),
     CloseVaultSwitcher,
+
+    // Live Terminal Session Sharing
+    OpenShareModal,
+    OpenShareSyncSettings,
+    CloseShareModal,
+    ShareDraftMode(ShareAccessMode),
+    ShareDraftTtl(u64),
+    ShareDraftPasscode(String),
+    StartTerminalShare,
+    TerminalShareStarted(u64, u64, String, Result<CreatedShare, String>),
+    ToggleActiveShareMode(u64),
+    ActiveShareModeToggled(u64, Result<ShareAccessMode, String>),
+    CopyShareLink(u64),
+    StopTerminalShare(u64),
     OpenNewTeamVaultModal,
     CloseNewTeamVaultModal,
     NewTeamVaultNameChanged(String),
@@ -2627,9 +2696,14 @@ pub struct GemaApp {
     pub ai_panel: AiPanelState,
     pub autopilot: Arc<Mutex<AutopilotManager>>,
     pub autopilot_dialog: Option<AutopilotDialogState>,
+    pub active_shares: HashMap<u64, ActiveShareState>,
+    pub share_modal: Option<ShareModalState>,
     pub ai_agent_cancel: Option<Arc<AtomicBool>>,
     pub ai_progress: Vec<AgentProgressEvent>,
     pub ai_active_pane_id: Option<u64>,
+    pub ai_pending_approval: Option<AiPendingApprovalUi>,
+    pub ai_chats_by_context: HashMap<String, Vec<AiChatEntry>>,
+    pub ai_current_context_key: String,
     pub hermes: HermesUiState,
     pub hermes_service: HermesService,
     pub settings: Settings,
@@ -2777,9 +2851,14 @@ impl GemaApp {
             ai_panel: AiPanelState::default(),
             autopilot: Arc::new(Mutex::new(AutopilotManager::new())),
             autopilot_dialog: None,
+            active_shares: HashMap::new(),
+            share_modal: None,
             ai_agent_cancel: None,
             ai_progress: Vec::new(),
             ai_active_pane_id: None,
+            ai_pending_approval: None,
+            ai_chats_by_context: HashMap::new(),
+            ai_current_context_key: "workspace".to_string(),
             hermes: HermesUiState::default(),
             hermes_service: HermesService::default(),
             settings,
@@ -3242,6 +3321,7 @@ impl GemaApp {
                 self.active_tab = tab;
                 self.hovered_host_id = None;
                 self.hovered_group_id = None;
+                self.sync_ai_chat_context();
                 if matches!(tab, ActiveTab::Session(_)) {
                     self.terminal_keyboard_focused = true;
                     return unfocus_all_inputs();
@@ -4107,9 +4187,15 @@ impl GemaApp {
             | Message::AiToggleIncludeContext(_)
             | Message::AiSendPrompt
             | Message::AiQuickPrompt(_)
+            | Message::AiFixLastError
             | Message::AiStopAgent
             | Message::AiChatCompleted(_)
-            | Message::AiAgentTurnCompleted(_)
+            | Message::AiAgentV2TurnCompleted(_)
+            | Message::AiApprovalEditCommand(_)
+            | Message::AiApprovePending
+            | Message::AiRejectPending
+            | Message::AiToggleStepExpand(_, _)
+            | Message::AiToggleLiveStepExpand(_)
             | Message::AiClearChat
             | Message::AiRunProposedCommand(_, _)
             | Message::AiInsertProposedCommand(_, _)
@@ -4121,6 +4207,18 @@ impl GemaApp {
             | Message::ConfirmEnableAutopilot
             | Message::DisableAutopilot(_)
             | Message::AutopilotTick => return self.handle_ai_message(message),
+            Message::OpenShareModal
+            | Message::OpenShareSyncSettings
+            | Message::CloseShareModal
+            | Message::ShareDraftMode(_)
+            | Message::ShareDraftTtl(_)
+            | Message::ShareDraftPasscode(_)
+            | Message::StartTerminalShare
+            | Message::TerminalShareStarted(_, _, _, _)
+            | Message::ToggleActiveShareMode(_)
+            | Message::ActiveShareModeToggled(_, _)
+            | Message::CopyShareLink(_)
+            | Message::StopTerminalShare(_) => return self.handle_share_message(message),
             Message::HermesRefresh
             | Message::HermesLoaded { .. }
             | Message::HermesTabChanged(_)
@@ -5936,6 +6034,16 @@ impl GemaApp {
                 if let Ok(mut mgr) = self.autopilot.lock() {
                     mgr.disable(pane.id);
                 }
+                if let Some(share) = self.active_shares.remove(&pane.id) {
+                    let _ = share.out_tx.send(ShareHostOutbound::Stop);
+                    if let Ok(Some(tok)) = self.store.get_sync_token() {
+                        let srv = share.server_url;
+                        let sid = share.share_id;
+                        tokio::spawn(async move {
+                            let _ = stop_terminal_share(&srv, tok.as_str(), &sid).await;
+                        });
+                    }
+                }
                 if let Some(tx) = &pane.cmd_tx {
                     let _ = tx.send(SessionCommand::Close);
                 }
@@ -5951,6 +6059,7 @@ impl GemaApp {
                     .map(|t| ActiveTab::Session(t.id))
                     .unwrap_or(ActiveTab::Vaults);
             }
+            self.sync_ai_chat_context();
         }
     }
 
@@ -6123,6 +6232,17 @@ impl GemaApp {
                             if let Some(pane) = tab.panes.get_mut(closing) {
                                 if let Ok(mut mgr) = self.autopilot.lock() {
                                     mgr.disable(pane.id);
+                                }
+                                if let Some(share) = self.active_shares.remove(&pane.id) {
+                                    let _ = share.out_tx.send(ShareHostOutbound::Stop);
+                                    if let Ok(Some(tok)) = self.store.get_sync_token() {
+                                        let srv = share.server_url;
+                                        let sid = share.share_id;
+                                        tokio::spawn(async move {
+                                            let _ =
+                                                stop_terminal_share(&srv, tok.as_str(), &sid).await;
+                                        });
+                                    }
                                 }
                                 if let Some(tx) = &pane.cmd_tx {
                                     let _ = tx.send(SessionCommand::Close);
@@ -7002,6 +7122,12 @@ impl GemaApp {
                         if let Some(tx) = &session.cmd_tx {
                             let _ = tx.send(SessionCommand::Resize(new_size));
                         }
+                        if let Some(share) = self.active_shares.get(&session.id) {
+                            let _ = share.out_tx.send(ShareHostOutbound::Resize {
+                                cols: new_size.cols,
+                                rows: new_size.rows,
+                            });
+                        }
                         session.snapshot = session.engine.snapshot();
                         session.cache.clear();
                     }
@@ -7079,6 +7205,9 @@ impl GemaApp {
                 pane_id,
                 bytes,
             } => {
+                if let Some(share) = self.active_shares.get(&pane_id) {
+                    let _ = share.out_tx.send(ShareHostOutbound::Output(bytes.clone()));
+                }
                 self.update_pane_session(tab_id, pane_id, |pane| {
                     if let Some(logger) = &pane.logger {
                         logger.append(&bytes);
@@ -7118,6 +7247,7 @@ impl GemaApp {
                 pane_id,
                 code,
             } => {
+                self.stop_share_for_pane(pane_id);
                 let mut finished_logger = None;
                 self.update_pane_session(tab_id, pane_id, |pane| {
                     pane.cmd_tx = None;
@@ -7141,6 +7271,7 @@ impl GemaApp {
                 pane_id,
                 message,
             } => {
+                self.stop_share_for_pane(pane_id);
                 let mut finished_logger = None;
                 self.update_pane_session(tab_id, pane_id, |pane| {
                     pane.cmd_tx = None;
@@ -7357,6 +7488,32 @@ impl GemaApp {
                     self.ai_progress.push(ev);
                 }
             }
+            BridgeEvent::AiStreamReset => {
+                self.ai_panel.streaming_draft.clear();
+            }
+            BridgeEvent::AiStreamDelta(chunk) => {
+                self.ai_panel.streaming_draft.push_str(&chunk);
+            }
+            BridgeEvent::AiStepUpdate(step) => {
+                if let Some(slot) = self
+                    .ai_panel
+                    .live_steps
+                    .iter_mut()
+                    .find(|s| s.id == step.id)
+                {
+                    *slot = step;
+                } else {
+                    self.ai_panel.live_steps.push(step);
+                }
+            }
+            BridgeEvent::AiApprovalRequested(pending) => {
+                let draft = pending.info.target.clone();
+                self.ai_pending_approval = Some(AiPendingApprovalUi {
+                    approval: pending,
+                    command_draft: draft,
+                    armed_critical: false,
+                });
+            }
             BridgeEvent::SyncVaultUpdated {
                 vault_id,
                 version,
@@ -7375,6 +7532,49 @@ impl GemaApp {
                 }
             }
             BridgeEvent::VaultChanged => self.refresh_vault(),
+            BridgeEvent::ShareViewerInput {
+                tab_id,
+                pane_id,
+                bytes,
+            } => {
+                // Defense in depth: only forward viewer keystrokes when host is in Interactive mode.
+                if self
+                    .active_shares
+                    .get(&pane_id)
+                    .is_some_and(|s| s.mode == ShareAccessMode::Interactive)
+                {
+                    if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id) {
+                        if let Some(pane) = tab
+                            .panes
+                            .iter()
+                            .find(|(_, s)| s.id == pane_id)
+                            .map(|(_, s)| s)
+                        {
+                            if let Some(tx) = &pane.cmd_tx {
+                                let _ = tx.send(SessionCommand::Write(bytes));
+                            }
+                        }
+                    }
+                }
+            }
+            BridgeEvent::ShareViewerCount { pane_id, count } => {
+                if let Some(share) = self.active_shares.get_mut(&pane_id) {
+                    share.viewer_count = count;
+                }
+            }
+            BridgeEvent::ShareModeUpdated { pane_id, mode } => {
+                if let Some(share) = self.active_shares.get_mut(&pane_id) {
+                    share.mode = mode;
+                }
+            }
+            BridgeEvent::ShareEnded { pane_id, reason } => {
+                if self.active_shares.remove(&pane_id).is_some() {
+                    self.set_toast(
+                        ToastTone::Warning,
+                        format!("Terminal share ended: {reason}"),
+                    );
+                }
+            }
         }
         Task::none()
     }
@@ -10150,6 +10350,418 @@ impl GemaApp {
         Some((pane_id, label, left))
     }
 
+    pub fn active_ai_context_key(&self) -> String {
+        let tab = match self.active_tab {
+            ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
+            _ => None,
+        };
+        let Some(tab) = tab else {
+            return "workspace".to_string();
+        };
+        if let Some(pane) = tab.panes.get(tab.focused_pane) {
+            match &pane.target {
+                SessionTarget::SavedHost(hid) => return format!("host:{hid}"),
+                _ => return format!("pane:{}", pane.id),
+            }
+        }
+        "workspace".to_string()
+    }
+
+    pub fn sync_ai_chat_context(&mut self) {
+        if self.ai_panel.busy {
+            return;
+        }
+        let next_key = self.active_ai_context_key();
+        if next_key == self.ai_current_context_key {
+            return;
+        }
+        let prev_key = std::mem::replace(&mut self.ai_current_context_key, next_key.clone());
+        let current_msgs = std::mem::take(&mut self.ai_panel.messages);
+        if !current_msgs.is_empty() {
+            self.ai_chats_by_context.insert(prev_key, current_msgs);
+        } else {
+            self.ai_chats_by_context.remove(&prev_key);
+        }
+        self.ai_panel.messages = self
+            .ai_chats_by_context
+            .get(&next_key)
+            .cloned()
+            .unwrap_or_default();
+        self.ai_panel.error = None;
+        self.ai_panel.streaming_draft.clear();
+        self.ai_panel.live_steps.clear();
+        self.ai_panel.expanded_live_steps.clear();
+    }
+
+    fn build_ai_env_context(&self) -> (AgentEnvironmentContext, String, bool, ExecShellKind) {
+        let open_tabs: Vec<String> = self.sessions.iter().map(|t| t.title.clone()).collect();
+        let tab = match self.active_tab {
+            ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
+            _ => self.sessions.last(),
+        };
+        let Some(tab) = tab else {
+            return (
+                AgentEnvironmentContext {
+                    session_label: "Workspace".to_string(),
+                    target_kind: "No active session".to_string(),
+                    os_hint: Some(std::env::consts::OS.to_string()),
+                    open_tabs,
+                    ..Default::default()
+                },
+                String::new(),
+                false,
+                ExecShellKind::Posix,
+            );
+        };
+        let Some(pane) = tab.panes.get(tab.focused_pane) else {
+            return (
+                AgentEnvironmentContext {
+                    session_label: tab.title.clone(),
+                    target_kind: "Session".to_string(),
+                    open_tabs,
+                    ..Default::default()
+                },
+                String::new(),
+                false,
+                ExecShellKind::Posix,
+            );
+        };
+
+        let terminal_screen = if self.ai_panel.include_terminal_context {
+            self.focused_terminal_context()
+        } else {
+            None
+        };
+        let scrollback = pane.engine.scrollback_text(300);
+
+        let mut env = AgentEnvironmentContext {
+            session_label: pane.title.clone(),
+            target_kind: "Remote SSH".to_string(),
+            open_tabs,
+            terminal_screen,
+            ..Default::default()
+        };
+        let mut is_local = false;
+
+        match &pane.target {
+            SessionTarget::Local => {
+                is_local = true;
+                env.target_kind = "Local PTY".to_string();
+                env.os_hint = Some(std::env::consts::OS.to_string());
+                env.username = std::env::var("USER").ok();
+            }
+            SessionTarget::SavedHost(hid) => {
+                if let Some(h) = self.hosts.iter().find(|h| &h.id == hid) {
+                    env.session_label = h.label.clone();
+                    env.os_hint = h.os_hint.clone();
+                    env.host_address = Some(h.address.clone());
+                    env.username = h.username.clone();
+                    env.tags = h.tags.clone();
+                    env.is_production = is_production_host(&h.tags);
+                }
+            }
+            SessionTarget::QuickSsh { host, username, .. } => {
+                env.target_kind = "Quick SSH".to_string();
+                env.host_address = Some(host.clone());
+                env.username = username.clone();
+            }
+            SessionTarget::QuickMosh { host, username, .. } => {
+                env.target_kind = "Mosh".to_string();
+                env.host_address = Some(host.clone());
+                env.username = username.clone();
+            }
+            SessionTarget::QuickTelnet { host, username, .. } => {
+                env.target_kind = "Telnet".to_string();
+                env.host_address = Some(host.clone());
+                env.username = username.clone();
+            }
+            SessionTarget::Serial(cfg) => {
+                env.target_kind = format!("Serial ({})", cfg.path);
+            }
+        }
+
+        let shell_kind = if env.is_router_os() {
+            ExecShellKind::RouterOs
+        } else {
+            ExecShellKind::Posix
+        };
+        (env, scrollback, is_local, shell_kind)
+    }
+
+    fn collect_workspace_docs(&self) -> (Vec<WorkspaceDocEntry>, usize) {
+        let mut docs = Vec::new();
+        let mut skipped_secrets = 0usize;
+        for note in &self.notes {
+            if is_secret_titled_doc(&note.title, &note.tags) {
+                skipped_secrets += 1;
+                continue;
+            }
+            docs.push(WorkspaceDocEntry {
+                kind: "Note",
+                title: note.title.clone(),
+                tags: note.tags.clone(),
+                body: note.content.clone(),
+            });
+        }
+        for snip in &self.snippets {
+            if is_secret_titled_doc(&snip.label, &snip.tags) {
+                skipped_secrets += 1;
+                continue;
+            }
+            docs.push(WorkspaceDocEntry {
+                kind: "Snippet",
+                title: snip.label.clone(),
+                tags: snip.tags.clone(),
+                body: snip.text.clone(),
+            });
+        }
+        (docs, skipped_secrets)
+    }
+
+    pub fn focused_active_share(&self) -> Option<(u64, &ActiveShareState)> {
+        let (pane_id, _, _, _) = self.focused_pane_info()?;
+        let share = self.active_shares.get(&pane_id)?;
+        Some((pane_id, share))
+    }
+
+    fn stop_share_for_pane(&mut self, pane_id: u64) {
+        if let Some(share) = self.active_shares.remove(&pane_id) {
+            let _ = share.out_tx.send(ShareHostOutbound::Stop);
+            if let Ok(Some(tok)) = self.store.get_sync_token() {
+                let srv = share.server_url;
+                let sid = share.share_id;
+                tokio::spawn(async move {
+                    let _ = stop_terminal_share(&srv, tok.as_str(), &sid).await;
+                });
+            }
+        }
+    }
+
+    fn handle_share_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenShareModal => {
+                let tab_id = match self.active_tab {
+                    ActiveTab::Session(id) => id,
+                    _ => return Task::none(),
+                };
+                let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id) else {
+                    return Task::none();
+                };
+                let Some(pane) = tab.panes.get(tab.focused_pane) else {
+                    return Task::none();
+                };
+                if !matches!(pane.status, PaneStatus::Connected) {
+                    self.set_toast(
+                        ToastTone::Warning,
+                        "Connect the terminal session before sharing",
+                    );
+                    return Task::none();
+                }
+                if let Some(existing) = self.active_shares.get(&pane.id) {
+                    let url = existing.public_url.clone();
+                    self.set_toast(ToastTone::Success, format!("Copied share link: {url}"));
+                    return clipboard::write(url);
+                }
+                let server_url = self
+                    .team_config
+                    .as_ref()
+                    .map(|c| c.server_url.clone())
+                    .filter(|s| !s.trim().is_empty());
+                self.terminal_keyboard_focused = false;
+                self.share_modal = Some(ShareModalState {
+                    pane_id: pane.id,
+                    tab_id,
+                    title: pane.title.clone(),
+                    cols: pane.last_size.cols,
+                    rows: pane.last_size.rows,
+                    server_url,
+                    mode: ShareAccessMode::ViewOnly,
+                    ttl_minutes: 60,
+                    passcode: String::new(),
+                    creating: false,
+                    error: None,
+                });
+            }
+            Message::OpenShareSyncSettings => {
+                self.share_modal = None;
+                self.active_tab = ActiveTab::Settings;
+                self.active_settings_section = SettingsSection::Sync;
+            }
+            Message::CloseShareModal => {
+                self.share_modal = None;
+                if matches!(self.active_tab, ActiveTab::Session(_)) {
+                    self.terminal_keyboard_focused = true;
+                }
+            }
+            Message::ShareDraftMode(mode) => {
+                if let Some(modal) = &mut self.share_modal {
+                    modal.mode = mode;
+                    modal.error = None;
+                }
+            }
+            Message::ShareDraftTtl(ttl) => {
+                if let Some(modal) = &mut self.share_modal {
+                    modal.ttl_minutes = ttl;
+                }
+            }
+            Message::ShareDraftPasscode(pin) => {
+                if let Some(modal) = &mut self.share_modal {
+                    modal.passcode = pin;
+                    modal.error = None;
+                }
+            }
+            Message::StartTerminalShare => {
+                let Some(modal) = self.share_modal.as_mut() else {
+                    return Task::none();
+                };
+                if modal.creating {
+                    return Task::none();
+                }
+                let Some(server_url) = modal.server_url.clone() else {
+                    modal.error = Some(
+                        "Sign in to your Gema Server in Settings -> Team & Sync first.".into(),
+                    );
+                    return Task::none();
+                };
+                let Ok(Some(token)) = self.store.get_sync_token() else {
+                    modal.error = Some(
+                        "Missing Gema Server session token; sign in under Settings -> Team & Sync."
+                            .into(),
+                    );
+                    return Task::none();
+                };
+                modal.creating = true;
+                modal.error = None;
+
+                let tab_id = modal.tab_id;
+                let pane_id = modal.pane_id;
+                let req = CreateShareRequest {
+                    title: modal.title.clone(),
+                    cols: modal.cols,
+                    rows: modal.rows,
+                    mode: modal.mode,
+                    ttl_minutes: modal.ttl_minutes,
+                    passcode: {
+                        let trimmed = modal.passcode.trim().to_string();
+                        (!trimmed.is_empty()).then_some(trimmed)
+                    },
+                };
+                let srv = server_url.clone();
+                return Task::perform(
+                    async move {
+                        create_terminal_share(&srv, token.as_str(), &req)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::TerminalShareStarted(tab_id, pane_id, server_url, res),
+                );
+            }
+            Message::TerminalShareStarted(tab_id, pane_id, server_url, res) => match res {
+                Ok(created) => {
+                    self.share_modal = None;
+                    if matches!(self.active_tab, ActiveTab::Session(_)) {
+                        self.terminal_keyboard_focused = true;
+                    }
+                    let out_tx = self.bridge.start_share_relay(
+                        tab_id,
+                        pane_id,
+                        server_url.clone(),
+                        created.share_id.clone(),
+                        created.host_token.clone(),
+                    );
+                    if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id) {
+                        if let Some(pane) = tab
+                            .panes
+                            .iter()
+                            .find(|(_, s)| s.id == pane_id)
+                            .map(|(_, s)| s)
+                        {
+                            let initial_text = pane.engine.visible_text();
+                            if !initial_text.trim().is_empty() {
+                                let formatted = initial_text.replace('\n', "\r\n");
+                                let _ = out_tx.send(ShareHostOutbound::Output(
+                                    format!("{formatted}\r\n").into_bytes(),
+                                ));
+                            }
+                        }
+                    }
+                    let url = created.public_url.clone();
+                    self.active_shares.insert(
+                        pane_id,
+                        ActiveShareState {
+                            share_id: created.share_id,
+                            public_url: created.public_url,
+                            server_url,
+                            mode: created.mode,
+                            viewer_count: 0,
+                            expires_at: created.expires_at,
+                            out_tx,
+                        },
+                    );
+                    self.set_toast(
+                        ToastTone::Success,
+                        format!("Live share started (link copied): {url}"),
+                    );
+                    return clipboard::write(url);
+                }
+                Err(err) => {
+                    if let Some(modal) = &mut self.share_modal {
+                        modal.creating = false;
+                        modal.error = Some(err.clone());
+                    }
+                    self.set_toast(ToastTone::Danger, err);
+                }
+            },
+            Message::ToggleActiveShareMode(pane_id) => {
+                let Some(share) = self.active_shares.get(&pane_id) else {
+                    return Task::none();
+                };
+                let next_mode = share.mode.toggled();
+                let srv = share.server_url.clone();
+                let sid = share.share_id.clone();
+                let Ok(Some(token)) = self.store.get_sync_token() else {
+                    self.set_toast(ToastTone::Danger, "Missing Gema Server token");
+                    return Task::none();
+                };
+                return Task::perform(
+                    async move {
+                        update_terminal_share_mode(&srv, token.as_str(), &sid, next_mode)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::ActiveShareModeToggled(pane_id, res),
+                );
+            }
+            Message::ActiveShareModeToggled(pane_id, res) => match res {
+                Ok(mode) => {
+                    if let Some(share) = self.active_shares.get_mut(&pane_id) {
+                        share.mode = mode;
+                    }
+                    let tone = if mode == ShareAccessMode::Interactive {
+                        ToastTone::Warning
+                    } else {
+                        ToastTone::Success
+                    };
+                    self.set_toast(tone, format!("Share mode switched to {}", mode.label()));
+                }
+                Err(err) => self.set_toast(ToastTone::Danger, err),
+            },
+            Message::CopyShareLink(pane_id) => {
+                if let Some(share) = self.active_shares.get(&pane_id) {
+                    let url = share.public_url.clone();
+                    self.set_toast(ToastTone::Success, format!("Copied share link: {url}"));
+                    return clipboard::write(url);
+                }
+            }
+            Message::StopTerminalShare(pane_id) => {
+                self.stop_share_for_pane(pane_id);
+                self.set_toast(ToastTone::Success, "Live terminal share stopped");
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn spawn_hermes_refresh(&mut self) -> Task<Message> {
         self.hermes.loading = true;
         self.hermes.error = None;
@@ -10428,6 +11040,7 @@ impl GemaApp {
             }
             Message::ToggleAiPanel => {
                 self.ai_panel.open = !self.ai_panel.open;
+                self.sync_ai_chat_context();
                 if self.ai_panel.open {
                     self.terminal_keyboard_focused = false;
                 } else {
@@ -10445,7 +11058,74 @@ impl GemaApp {
             Message::AiClearChat => {
                 self.ai_panel.messages.clear();
                 self.ai_progress.clear();
+                self.ai_panel.streaming_draft.clear();
+                self.ai_panel.live_steps.clear();
+                self.ai_panel.expanded_live_steps.clear();
                 self.ai_panel.error = None;
+                self.ai_chats_by_context
+                    .remove(&self.ai_current_context_key);
+                if let Some(pending) = self.ai_pending_approval.take() {
+                    pending.approval.respond(ApprovalDecision::Reject {
+                        note: Some("Chat cleared.".to_string()),
+                    });
+                }
+            }
+            Message::AiApprovalEditCommand(draft) => {
+                if let Some(pending) = &mut self.ai_pending_approval {
+                    pending.command_draft = draft;
+                    pending.armed_critical = false;
+                }
+            }
+            Message::AiApprovePending => {
+                let Some(mut pending) = self.ai_pending_approval.take() else {
+                    return Task::none();
+                };
+                if pending.approval.info.tier == CommandTier::Critical && !pending.armed_critical {
+                    pending.armed_critical = true;
+                    self.ai_pending_approval = Some(pending);
+                    self.set_toast(
+                        ToastTone::Warning,
+                        "CRITICAL action armed — click Confirm Critical again to execute",
+                    );
+                    return Task::none();
+                }
+                let edited_command = if pending.approval.info.editable_command {
+                    let trimmed = pending.command_draft.trim().to_string();
+                    (!trimmed.is_empty() && trimmed != pending.approval.info.target)
+                        .then_some(trimmed)
+                } else {
+                    None
+                };
+                pending
+                    .approval
+                    .respond(ApprovalDecision::Approve { edited_command });
+            }
+            Message::AiRejectPending => {
+                if let Some(pending) = self.ai_pending_approval.take() {
+                    pending.approval.respond(ApprovalDecision::Reject {
+                        note: Some("User rejected this action.".to_string()),
+                    });
+                    self.set_toast(ToastTone::Warning, "Action rejected; agent adapting…");
+                }
+            }
+            Message::AiToggleStepExpand(msg_idx, step_idx) => {
+                if let Some(entry) = self.ai_panel.messages.get_mut(msg_idx) {
+                    if !entry.expanded_steps.remove(&step_idx) {
+                        entry.expanded_steps.insert(step_idx);
+                    }
+                }
+            }
+            Message::AiToggleLiveStepExpand(step_idx) => {
+                if !self.ai_panel.expanded_live_steps.remove(&step_idx) {
+                    self.ai_panel.expanded_live_steps.insert(step_idx);
+                }
+            }
+            Message::AiFixLastError => {
+                self.ai_panel.open = true;
+                self.terminal_keyboard_focused = false;
+                self.sync_ai_chat_context();
+                self.ai_panel.input = "Inspect the recent error in this terminal (use inspect_scrollback if needed), diagnose the root cause, and propose or apply the safest fix.".to_string();
+                return self.handle_ai_message(Message::AiSendPrompt);
             }
             Message::OpenAutopilotDialog => {
                 let Some((pane_id, host_label, host_tags, _)) = self.focused_pane_info() else {
@@ -10536,6 +11216,11 @@ impl GemaApp {
                 if let Some(ref cancel) = self.ai_agent_cancel {
                     cancel.store(true, Ordering::Relaxed);
                 }
+                if let Some(pending) = self.ai_pending_approval.take() {
+                    pending.approval.respond(ApprovalDecision::Reject {
+                        note: Some("Stopped by user.".to_string()),
+                    });
+                }
                 let _ = self.write_to_focused_terminal(&[0x03]);
                 self.set_toast(ToastTone::Warning, "Stopping AI agent…");
             }
@@ -10551,24 +11236,30 @@ impl GemaApp {
                 if prompt.is_empty() {
                     return Task::none();
                 }
+                self.sync_ai_chat_context();
                 self.ai_panel.input.clear();
                 self.ai_composer_content = text_editor::Content::new();
                 self.ai_mode_menu_open = false;
                 self.ai_panel.error = None;
                 self.ai_panel.busy = true;
                 self.ai_progress.clear();
+                self.ai_panel.streaming_draft.clear();
+                self.ai_panel.live_steps.clear();
+                self.ai_panel.expanded_live_steps.clear();
+                self.ai_pending_approval = None;
                 self.ai_panel.messages.push(AiChatEntry {
                     role: AiRole::User,
                     markdown_items: markdown::parse(&prompt).collect(),
                     raw_content: prompt,
                     commands: Vec::new(),
+                    steps: Vec::new(),
+                    expanded_steps: HashSet::new(),
                 });
 
-                let ctx = if self.ai_panel.include_terminal_context {
-                    self.focused_terminal_context()
-                } else {
-                    None
-                };
+                let (env_ctx, scrollback_snapshot, is_local_pty, shell_kind) =
+                    self.build_ai_env_context();
+                let (workspace_docs, skipped_secret_docs) = self.collect_workspace_docs();
+                let path_policy = self.sftp.policy_ctx();
 
                 let focused_pane = match self.active_tab {
                     ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
@@ -10591,17 +11282,23 @@ impl GemaApp {
                     .expect("autopilot lock")
                     .effective_mode(base_mode, pane_id, Instant::now());
 
-                let sys_prompt = build_system_prompt(
+                let sys_prompt = build_agent_system_prompt(
                     initial_mode,
-                    ctx.as_deref(),
+                    &env_ctx,
                     &self.settings.ai_system_prompt,
                 );
-                let mut history_payload: Vec<AiMessage> = Vec::new();
+                let mut conv_payload: Vec<AiConversationMessage> =
+                    vec![AiConversationMessage::System(sys_prompt)];
                 for entry in self.ai_panel.messages.iter().rev().take(12).rev() {
-                    history_payload.push(AiMessage {
-                        role: entry.role,
-                        content: entry.raw_content.clone(),
-                    });
+                    match entry.role {
+                        AiRole::System => {}
+                        AiRole::User => conv_payload
+                            .push(AiConversationMessage::User(entry.raw_content.clone())),
+                        AiRole::Assistant => conv_payload.push(AiConversationMessage::Assistant {
+                            text: entry.raw_content.clone(),
+                            tool_calls: Vec::new(),
+                        }),
+                    }
                 }
 
                 let cfg = AiRequestConfig {
@@ -10612,101 +11309,503 @@ impl GemaApp {
                     temperature: self.settings.ai_temperature,
                 };
 
-                if let (Some((pid, cmd_tx)), true) =
-                    (focused_pane, initial_mode != EffectiveAgentMode::Off)
-                {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    self.ai_agent_cancel = Some(Arc::clone(&cancel));
-                    let autopilot = Arc::clone(&self.autopilot);
-                    let audit_dir = self.ai_logs_dir.clone();
-                    let (session_name, host_name) = self.active_session_audit_meta();
-                    let custom_prompt = self.settings.ai_system_prompt.clone();
-                    let event_tx = self.bridge.event_sender();
-                    let seq = std::sync::atomic::AtomicU64::new(1);
+                let enable_tools =
+                    focused_pane.is_some() && initial_mode != EffectiveAgentMode::Off;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.ai_agent_cancel = Some(Arc::clone(&cancel));
+                let autopilot = Arc::clone(&self.autopilot);
+                let audit_dir = self.ai_logs_dir.clone();
+                let (session_name, host_name) = self.active_session_audit_meta();
+                let event_tx = self.bridge.event_sender();
+                let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+                let cmd_tx_opt = focused_pane.as_ref().map(|(_, tx)| tx.clone());
+                let pid = pane_id.unwrap_or(0);
 
-                    return Task::perform(
-                        async move {
-                            run_bounded_agent_loop(
-                                history_payload,
-                                pid,
-                                true,
-                                &audit_dir,
-                                &session_name,
-                                host_name.as_deref(),
-                                Arc::clone(&cancel),
-                                || {
-                                    autopilot.lock().expect("autopilot lock").effective_mode(
-                                        base_mode,
-                                        Some(pid),
-                                        Instant::now(),
-                                    )
-                                },
-                                || {
-                                    let _ = autopilot.lock().expect("autopilot lock").disable(pid);
-                                },
-                                |ev| {
-                                    let _ = event_tx.send(BridgeEvent::AiAgentProgress(ev));
-                                },
-                                |round_mode, conv| {
-                                    let mut full = Vec::with_capacity(conv.len() + 1);
-                                    full.push(AiMessage {
-                                        role: AiRole::System,
-                                        content: build_system_prompt(
-                                            round_mode,
-                                            ctx.as_deref(),
-                                            &custom_prompt,
-                                        ),
-                                    });
-                                    full.extend(conv);
-                                    let req_cfg = cfg.clone();
-                                    async move { send_chat(&req_cfg, &full).await }
-                                },
-                                |cmd| {
-                                    let tx = cmd_tx.clone();
-                                    let c = Arc::clone(&cancel);
-                                    let n = seq.fetch_add(1, Ordering::Relaxed);
-                                    let nonce = format!("{pid}_{n}");
-                                    async move {
-                                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                        tx.send(SessionCommand::ExecCapture {
-                                            command: cmd,
-                                            nonce,
-                                            timeout: Duration::from_secs(20),
-                                            cancel: c,
-                                            reply: reply_tx,
-                                        })
-                                        .map_err(|_| "Session closed".to_string())?;
-                                        reply_rx.await.map_err(|_| "Capture aborted".to_string())
-                                    }
-                                },
-                            )
-                            .await
-                        },
-                        Message::AiAgentTurnCompleted,
-                    );
-                }
+                let reset_tx = event_tx.clone();
+                let delta_tx = event_tx.clone();
+                let step_tx = event_tx.clone();
+                let approve_tx = event_tx.clone();
 
-                let mut single_payload = vec![AiMessage {
-                    role: AiRole::System,
-                    content: sys_prompt,
-                }];
-                single_payload.extend(history_payload);
+                let approve_cmd_tx = cmd_tx_opt.clone();
+                let approve_cancel = Arc::clone(&cancel);
+                let approve_seq = Arc::clone(&seq);
+                let approve_policy = path_policy.clone();
+
+                let exec_cmd_tx = cmd_tx_opt;
+                let exec_cancel = Arc::clone(&cancel);
+                let exec_seq = Arc::clone(&seq);
+                let exec_policy = path_policy;
+
                 return Task::perform(
                     async move {
-                        send_chat(&cfg, &single_payload)
-                            .await
-                            .map_err(|e| e.to_string())
+                        run_interactive_agent_turn(
+                            &cfg,
+                            conv_payload,
+                            enable_tools,
+                            &audit_dir,
+                            &session_name,
+                            host_name.as_deref(),
+                            Arc::clone(&cancel),
+                            || {
+                                autopilot.lock().expect("autopilot lock").effective_mode(
+                                    base_mode,
+                                    pane_id,
+                                    Instant::now(),
+                                )
+                            },
+                            || {
+                                if let Some(id) = pane_id {
+                                    let _ = autopilot.lock().expect("autopilot lock").disable(id);
+                                }
+                            },
+                            move || {
+                                let _ = reset_tx.send(BridgeEvent::AiStreamReset);
+                            },
+                            move |chunk| {
+                                let _ = delta_tx.send(BridgeEvent::AiStreamDelta(chunk));
+                            },
+                            move |step| {
+                                let _ = step_tx.send(BridgeEvent::AiStepUpdate(step));
+                            },
+                            move |mut pending, call| {
+                                let etx = approve_tx.clone();
+                                let tx_opt = approve_cmd_tx.clone();
+                                let c = Arc::clone(&approve_cancel);
+                                let seq_ref = Arc::clone(&approve_seq);
+                                let policy = approve_policy.clone();
+                                let diff_reader = match call {
+                                    AgentToolCall::WriteFile { path, content, .. } => {
+                                        Some((path, content))
+                                    }
+                                    _ => None,
+                                };
+                                async move {
+                                    if let Some((path, new_content)) = diff_reader {
+                                        let existing = read_existing_file_for_diff(
+                                            is_local_pty,
+                                            shell_kind,
+                                            pid,
+                                            path.clone(),
+                                            tx_opt,
+                                            c,
+                                            seq_ref,
+                                            policy,
+                                        )
+                                        .await;
+                                        pending.diff_preview = Some(compute_unified_diff(
+                                            &path,
+                                            &existing,
+                                            &new_content,
+                                        ));
+                                    }
+                                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                    let req = PendingAiApproval {
+                                        info: pending,
+                                        reply_tx: Arc::new(Mutex::new(Some(reply_tx))),
+                                    };
+                                    if etx.send(BridgeEvent::AiApprovalRequested(req)).is_err() {
+                                        return ApprovalDecision::Reject {
+                                            note: Some("UI channel unavailable.".to_string()),
+                                        };
+                                    }
+                                    reply_rx.await.unwrap_or(ApprovalDecision::Reject {
+                                        note: Some("Approval cancelled.".to_string()),
+                                    })
+                                }
+                            },
+                            move |req: AgentToolRequest| {
+                                let tx_opt = exec_cmd_tx.clone();
+                                let c = Arc::clone(&exec_cancel);
+                                let seq_ref = Arc::clone(&exec_seq);
+                                let policy = exec_policy.clone();
+                                let sb_snapshot = scrollback_snapshot.clone();
+                                let docs = workspace_docs.clone();
+                                async move {
+                                    let tool_name = req.call.tool_name().to_string();
+                                    let call_id = req.id;
+                                    match req.call {
+                                        AgentToolCall::SearchWorkspace { query } => {
+                                            let out = search_workspace_docs(
+                                                &docs,
+                                                skipped_secret_docs,
+                                                &query,
+                                            );
+                                            AgentToolOutput {
+                                                tool_call_id: call_id,
+                                                tool_name,
+                                                output: out,
+                                                exit_code: Some(0),
+                                                failed: false,
+                                                diff_preview: None,
+                                            }
+                                        }
+                                        AgentToolCall::InspectScrollback { lines, filter } => {
+                                            let out = slice_scrollback_with_filter(
+                                                &sb_snapshot,
+                                                lines.unwrap_or(120),
+                                                filter.as_deref(),
+                                            );
+                                            AgentToolOutput {
+                                                tool_call_id: call_id,
+                                                tool_name,
+                                                output: out,
+                                                exit_code: Some(0),
+                                                failed: false,
+                                                diff_preview: None,
+                                            }
+                                        }
+                                        AgentToolCall::RunCommand { command, .. } => {
+                                            let Some(tx) = tx_opt else {
+                                                return AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "No active connected session."
+                                                        .to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                };
+                                            };
+                                            let n = seq_ref.fetch_add(1, Ordering::Relaxed);
+                                            let nonce = format!("{pid}_{n}");
+                                            let (reply_tx, reply_rx) =
+                                                tokio::sync::oneshot::channel();
+                                            if tx
+                                                .send(SessionCommand::ExecCapture {
+                                                    command,
+                                                    nonce,
+                                                    timeout: Duration::from_secs(30),
+                                                    cancel: c,
+                                                    shell_kind,
+                                                    reply: reply_tx,
+                                                })
+                                                .is_err()
+                                            {
+                                                return AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "Session closed".to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                };
+                                            }
+                                            match reply_rx.await {
+                                                Ok(cap) => AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: cap.output,
+                                                    exit_code: cap.exit_code,
+                                                    failed: cap.timed_out
+                                                        || cap.stopped
+                                                        || cap.exit_code.is_some_and(|e| e != 0),
+                                                    diff_preview: None,
+                                                },
+                                                Err(_) => AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "Command capture aborted".to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                },
+                                            }
+                                        }
+                                        AgentToolCall::ReadFile {
+                                            path, max_lines, ..
+                                        } => {
+                                            let limit = max_lines.unwrap_or(200).clamp(1, 2000);
+                                            if is_local_pty {
+                                                let p = Path::new(&path);
+                                                if let Err(err) =
+                                                    assert_local_read_allowed(p, &policy)
+                                                {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: format!("Path blocked: {err}"),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    };
+                                                }
+                                                match fs::read_to_string(p) {
+                                                    Ok(content) => {
+                                                        let sliced: String = content
+                                                            .lines()
+                                                            .take(limit)
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n");
+                                                        AgentToolOutput {
+                                                            tool_call_id: call_id,
+                                                            tool_name,
+                                                            output: sliced,
+                                                            exit_code: Some(0),
+                                                            failed: false,
+                                                            diff_preview: None,
+                                                        }
+                                                    }
+                                                    Err(err) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: err.to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    },
+                                                }
+                                            } else {
+                                                let Some(tx) = tx_opt else {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "No active connected session."
+                                                            .to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    };
+                                                };
+                                                let cmd = if shell_kind == ExecShellKind::RouterOs
+                                                {
+                                                    let esc = path.replace('"', "");
+                                                    format!("/file print detail where name=\"{esc}\"")
+                                                } else {
+                                                    let esc = shell_single_quote_escape(&path);
+                                                    format!(
+                                                        "head -n {limit} -- '{esc}' | head -c 131072"
+                                                    )
+                                                };
+                                                let n = seq_ref.fetch_add(1, Ordering::Relaxed);
+                                                let nonce = format!("{pid}_rf_{n}");
+                                                let (reply_tx, reply_rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                if tx
+                                                    .send(SessionCommand::ExecCapture {
+                                                        command: cmd,
+                                                        nonce,
+                                                        timeout: Duration::from_secs(20),
+                                                        cancel: c,
+                                                        shell_kind,
+                                                        reply: reply_tx,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "Session closed".to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    };
+                                                }
+                                                match reply_rx.await {
+                                                    Ok(cap) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: cap.output,
+                                                        exit_code: cap.exit_code,
+                                                        failed: cap.timed_out
+                                                            || cap.stopped
+                                                            || cap.exit_code.is_some_and(|e| e != 0),
+                                                        diff_preview: None,
+                                                    },
+                                                    Err(_) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "Read capture aborted".to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    },
+                                                }
+                                            }
+                                        }
+                                        AgentToolCall::WriteFile {
+                                            path, content, ..
+                                        } => {
+                                            if shell_kind == ExecShellKind::RouterOs {
+                                                return AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "write_file is not supported on MikroTik RouterOS; use run_command with RouterOS CLI commands.".to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                };
+                                            }
+                                            if is_local_pty {
+                                                let p = Path::new(&path);
+                                                if let Err(err) =
+                                                    assert_local_write_allowed(p, &policy)
+                                                {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: format!("Path blocked: {err}"),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    };
+                                                }
+                                                let existing =
+                                                    fs::read_to_string(p).unwrap_or_default();
+                                                let diff = compute_unified_diff(
+                                                    &path,
+                                                    &existing,
+                                                    &content,
+                                                );
+                                                if p.exists() {
+                                                    let bak = format!("{}.gema.bak", path);
+                                                    let _ = fs::copy(p, bak);
+                                                }
+                                                if let Some(parent) = p.parent() {
+                                                    let _ = fs::create_dir_all(parent);
+                                                }
+                                                match fs::write(p, &content) {
+                                                    Ok(()) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: format!(
+                                                            "Wrote {} bytes to {path} (backup created at {path}.gema.bak if existed).",
+                                                            content.len()
+                                                        ),
+                                                        exit_code: Some(0),
+                                                        failed: false,
+                                                        diff_preview: Some(diff),
+                                                    },
+                                                    Err(err) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: err.to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: Some(diff),
+                                                    },
+                                                }
+                                            } else {
+                                                let Some(tx) = tx_opt else {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "No active connected session."
+                                                            .to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: None,
+                                                    };
+                                                };
+                                                let existing = read_existing_file_for_diff(
+                                                    false,
+                                                    shell_kind,
+                                                    pid,
+                                                    path.clone(),
+                                                    Some(tx.clone()),
+                                                    Arc::clone(&c),
+                                                    Arc::clone(&seq_ref),
+                                                    policy,
+                                                )
+                                                .await;
+                                                let diff = compute_unified_diff(
+                                                    &path,
+                                                    &existing,
+                                                    &content,
+                                                );
+                                                let esc = shell_single_quote_escape(&path);
+                                                let b64 = encode_base64(content.as_bytes());
+                                                let cmd = format!(
+                                                    "[ -f '{esc}' ] && cp -p -- '{esc}' '{esc}.gema.bak'; mkdir -p -- \"$(dirname -- '{esc}')\" && (printf '%s' '{b64}' | base64 -d > '{esc}' 2>/dev/null || printf '%s' '{b64}' | base64 -D > '{esc}')"
+                                                );
+                                                let n = seq_ref.fetch_add(1, Ordering::Relaxed);
+                                                let nonce = format!("{pid}_wf_{n}");
+                                                let (reply_tx, reply_rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                if tx
+                                                    .send(SessionCommand::ExecCapture {
+                                                        command: cmd,
+                                                        nonce,
+                                                        timeout: Duration::from_secs(20),
+                                                        cancel: c,
+                                                        shell_kind: ExecShellKind::Posix,
+                                                        reply: reply_tx,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    return AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "Session closed".to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: Some(diff),
+                                                    };
+                                                }
+                                                match reply_rx.await {
+                                                    Ok(cap) => {
+                                                        let failed = cap.timed_out
+                                                            || cap.stopped
+                                                            || cap.exit_code.is_some_and(|e| e != 0);
+                                                        let summary = if failed {
+                                                            cap.output
+                                                        } else {
+                                                            format!(
+                                                                "Updated {path} ({} bytes; backup saved as {path}.gema.bak if existed).",
+                                                                content.len()
+                                                            )
+                                                        };
+                                                        AgentToolOutput {
+                                                            tool_call_id: call_id,
+                                                            tool_name,
+                                                            output: summary,
+                                                            exit_code: cap.exit_code,
+                                                            failed,
+                                                            diff_preview: Some(diff),
+                                                        }
+                                                    }
+                                                    Err(_) => AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: "Write capture aborted".to_string(),
+                                                        exit_code: Some(1),
+                                                        failed: true,
+                                                        diff_preview: Some(diff),
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .await
                     },
-                    Message::AiChatCompleted,
+                    Message::AiAgentV2TurnCompleted,
                 );
             }
-            Message::AiAgentTurnCompleted(res) => {
+            Message::AiChatCompleted(res) => {
+                return self.handle_ai_message(Message::AiAgentV2TurnCompleted(res.map(|reply| {
+                    InteractiveAgentOutcome {
+                        proposed_commands: extract_shell_commands(&reply),
+                        final_reply: reply,
+                        steps: Vec::new(),
+                        autopilot_auto_disabled: false,
+                        stopped: false,
+                    }
+                })));
+            }
+            Message::AiAgentV2TurnCompleted(res) => {
                 self.ai_panel.busy = false;
                 self.ai_agent_cancel = None;
                 self.ai_active_pane_id = None;
+                self.ai_pending_approval = None;
+                self.ai_panel.streaming_draft.clear();
+                self.ai_panel.live_steps.clear();
+                self.ai_panel.expanded_live_steps.clear();
                 match res {
                     Ok(turn) => {
-                        let cmds: Vec<AiCommandProposal> = extract_shell_commands(&turn.reply)
+                        let cmds: Vec<AiCommandProposal> = turn
+                            .proposed_commands
                             .into_iter()
                             .map(|cmd| AiCommandProposal {
                                 classification: classify_command(&cmd),
@@ -10745,56 +11844,15 @@ impl GemaApp {
                         }
                         self.ai_panel.messages.push(AiChatEntry {
                             role: AiRole::Assistant,
-                            markdown_items: markdown::parse(&turn.reply).collect(),
-                            raw_content: turn.reply,
+                            markdown_items: markdown::parse(&turn.final_reply).collect(),
+                            raw_content: turn.final_reply,
                             commands: cmds,
+                            steps: turn.steps,
+                            expanded_steps: HashSet::new(),
                         });
-                    }
-                    Err(err) => {
-                        self.ai_panel.error = Some(err.clone());
-                        self.set_toast(ToastTone::Danger, err);
-                    }
-                }
-            }
-            Message::AiChatCompleted(res) => {
-                self.ai_panel.busy = false;
-                match res {
-                    Ok(reply) => {
-                        let cmds: Vec<AiCommandProposal> = extract_shell_commands(&reply)
-                            .into_iter()
-                            .map(|cmd| {
-                                let classification = classify_command(&cmd);
-                                AiCommandProposal {
-                                    command: cmd,
-                                    classification,
-                                    confirmed_critical: false,
-                                }
-                            })
-                            .collect();
-
-                        let (session_name, host_name) = self.active_session_audit_meta();
-                        let mode = EffectiveAgentMode::from(self.settings.ai_agent_mode);
-                        for proposal in &cmds {
-                            let _ = append_audit_entry(
-                                &self.ai_logs_dir,
-                                &AiAuditEntry {
-                                    session: session_name.clone(),
-                                    host: host_name.clone(),
-                                    mode,
-                                    tier: proposal.classification.tier,
-                                    action: AiAuditAction::Held,
-                                    result: None,
-                                    command: proposal.command.clone(),
-                                },
-                            );
-                        }
-
-                        self.ai_panel.messages.push(AiChatEntry {
-                            role: AiRole::Assistant,
-                            markdown_items: markdown::parse(&reply).collect(),
-                            raw_content: reply,
-                            commands: cmds,
-                        });
+                        let msgs_copy = self.ai_panel.messages.clone();
+                        self.ai_chats_by_context
+                            .insert(self.ai_current_context_key.clone(), msgs_copy);
                     }
                     Err(err) => {
                         self.ai_panel.error = Some(err.clone());
@@ -13809,6 +14867,203 @@ pub fn replay_ansi_log_lines(raw: &str) -> Vec<Vec<RenderedLogSpan>> {
     lines
 }
 
+fn shell_single_quote_escape(raw: &str) -> String {
+    raw.replace('\'', "'\\''")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_existing_file_for_diff(
+    is_local_pty: bool,
+    shell_kind: ExecShellKind,
+    pid: u64,
+    path: String,
+    tx_opt: Option<mpsc::UnboundedSender<SessionCommand>>,
+    cancel: Arc<AtomicBool>,
+    seq_ref: Arc<std::sync::atomic::AtomicU64>,
+    policy: PathPolicyContext,
+) -> String {
+    if is_local_pty {
+        let p = Path::new(&path);
+        if assert_local_read_allowed(p, &policy).is_err() {
+            return String::new();
+        }
+        return fs::read_to_string(p).unwrap_or_default();
+    }
+    if shell_kind == ExecShellKind::RouterOs {
+        return String::new();
+    }
+    let Some(tx) = tx_opt else {
+        return String::new();
+    };
+    let esc = shell_single_quote_escape(&path);
+    let cmd = format!("cat -- '{esc}' 2>/dev/null | head -c 131072");
+    let n = seq_ref.fetch_add(1, Ordering::Relaxed);
+    let nonce = format!("{pid}_pre_{n}");
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(SessionCommand::ExecCapture {
+            command: cmd,
+            nonce,
+            timeout: Duration::from_secs(12),
+            cancel,
+            shell_kind: ExecShellKind::Posix,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return String::new();
+    }
+    reply_rx.await.map(|r| r.output).unwrap_or_default()
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn is_secret_titled_doc(title: &str, tags: &[String]) -> bool {
+    let matches_kw = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("key")
+            || lower.contains("token")
+            || lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("credential")
+    };
+    matches_kw(title) || tags.iter().any(|t| matches_kw(t))
+}
+
+#[derive(Clone)]
+struct WorkspaceDocEntry {
+    kind: &'static str,
+    title: String,
+    tags: Vec<String>,
+    body: String,
+}
+
+fn search_workspace_docs(
+    docs: &[WorkspaceDocEntry],
+    skipped_secrets: usize,
+    query: &str,
+) -> String {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return "Query is empty.".to_string();
+    }
+
+    let mut scored: Vec<(usize, &WorkspaceDocEntry)> = docs
+        .iter()
+        .filter_map(|doc| {
+            let haystack = format!(
+                "{} {} {}",
+                doc.title.to_ascii_lowercase(),
+                doc.tags.join(" ").to_ascii_lowercase(),
+                doc.body.to_ascii_lowercase()
+            );
+            let hits = terms
+                .iter()
+                .filter(|t| haystack.contains(t.as_str()))
+                .count();
+            (hits > 0).then_some((hits, doc))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+
+    let mut out = Vec::new();
+    for (_, doc) in scored.into_iter().take(5) {
+        let tag_str = if doc.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", doc.tags.join(", "))
+        };
+        let preview: String = doc.body.chars().take(400).collect();
+        let ellipsis = if doc.body.chars().count() > 400 {
+            "..."
+        } else {
+            ""
+        };
+        out.push(format!(
+            "[{}] {}{tag_str}\n{preview}{ellipsis}",
+            doc.kind, doc.title
+        ));
+    }
+
+    if out.is_empty() {
+        let mut msg = format!("No matching notes or snippets found for '{query}'.");
+        if skipped_secrets > 0 {
+            msg.push_str(&format!(
+                " ({skipped_secrets} secret-titled notes were skipped for safety.)"
+            ));
+        }
+        return msg;
+    }
+
+    if skipped_secrets > 0 {
+        out.push(format!(
+            "(Skipped {skipped_secrets} secret-titled workspace notes for security.)"
+        ));
+    }
+    out.join("\n\n---\n\n")
+}
+
+fn slice_scrollback_with_filter(raw: &str, lines: usize, filter: Option<&str>) -> String {
+    let cap = lines.clamp(10, 300);
+    let all: Vec<&str> = raw.lines().collect();
+    if all.is_empty() {
+        return "(scrollback is empty)".to_string();
+    }
+
+    if let Some(needle) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle_lower = needle.to_ascii_lowercase();
+        let mut keep = vec![false; all.len()];
+        for (idx, line) in all.iter().enumerate() {
+            if line.to_ascii_lowercase().contains(&needle_lower) {
+                let start = idx.saturating_sub(2);
+                let end = (idx + 3).min(all.len());
+                for slot in &mut keep[start..end] {
+                    *slot = true;
+                }
+            }
+        }
+        let matched: Vec<&str> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &l)| keep[i].then_some(l))
+            .collect();
+        if matched.is_empty() {
+            return format!("No scrollback lines matched '{needle}'.");
+        }
+        let start = matched.len().saturating_sub(cap);
+        return matched[start..].join("\n");
+    }
+
+    let start = all.len().saturating_sub(cap);
+    all[start..].join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16546,5 +17801,276 @@ mod tests {
         let _ = app.update(Message::SftpToggleHiddenAll);
         assert!(app.sftp.left.show_hidden);
         assert!(app.sftp.right.show_hidden);
+    }
+
+    #[test]
+    fn ai_approval_card_supports_edit_critical_double_confirm_and_reject() {
+        use gema_ai::tools::{ApprovalDecision, PendingToolApproval};
+
+        let mut app = test_app();
+
+        // 1) Non-critical command approval allows editing and sends Approve on single click
+        let (tx1, rx1) = oneshot::channel();
+        let _ = app.handle_bridge_event(BridgeEvent::AiApprovalRequested(PendingAiApproval {
+            info: PendingToolApproval {
+                id: "s1".into(),
+                round: 1,
+                tool_name: "run_command".into(),
+                target: "systemctl restart nginx".into(),
+                reason: "Apply config".into(),
+                tier: CommandTier::Change,
+                critical_reason: None,
+                diff_preview: None,
+                editable_command: true,
+            },
+            reply_tx: Arc::new(Mutex::new(Some(tx1))),
+        }));
+        assert!(app.ai_pending_approval.is_some());
+
+        let _ = app.update(Message::AiApprovalEditCommand(
+            "systemctl reload nginx".into(),
+        ));
+        let _ = app.update(Message::AiApprovePending);
+        assert!(app.ai_pending_approval.is_none());
+        assert_eq!(
+            rx1.blocking_recv().expect("decision"),
+            ApprovalDecision::Approve {
+                edited_command: Some("systemctl reload nginx".into()),
+            }
+        );
+
+        // 2) Critical action requires arming first, then confirms on second click
+        let (tx2, rx2) = oneshot::channel();
+        let _ = app.handle_bridge_event(BridgeEvent::AiApprovalRequested(PendingAiApproval {
+            info: PendingToolApproval {
+                id: "s2".into(),
+                round: 2,
+                tool_name: "run_command".into(),
+                target: "systemctl disable sshd".into(),
+                reason: "test".into(),
+                tier: CommandTier::Critical,
+                critical_reason: Some(gema_ai::classifier::CriticalReason::Dangerous),
+                diff_preview: None,
+                editable_command: true,
+            },
+            reply_tx: Arc::new(Mutex::new(Some(tx2))),
+        }));
+
+        let _ = app.update(Message::AiApprovePending);
+        assert!(app
+            .ai_pending_approval
+            .as_ref()
+            .is_some_and(|p| p.armed_critical));
+
+        let _ = app.update(Message::AiApprovePending);
+        assert!(app.ai_pending_approval.is_none());
+        assert_eq!(
+            rx2.blocking_recv().expect("critical decision"),
+            ApprovalDecision::Approve {
+                edited_command: None,
+            }
+        );
+
+        // 3) Reject clears card and resumes paused loop with Reject
+        let (tx3, rx3) = oneshot::channel();
+        let _ = app.handle_bridge_event(BridgeEvent::AiApprovalRequested(PendingAiApproval {
+            info: PendingToolApproval {
+                id: "s3".into(),
+                round: 2,
+                tool_name: "write_file".into(),
+                target: "/etc/nginx/nginx.conf".into(),
+                reason: "edit".into(),
+                tier: CommandTier::Destructive,
+                critical_reason: None,
+                diff_preview: Some("--- a/x\n+++ b/x".into()),
+                editable_command: false,
+            },
+            reply_tx: Arc::new(Mutex::new(Some(tx3))),
+        }));
+        let _ = app.update(Message::AiRejectPending);
+        assert!(app.ai_pending_approval.is_none());
+        assert!(matches!(
+            rx3.blocking_recv().expect("reject decision"),
+            ApprovalDecision::Reject { .. }
+        ));
+    }
+
+    #[test]
+    fn ai_chat_context_persists_separate_threads_per_host() {
+        let mut app = test_app();
+
+        let p1 = PaneSession::new(
+            10,
+            "ubuntu-web".into(),
+            SessionTarget::SavedHost("host-ubuntu".into()),
+            PaneStatus::Connected,
+        );
+        let (panes1, focus1) = pane_grid::State::new(p1);
+        app.sessions.push(SessionTab {
+            id: 1,
+            title: "ubuntu-web".into(),
+            panes: panes1,
+            focused_pane: focus1,
+        });
+
+        let p2 = PaneSession::new(
+            20,
+            "mikrotik-core".into(),
+            SessionTarget::SavedHost("host-mikrotik".into()),
+            PaneStatus::Connected,
+        );
+        let (panes2, focus2) = pane_grid::State::new(p2);
+        app.sessions.push(SessionTab {
+            id: 2,
+            title: "mikrotik-core".into(),
+            panes: panes2,
+            focused_pane: focus2,
+        });
+
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(1)));
+        assert_eq!(app.ai_current_context_key, "host:host-ubuntu");
+        app.ai_panel.messages.push(AiChatEntry {
+            role: AiRole::User,
+            raw_content: "Check nginx on ubuntu".into(),
+            markdown_items: Vec::new(),
+            commands: Vec::new(),
+            steps: Vec::new(),
+            expanded_steps: HashSet::new(),
+        });
+
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(2)));
+        assert_eq!(app.ai_current_context_key, "host:host-mikrotik");
+        assert!(app.ai_panel.messages.is_empty());
+        app.ai_panel.messages.push(AiChatEntry {
+            role: AiRole::User,
+            raw_content: "Check BGP on mikrotik".into(),
+            markdown_items: Vec::new(),
+            commands: Vec::new(),
+            steps: Vec::new(),
+            expanded_steps: HashSet::new(),
+        });
+
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(1)));
+        assert_eq!(app.ai_panel.messages.len(), 1);
+        assert_eq!(
+            app.ai_panel.messages[0].raw_content,
+            "Check nginx on ubuntu"
+        );
+    }
+
+    #[test]
+    fn base64_and_workspace_search_helpers_work_safely() {
+        assert_eq!(encode_base64(b"hello\n"), "aGVsbG8K");
+        assert_eq!(shell_single_quote_escape("/tmp/a'b"), "/tmp/a'\\''b");
+
+        let docs = vec![WorkspaceDocEntry {
+            kind: "Note",
+            title: "Nginx Troubleshooting".to_string(),
+            tags: vec!["web".to_string()],
+            body: "Run nginx -t before reload".to_string(),
+        }];
+        let res = search_workspace_docs(&docs, 1, "nginx");
+        assert!(res.contains("Nginx Troubleshooting"));
+        assert!(res.contains("Skipped 1 secret-titled"));
+        assert!(is_secret_titled_doc("Key + Token", &[]));
+    }
+
+    #[test]
+    fn share_viewer_input_is_blocked_in_view_only_and_allowed_in_interactive() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio");
+        let _guard = rt.enter();
+        let mut app = test_app();
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let mut pane = PaneSession::new(
+            77,
+            "prod-web".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        pane.cmd_tx = Some(cmd_tx);
+        let (panes, focus) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 5,
+            title: "prod-web".into(),
+            panes,
+            focused_pane: focus,
+        });
+        app.active_shares.insert(
+            77,
+            ActiveShareState {
+                share_id: "share123".into(),
+                public_url: "https://sync.example.com/s/share123".into(),
+                server_url: "https://sync.example.com".into(),
+                mode: ShareAccessMode::ViewOnly,
+                viewer_count: 1,
+                expires_at: "2026-12-18 16:30 UTC".into(),
+                out_tx,
+            },
+        );
+
+        let _ = app.handle_bridge_event(BridgeEvent::ShareViewerInput {
+            tab_id: 5,
+            pane_id: 77,
+            bytes: b"rm -rf /tmp/x\r".to_vec(),
+        });
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "ViewOnly share must reject viewer input at host"
+        );
+
+        let _ = app.handle_bridge_event(BridgeEvent::ShareModeUpdated {
+            pane_id: 77,
+            mode: ShareAccessMode::Interactive,
+        });
+        let _ = app.handle_bridge_event(BridgeEvent::ShareViewerInput {
+            tab_id: 5,
+            pane_id: 77,
+            bytes: b"uname -a\r".to_vec(),
+        });
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::Write(b)) if b == b"uname -a\r"
+        ));
+    }
+
+    #[test]
+    fn closing_session_tab_stops_and_clears_active_share() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio");
+        let _guard = rt.enter();
+        let mut app = test_app();
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pane = PaneSession::new(
+            88,
+            "local".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (panes, focus) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 9,
+            title: "local".into(),
+            panes,
+            focused_pane: focus,
+        });
+        app.active_tab = ActiveTab::Session(9);
+        app.active_shares.insert(
+            88,
+            ActiveShareState {
+                share_id: "share999".into(),
+                public_url: "https://sync.example.com/s/share999".into(),
+                server_url: "https://sync.example.com".into(),
+                mode: ShareAccessMode::ViewOnly,
+                viewer_count: 2,
+                expires_at: "2026-12-18 17:00 UTC".into(),
+                out_tx,
+            },
+        );
+
+        let _ = app.update(Message::CloseSessionTab(9));
+        assert!(!app.active_shares.contains_key(&88));
+        assert!(matches!(out_rx.try_recv(), Ok(ShareHostOutbound::Stop)));
     }
 }

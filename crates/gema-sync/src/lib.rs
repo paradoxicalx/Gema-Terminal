@@ -2,4 +2,5 @@
 
 pub mod client;
 pub mod engine;
+pub mod share;
 pub mod ws;

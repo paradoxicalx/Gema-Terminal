@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gema_ai::agent::{AgentProgressEvent, ExecCaptureResult};
+use gema_ai::tools::{AgentStepRecord, ApprovalDecision, PendingToolApproval};
 use gema_core::ansi::strip_ansi_sequences;
 use gema_core::domain::{HostInput, KnownHostEntry, PortForward, SecretUpdate, SshKeyInput};
 use gema_core::host_key::HostKeyCheck;
@@ -28,6 +29,9 @@ use gema_ssh::{
     SecretPromptAnswer, SshHopConfig, SshInteractiveConfig, SshPrompter, SshSession,
 };
 use gema_storage::VaultStore;
+use gema_sync::share::{
+    run_share_host_session, ShareAccessMode, ShareHostInbound, ShareHostOutbound,
+};
 use gema_sync::ws::run_vault_ws_listener;
 use iced::futures::sink::SinkExt;
 use iced::futures::Stream;
@@ -86,6 +90,14 @@ pub enum SftpCommand {
     Close,
 }
 
+/// Shell syntax dialect used when wrapping [`SessionCommand::ExecCapture`] commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecShellKind {
+    #[default]
+    Posix,
+    RouterOs,
+}
+
 /// Commands sent from the UI terminal pane to its active session task.
 #[derive(Debug)]
 pub enum SessionCommand {
@@ -97,6 +109,7 @@ pub enum SessionCommand {
         nonce: String,
         timeout: Duration,
         cancel: Arc<AtomicBool>,
+        shell_kind: ExecShellKind,
         reply: oneshot::Sender<ExecCaptureResult>,
     },
     Close,
@@ -191,6 +204,31 @@ impl fmt::Debug for PendingPrompt {
     }
 }
 
+/// Interactive AI tool approval request sent to the UI over [`BridgeEvent`].
+#[derive(Clone)]
+pub struct PendingAiApproval {
+    pub info: PendingToolApproval,
+    pub reply_tx: Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>,
+}
+
+impl PendingAiApproval {
+    pub fn respond(&self, decision: ApprovalDecision) {
+        if let Ok(mut guard) = self.reply_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(decision);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for PendingAiApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAiApproval")
+            .field("info", &self.info)
+            .finish()
+    }
+}
+
 /// Events emitted by background PTY/SSH tasks to the main Iced application loop.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
@@ -268,13 +306,35 @@ pub enum BridgeEvent {
         pane_id: u64,
         result: Result<ServerMetrics, String>,
     },
+    #[allow(dead_code)]
     AiAgentProgress(AgentProgressEvent),
+    AiStreamReset,
+    AiStreamDelta(String),
+    AiStepUpdate(AgentStepRecord),
+    AiApprovalRequested(PendingAiApproval),
     SyncVaultUpdated {
         vault_id: String,
         version: i64,
         key_epoch: Option<u32>,
     },
     VaultChanged,
+    ShareViewerInput {
+        tab_id: u64,
+        pane_id: u64,
+        bytes: Vec<u8>,
+    },
+    ShareViewerCount {
+        pane_id: u64,
+        count: usize,
+    },
+    ShareModeUpdated {
+        pane_id: u64,
+        mode: ShareAccessMode,
+    },
+    ShareEnded {
+        pane_id: u64,
+        reason: String,
+    },
 }
 
 #[derive(Clone)]
@@ -943,11 +1003,22 @@ impl SessionBridge {
                                     result,
                                 });
                             }
-                            Some(SessionCommand::ExecCapture { command, nonce, timeout, cancel, reply }) => {
+                            Some(SessionCommand::ExecCapture {
+                                command,
+                                nonce,
+                                timeout,
+                                cancel,
+                                shell_kind,
+                                reply,
+                            }) => {
                                 if let Some(prev) = active_capture.take() {
                                     prev.finish_interrupted(true, false);
                                 }
-                                let wrapped = CaptureTracker::wrap_command(&command, &nonce);
+                                let wrapped = CaptureTracker::wrap_command_for_shell(
+                                    &command,
+                                    &nonce,
+                                    shell_kind,
+                                );
                                 if let Err(err) = ssh.write(wrapped.as_bytes()).await {
                                     let _ = reply.send(ExecCaptureResult {
                                         output: err.to_string(),
@@ -956,7 +1027,8 @@ impl SessionBridge {
                                         stopped: false,
                                     });
                                 } else {
-                                    active_capture = Some(CaptureTracker::new(nonce, timeout, cancel, reply));
+                                    active_capture =
+                                        Some(CaptureTracker::new(nonce, timeout, cancel, reply));
                                 }
                             }
                             Some(SessionCommand::Close) | None => {
@@ -1366,6 +1438,50 @@ impl SessionBridge {
             let _ = current_cwd;
             let _ = client.close().await;
         });
+    }
+
+    /// Starts a live terminal share relay forwarding PTY/SSH output and receiving viewer events.
+    pub fn start_share_relay(
+        &self,
+        tab_id: u64,
+        pane_id: u64,
+        server_url: String,
+        share_id: String,
+        host_token: Zeroizing<String>,
+    ) -> mpsc::UnboundedSender<ShareHostOutbound> {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (in_tx, mut in_rx) = mpsc::unbounded_channel();
+        let event_tx = self.event_tx.clone();
+
+        tokio::spawn(async move {
+            let relay_fut = run_share_host_session(server_url, share_id, host_token, out_rx, in_tx);
+            let fwd_fut = async move {
+                while let Some(ev) = in_rx.recv().await {
+                    let mapped = match ev {
+                        ShareHostInbound::ViewerInput(bytes) => BridgeEvent::ShareViewerInput {
+                            tab_id,
+                            pane_id,
+                            bytes,
+                        },
+                        ShareHostInbound::ViewerCount(count) => {
+                            BridgeEvent::ShareViewerCount { pane_id, count }
+                        }
+                        ShareHostInbound::ModeChanged(mode) => {
+                            BridgeEvent::ShareModeUpdated { pane_id, mode }
+                        }
+                        ShareHostInbound::Ended(reason) | ShareHostInbound::Error(reason) => {
+                            BridgeEvent::ShareEnded { pane_id, reason }
+                        }
+                    };
+                    if event_tx.send(mapped).is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(relay_fut, fwd_fut);
+        });
+
+        out_tx
     }
 }
 
@@ -1778,12 +1894,23 @@ async fn run_pty_event_loop(
                             });
                         }
                     }
-                    Some(SessionCommand::ExecCapture { command, nonce, timeout, cancel, reply }) => {
+                    Some(SessionCommand::ExecCapture {
+                        command,
+                        nonce,
+                        timeout,
+                        cancel,
+                        shell_kind,
+                        reply,
+                    }) => {
                         if label == "PTY" {
                             if let Some(prev) = active_capture.take() {
                                 prev.finish_interrupted(true, false);
                             }
-                            let wrapped = CaptureTracker::wrap_command(&command, &nonce);
+                            let wrapped = CaptureTracker::wrap_command_for_shell(
+                                &command,
+                                &nonce,
+                                shell_kind,
+                            );
                             if let Err(err) = pty.write(wrapped.as_bytes()) {
                                 let _ = reply.send(ExecCaptureResult {
                                     output: err.to_string(),
@@ -1792,11 +1919,13 @@ async fn run_pty_event_loop(
                                     stopped: false,
                                 });
                             } else {
-                                active_capture = Some(CaptureTracker::new(nonce, timeout, cancel, reply));
+                                active_capture =
+                                    Some(CaptureTracker::new(nonce, timeout, cancel, reply));
                             }
                         } else {
                             let _ = reply.send(ExecCaptureResult {
-                                output: "Autonomous capture is supported for SSH and Local sessions".to_string(),
+                                output: "Autonomous capture is supported for SSH and Local sessions"
+                                    .to_string(),
                                 exit_code: Some(1),
                                 timed_out: false,
                                 stopped: false,
@@ -1901,8 +2030,20 @@ struct CaptureTracker {
 }
 
 impl CaptureTracker {
+    #[cfg(test)]
     fn wrap_command(command: &str, nonce: &str) -> String {
-        format!(" {command}; printf '\\n__GEMA_CAP_{nonce}_%d__\\n' $?\n")
+        Self::wrap_command_for_shell(command, nonce, ExecShellKind::Posix)
+    }
+
+    fn wrap_command_for_shell(command: &str, nonce: &str, shell_kind: ExecShellKind) -> String {
+        match shell_kind {
+            ExecShellKind::Posix => {
+                format!(" {command}; printf '\\n__GEMA_CAP_{nonce}_%d__\\n' $?\n")
+            }
+            ExecShellKind::RouterOs => {
+                format!("{command}\r\n:put \"__GEMA_CAP_{nonce}_0__\"\r\n")
+            }
+        }
     }
 
     fn new(
@@ -2037,6 +2178,31 @@ mod tests {
         assert_eq!(res.output, "Linux host 6.8");
         assert!(!res.timed_out);
         assert!(!res.stopped);
+    }
+
+    #[test]
+    fn capture_tracker_wraps_and_parses_routeros_put_marker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        let mut tracker =
+            CaptureTracker::new("ros42".to_string(), Duration::from_secs(10), cancel, tx);
+
+        let wrapped = CaptureTracker::wrap_command_for_shell(
+            "/system resource print",
+            "ros42",
+            ExecShellKind::RouterOs,
+        );
+        assert!(wrapped.contains(":put \"__GEMA_CAP_ros42_0__\""));
+        assert!(!tracker.on_output_bytes(b"[admin@CORE] > /system resource print\r\n"));
+        assert!(!tracker.on_output_bytes(b"uptime: 3d12h\r\nfree-memory: 210MiB\r\n"));
+        assert!(!tracker.on_output_bytes(b"[admin@CORE] > :put \"__GEMA_CAP_ros42_0__\"\r\n"));
+        assert!(tracker.on_output_bytes(b"__GEMA_CAP_ros42_0__\r\n"));
+
+        tracker.finish_parsed();
+        let res = rx.blocking_recv().expect("capture result");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("uptime: 3d12h"));
+        assert!(!res.output.contains("__GEMA_CAP_ros42_0__"));
     }
 
     #[test]

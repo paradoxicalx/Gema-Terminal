@@ -5,14 +5,16 @@
 
 use std::fmt;
 
-use gema_ai::agent::{AgentProgressState, AUTOPILOT_DURATIONS_MINUTES};
+use gema_ai::agent::AUTOPILOT_DURATIONS_MINUTES;
 use gema_ai::classifier::{CommandTier, CriticalReason};
 use gema_ai::client::AiRole;
+use gema_ai::tools::{AgentStepRecord, AgentStepStatus};
 use gema_core::domain::AiAgentMode;
+use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
     button, column, container, markdown, mouse_area, pick_list, row, space, stack, text,
-    text_editor, Column, Row,
+    text_editor, text_input, Column, Row,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Shadow, Vector,
@@ -20,7 +22,8 @@ use iced::{
 
 use crate::icons;
 use crate::state::{
-    ActiveTab, AiChatEntry, AiCommandProposal, AutopilotDialogState, GemaApp, Message,
+    ActiveTab, AiChatEntry, AiCommandProposal, AiPendingApprovalUi, AutopilotDialogState, GemaApp,
+    Message,
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
@@ -49,24 +52,24 @@ fn ai_composer_editor_style(
 
 const QUICK_PROMPTS: [(&str, &str, Color); 4] = [
     (
-        "Explain last terminal error",
-        "Inspect the visible terminal output and explain the most recent error and how to fix it.",
+        "Fix Last Error",
+        "Inspect the recent error in this terminal (use inspect_scrollback if needed), diagnose the root cause, and propose or apply the safest fix.",
         Color::from_rgb(0.22, 0.74, 0.97), // #38bdf8
     ),
     (
-        "Check CPU, RAM & disk",
-        "Give me a concise command to inspect CPU load, memory pressure, and disk space.",
+        "System Health & Services",
+        "Check CPU, memory, disk space, load average, and any failed systemd services or containers on this host.",
         Color::from_rgb(0.96, 0.62, 0.04), // #f59e0b
     ),
     (
-        "Inspect listening ports",
-        "Show how to list listening TCP/UDP ports and owning processes on Linux.",
-        Color::from_rgb(0.20, 0.83, 0.60), // #34d399
+        "Inspect Logs & Config",
+        "Check recent service logs and validate active web/service configuration syntax cleanly.",
+        Color::from_rgb(0.65, 0.55, 0.98), // #a78bfa
     ),
     (
-        "Tail systemd logs",
-        "Show how to inspect the last 50 errors in systemd journalctl logs.",
-        Color::from_rgb(0.65, 0.55, 0.98), // #a78bfa
+        "Network & Firewall",
+        "Inspect network interfaces, routing table, listening ports, DNS resolution, and firewall rules.",
+        Color::from_rgb(0.20, 0.83, 0.60), // #34d399
     ),
 ];
 
@@ -108,6 +111,7 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
             .wrapping(text::Wrapping::None),
     )
     .max_width(130.0)
+    .clip(true)
     .padding([2, 8])
     .style(move |_| container::Style {
         background: Some(Background::Color(Color::from_rgba(0.22, 0.74, 0.97, 0.14))),
@@ -257,16 +261,19 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                     },
                     ..container::Style::default()
                 }),
-            text(
-                active_session_title
-                    .map(|t| truncate_ellipsis(t, 22))
-                    .unwrap_or_else(|| "No active terminal".to_string())
+            container(
+                text(
+                    active_session_title
+                        .map(|t| truncate_ellipsis(t, 22))
+                        .unwrap_or_else(|| "No active terminal".to_string()),
+                )
+                .size(11.5)
+                .font(FONT_MEDIUM)
+                .color(palette.fg_muted)
+                .wrapping(text::Wrapping::None),
             )
-            .size(11.5)
-            .font(FONT_MEDIUM)
-            .color(palette.fg_muted)
             .width(Length::Fill)
-            .wrapping(text::Wrapping::None),
+            .clip(true),
             screen_ctx_btn,
             mode_picker_btn,
         ]
@@ -317,12 +324,15 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                 button(
                     row![
                         icons::icon(icons::SPARKLES, 13.5, ic_color),
-                        text(title)
-                            .size(12.5)
-                            .font(FONT_MEDIUM)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                        container(
+                            text(title)
+                                .size(12.5)
+                                .font(FONT_MEDIUM)
+                                .color(palette.fg)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
                         icons::icon(icons::CHEVRON_RIGHT, 12.0, palette.fg_muted),
                     ]
                     .spacing(9)
@@ -353,29 +363,63 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         }
     }
 
-    if app.ai_panel.busy || !app.ai_progress.is_empty() {
-        let mut act_col = Column::new().spacing(6);
-        let mut hdr = row![
-            icons::icon(icons::SPARKLES, 13.0, sky),
-            text(if app.ai_panel.busy {
-                format!("Thinking & inspecting via {}…", app.settings.ai_model)
-            } else {
-                "Agent Activity".to_string()
-            })
-            .size(12.0)
-            .font(FONT_SEMIBOLD)
-            .color(if app.ai_panel.busy {
-                sky
-            } else {
-                palette.fg_muted
-            })
-            .width(Length::Fill),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center);
+    if !app.ai_panel.live_steps.is_empty() {
+        for (step_idx, step) in app.ai_panel.live_steps.iter().enumerate() {
+            let expanded = app.ai_panel.expanded_live_steps.contains(&step_idx);
+            feed = feed.push(view_agent_step_card(
+                palette,
+                step,
+                expanded,
+                Message::AiToggleLiveStepExpand(step_idx),
+            ));
+        }
+    }
 
-        if app.ai_panel.busy {
-            hdr = hdr.push(
+    if let Some(ref pending) = app.ai_pending_approval {
+        feed = feed.push(view_approval_card(palette, pending));
+    }
+
+    if app.ai_panel.busy && !app.ai_panel.streaming_draft.is_empty() {
+        let draft_card = container(
+            column![
+                row![
+                    icons::icon(icons::BOT, 13.0, sky),
+                    text("Assistant").size(11.5).font(FONT_SEMIBOLD).color(sky),
+                    space::horizontal(),
+                    text("Streaming…").size(10.5).color(palette.fg_muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(&app.ai_panel.streaming_draft)
+                    .size(12.5)
+                    .color(palette.fg),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(panel_bar_bg)),
+            border: Border {
+                color: Color::from_rgba(0.22, 0.74, 0.97, 0.45),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        });
+        feed = feed.push(draft_card);
+    } else if app.ai_panel.busy && app.ai_pending_approval.is_none() {
+        let status_row = container(
+            row![
+                icons::icon(icons::SPARKLES, 13.0, sky),
+                text(format!(
+                    "Thinking & inspecting via {}…",
+                    app.settings.ai_model
+                ))
+                .size(12.0)
+                .font(FONT_SEMIBOLD)
+                .color(sky)
+                .width(Length::Fill),
                 button(
                     row![
                         icons::icon(icons::SQUARE, 10.0, palette.danger),
@@ -404,46 +448,22 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                     },
                     ..button::Style::default()
                 }),
-            );
-        }
-        act_col = act_col.push(hdr);
-
-        for ev in app.ai_progress.iter().rev().take(6).rev() {
-            let (glyph, col) = match ev.state {
-                AgentProgressState::Running => ("▶", sky),
-                AgentProgressState::Done => ("✓", Color::from_rgb8(0x22, 0xc5, 0x5e)),
-                AgentProgressState::Error => ("✗", palette.danger),
-                AgentProgressState::Held => ("⏸", Color::from_rgb8(0xf5, 0x9e, 0x0b)),
-                AgentProgressState::Stopped => ("■", palette.fg_muted),
-            };
-            act_col = act_col.push(
-                row![
-                    text(glyph).size(11.0).color(col),
-                    text(truncate_ellipsis(&ev.command, 44))
-                        .size(11.5)
-                        .font(Font::MONOSPACE)
-                        .color(palette.fg)
-                        .width(Length::Fill),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        feed = feed.push(
-            container(act_col)
-                .padding(10)
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(panel_bar_bg)),
-                    border: Border {
-                        color: palette.border,
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
-        );
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(panel_bar_bg)),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        });
+        feed = feed.push(status_row);
     }
 
     if let Some(err) = &app.ai_panel.error {
@@ -526,7 +546,7 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         container(
             text_editor(&app.ai_composer_content)
                 .id(AI_COMPOSER_WIDGET_ID)
-                .placeholder("Ask AI (e.g. why is nginx failing?)…")
+                .placeholder("Ask AI (Enter to send, Shift+Enter for newline)…")
                 .size(13.0)
                 .line_height(text::LineHeight::Absolute(Pixels(AI_COMPOSER_LINE_HEIGHT)))
                 .height(Length::Shrink)
@@ -534,6 +554,23 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                 .max_height(AI_COMPOSER_MAX_HEIGHT)
                 .padding(0)
                 .style(ai_composer_editor_style(palette))
+                .key_binding(|key_press| {
+                    if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
+                        return None;
+                    }
+                    if let keyboard::Key::Named(keyboard::key::Named::Enter) = key_press.key {
+                        if !key_press.modifiers.shift()
+                            && !key_press.modifiers.control()
+                            && !key_press.modifiers.alt()
+                        {
+                            return Some(text_editor::Binding::Custom(Message::AiSendPrompt));
+                        }
+                        if key_press.modifiers.shift() {
+                            return Some(text_editor::Binding::Enter);
+                        }
+                    }
+                    text_editor::Binding::from_key_press(key_press)
+                })
                 .on_action(Message::AiComposerAction),
         )
         .width(Length::Fill)
@@ -551,17 +588,51 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
     .on_press(Message::FocusAiComposer)
     .interaction(mouse::Interaction::Text);
 
-    let composer = container(
+    let mut composer_col = Column::new().spacing(7);
+    if active_session_title.is_some() && !app.ai_panel.busy && !app.ai_panel.messages.is_empty() {
+        let fix_chip = button(
+            row![
+                icons::icon(icons::SPARKLES, 11.5, sky),
+                text("Fix Last Error")
+                    .size(11.0)
+                    .font(FONT_MEDIUM)
+                    .color(sky),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 9])
+        .on_press(Message::AiFixLastError)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(0.22, 0.74, 0.97, 0.22)
+                } else {
+                    Color::from_rgba(0.22, 0.74, 0.97, 0.12)
+                },
+            )),
+            border: Border {
+                color: Color::from_rgba(0.22, 0.74, 0.97, 0.35),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        });
+        composer_col = composer_col.push(row![fix_chip, space::horizontal()]);
+    }
+    composer_col = composer_col.push(
         row![editor_box, action_btn]
             .spacing(8)
             .align_y(Alignment::End),
-    )
-    .padding([10, 14])
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(panel_bar_bg)),
-        ..container::Style::default()
-    });
+    );
+
+    let composer = container(composer_col)
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(panel_bar_bg)),
+            ..container::Style::default()
+        });
 
     let mut panel_col = Column::new()
         .width(Length::Fill)
@@ -784,11 +855,15 @@ pub fn view_autopilot_banner<'a>(
     let banner = container(
         row![
             icons::icon(icons::ROCKET, 13.5, warn),
-            text(format!("Autopilot · {label} · {mins:02}:{secs:02} left"))
-                .size(11.5)
-                .font(FONT_SEMIBOLD)
-                .color(warn)
-                .width(Length::Fill),
+            container(
+                text(format!("Autopilot · {label} · {mins:02}:{secs:02} left"))
+                    .size(11.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(warn)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
             turn_off_btn,
         ]
         .spacing(8)
@@ -1008,19 +1083,48 @@ fn view_chat_entry<'a>(
         .align_y(Alignment::Center),
     );
 
+    if !entry.steps.is_empty() {
+        let mut steps_col = Column::new().spacing(5).width(Length::Fill);
+        for (step_idx, step) in entry.steps.iter().enumerate() {
+            let expanded = entry.expanded_steps.contains(&step_idx);
+            steps_col = steps_col.push(view_agent_step_card(
+                palette,
+                step,
+                expanded,
+                Message::AiToggleStepExpand(msg_idx, step_idx),
+            ));
+        }
+        card_col = card_col.push(steps_col);
+    }
+
     if entry.commands.is_empty() {
         if entry.markdown_items.is_empty() {
-            card_col = card_col.push(text(&entry.raw_content).size(12.5).color(palette.fg));
+            card_col = card_col.push(
+                text(&entry.raw_content)
+                    .size(12.5)
+                    .color(palette.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
         } else {
             let md_settings = markdown::Settings::with_text_size(12.5, app.theme());
             card_col = card_col.push(
-                markdown::view(&entry.markdown_items, md_settings).map(Message::NotesLinkClicked),
+                container(
+                    markdown::view(&entry.markdown_items, md_settings)
+                        .map(Message::NotesLinkClicked),
+                )
+                .width(Length::Fill)
+                .clip(true),
             );
         }
     } else {
         let prose = strip_redundant_fenced_blocks(&entry.raw_content);
         if !prose.is_empty() {
-            card_col = card_col.push(text(prose).size(12.5).color(palette.fg));
+            card_col = card_col.push(
+                text(prose)
+                    .size(12.5)
+                    .color(palette.fg)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
         }
         for (cmd_idx, proposal) in entry.commands.iter().enumerate() {
             card_col = card_col.push(view_command_proposal(palette, msg_idx, cmd_idx, proposal));
@@ -1035,6 +1139,7 @@ fn view_chat_entry<'a>(
 
     container(card_col)
         .width(Length::Fill)
+        .clip(true)
         .padding(12)
         .style(move |_| container::Style {
             background: Some(Background::Color(card_bg)),
@@ -1157,7 +1262,8 @@ fn view_command_proposal<'a>(
             text(&proposal.command)
                 .font(Font::MONOSPACE)
                 .size(12.0)
-                .color(palette.fg),
+                .color(palette.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
 
     if let Some(note) = reason_note {
@@ -1173,6 +1279,348 @@ fn view_command_proposal<'a>(
                 width: 1.0,
                 color: tier_color,
                 radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn tier_style(tier: CommandTier) -> (Color, &'static str) {
+    match tier {
+        CommandTier::Read => (Color::from_rgb8(0x22, 0xc5, 0x5e), "SAFE"),
+        CommandTier::Change => (Color::from_rgb8(0x3b, 0x82, 0xf6), "MODERATE"),
+        CommandTier::Destructive => (Color::from_rgb8(0xf5, 0x9e, 0x0b), "DANGEROUS"),
+        CommandTier::Critical => (Color::from_rgb8(0xef, 0x44, 0x44), "CRITICAL"),
+    }
+}
+
+fn view_diff_box<'a>(palette: Palette, diff: &str) -> Element<'a, Message> {
+    let mut lines_col = Column::new().spacing(2).width(Length::Fill);
+    for raw in diff.lines().take(180) {
+        let color = if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("@@") {
+            Color::from_rgb8(0x38, 0xbd, 0xf8)
+        } else if raw.starts_with('+') {
+            Color::from_rgb8(0x22, 0xc5, 0x5e)
+        } else if raw.starts_with('-') {
+            palette.danger
+        } else {
+            palette.fg_muted
+        };
+        lines_col = lines_col.push(
+            text(raw.to_string())
+                .font(Font::MONOSPACE)
+                .size(11.0)
+                .color(color)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+
+    container(
+        modern_scrollable(lines_col.padding(6), palette)
+            .width(Length::Fill)
+            .height(Length::Shrink),
+    )
+    .max_height(190.0)
+    .width(Length::Fill)
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg)),
+        border: Border {
+            color: palette.border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn view_agent_step_card<'a>(
+    palette: Palette,
+    step: &'a AgentStepRecord,
+    expanded: bool,
+    toggle_msg: Message,
+) -> Element<'a, Message> {
+    let sky = Color::from_rgb8(0x38, 0xbd, 0xf8);
+    let (glyph, status_col) = match step.status {
+        AgentStepStatus::Running => ("▶", sky),
+        AgentStepStatus::WaitingApproval => ("⏸", Color::from_rgb8(0xf5, 0x9e, 0x0b)),
+        AgentStepStatus::Completed => ("✓", Color::from_rgb8(0x22, 0xc5, 0x5e)),
+        AgentStepStatus::Failed => ("✗", palette.danger),
+        AgentStepStatus::Rejected => ("✕", Color::from_rgb8(0xf5, 0x9e, 0x0b)),
+        AgentStepStatus::Stopped => ("■", palette.fg_muted),
+    };
+    let (tier_col, tier_lbl) = tier_style(step.tier);
+    let has_details = !step.output_preview.is_empty() || step.diff_preview.is_some();
+
+    let tier_pill = container(text(tier_lbl).size(9.5).font(FONT_SEMIBOLD).color(tier_col))
+        .padding([1, 6])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elev)),
+            border: Border {
+                width: 1.0,
+                color: tier_col,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let top_row = row![
+        text(glyph).size(11.0).color(status_col),
+        text(&step.tool_name)
+            .size(11.0)
+            .font(FONT_SEMIBOLD)
+            .color(sky),
+        space::horizontal(),
+        tier_pill,
+        icons::icon(
+            if expanded {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            },
+            11.0,
+            palette.fg_muted,
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let target_text = if expanded {
+        step.target.clone()
+    } else {
+        truncate_ellipsis(&step.target, 96)
+    };
+    let target_row = container(
+        text(target_text)
+            .size(11.0)
+            .font(Font::MONOSPACE)
+            .color(if expanded {
+                palette.fg
+            } else {
+                palette.fg_muted
+            })
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 2.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 16.0,
+    })
+    .clip(true);
+
+    let header_btn = button(column![top_row, target_row].spacing(2).width(Length::Fill))
+        .width(Length::Fill)
+        .padding([6, 8])
+        .on_press(toggle_msg)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    palette.hover
+                } else {
+                    palette.input_bg
+                },
+            )),
+            border: Border {
+                radius: 7.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+    let mut card = Column::new().spacing(6).push(header_btn);
+    if expanded && has_details {
+        if let Some(ref diff) = step.diff_preview {
+            card = card.push(view_diff_box(palette, diff));
+        }
+        if !step.output_preview.is_empty() {
+            card = card.push(
+                container(
+                    modern_scrollable(
+                        text(&step.output_preview)
+                            .font(Font::MONOSPACE)
+                            .size(11.0)
+                            .color(palette.fg_muted)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        palette,
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Shrink),
+                )
+                .max_height(160.0)
+                .width(Length::Fill)
+                .clip(true)
+                .padding(6)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(palette.bg)),
+                    border: Border {
+                        color: palette.border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+    }
+
+    container(card)
+        .width(Length::Fill)
+        .clip(true)
+        .padding(3)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.input_bg)),
+            border: Border {
+                color: palette.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn view_approval_card<'a>(
+    palette: Palette,
+    pending: &'a AiPendingApprovalUi,
+) -> Element<'a, Message> {
+    let info = &pending.approval.info;
+    let (tier_col, tier_lbl) = tier_style(info.tier);
+    let is_critical = info.tier == CommandTier::Critical;
+    let is_write = info.tool_name == "write_file";
+
+    let header = row![
+        container(
+            text(tier_lbl)
+                .size(10.0)
+                .font(FONT_SEMIBOLD)
+                .color(tier_col),
+        )
+        .padding([2, 7])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elev)),
+            border: Border {
+                color: tier_col,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..container::Style::default()
+        }),
+        text(format!("Approval Required · {}", info.tool_name))
+            .size(11.5)
+            .font(FONT_SEMIBOLD)
+            .color(palette.fg)
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut body = Column::new().spacing(8).push(header);
+
+    if !info.reason.trim().is_empty() {
+        body = body.push(text(&info.reason).size(11.5).color(palette.fg_muted));
+    }
+
+    if info.editable_command {
+        body = body.push(
+            text_input("Edit command before running…", &pending.command_draft)
+                .on_input(Message::AiApprovalEditCommand)
+                .font(Font::MONOSPACE)
+                .size(12.0)
+                .padding([7, 9])
+                .width(Length::Fill),
+        );
+    } else {
+        body = body.push(
+            text(&info.target)
+                .font(Font::MONOSPACE)
+                .size(12.0)
+                .color(palette.fg)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+
+    if let Some(ref diff) = info.diff_preview {
+        body = body.push(view_diff_box(palette, diff));
+    }
+
+    if let Some(crit) = info.critical_reason {
+        let note = match crit {
+            CriticalReason::Unrecognized => {
+                "Unrecognized syntax/binary — fail-closed review required"
+            }
+            CriticalReason::Dangerous => "High-risk or sensitive pattern — double-confirm required",
+        };
+        body = body.push(text(note).size(11.0).color(palette.danger));
+    }
+
+    let approve_label = if is_critical {
+        if pending.armed_critical {
+            "Confirm Critical"
+        } else {
+            "Arm Critical"
+        }
+    } else if is_write {
+        "Apply Patch"
+    } else {
+        "Approve & Run"
+    };
+    let approve_bg = if is_critical {
+        if pending.armed_critical {
+            palette.danger
+        } else {
+            palette.bg_input
+        }
+    } else {
+        palette.primary_btn
+    };
+    let approve_fg = if is_critical && !pending.armed_critical {
+        palette.danger
+    } else {
+        Color::WHITE
+    };
+
+    let actions = row![
+        space::horizontal(),
+        pill_btn(
+            None,
+            "Reject",
+            palette.bg_input,
+            palette.hover,
+            palette.fg,
+            palette.border,
+            Message::AiRejectPending,
+        ),
+        pill_btn(
+            None,
+            approve_label,
+            approve_bg,
+            palette.primary_btn_hover,
+            approve_fg,
+            if is_critical {
+                palette.danger
+            } else {
+                Color::TRANSPARENT
+            },
+            Message::AiApprovePending,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    body = body.push(actions);
+
+    container(body)
+        .width(Length::Fill)
+        .padding(11)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elev)),
+            border: Border {
+                color: tier_col,
+                width: 1.5,
+                radius: 9.0.into(),
             },
             ..container::Style::default()
         })
@@ -1208,5 +1656,28 @@ mod tests {
             assert_eq!(st.background, Background::Color(Color::TRANSPARENT));
             assert!((st.border.width - 0.0).abs() < f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn agent_step_card_renders_two_row_layout_without_panicking_on_long_commands() {
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let step = AgentStepRecord {
+            id: "r1_t0".into(),
+            round: 1,
+            tool_name: "run_command".into(),
+            target:
+                "systemctl --no-pager --failed && journalctl -u unifi --no-pager -n 100 2>/dev/null"
+                    .into(),
+            reason: "Check failed units and recent service logs".into(),
+            tier: CommandTier::Read,
+            status: AgentStepStatus::Completed,
+            exit_code: Some(0),
+            output_preview: "0 loaded units listed.\n-- No entries --".into(),
+            diff_preview: None,
+        };
+        let _collapsed =
+            view_agent_step_card(palette, &step, false, Message::AiToggleLiveStepExpand(0));
+        let _expanded =
+            view_agent_step_card(palette, &step, true, Message::AiToggleLiveStepExpand(0));
     }
 }

@@ -14,6 +14,8 @@ use crate::classifier::{CommandTier, EffectiveAgentMode};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiAuditAction {
     Suggested,
+    Approved,
+    Rejected,
     Ran,
     Held,
     Stopped,
@@ -23,6 +25,8 @@ impl AiAuditAction {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Suggested => "suggested",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
             Self::Ran => "ran",
             Self::Held => "held",
             Self::Stopped => "stopped",

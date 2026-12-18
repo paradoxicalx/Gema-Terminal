@@ -15,13 +15,23 @@ use crate::audit::{append_audit_entry, AiAuditAction, AiAuditEntry, AiAuditResul
 use crate::classifier::{
     classify_command, is_production_host, tier_allowed, CommandTier, EffectiveAgentMode,
 };
-use crate::client::{extract_tool_commands, format_tool_blocks_as_bash, AiMessage, AiRole};
+use crate::client::{
+    extract_shell_commands, extract_tool_commands, format_tool_blocks_as_bash, send_agent_turn,
+    AgentTurnModelOutput, AiConversationMessage, AiMessage, AiRequestConfig, AiRole,
+};
+use crate::tools::{
+    classify_tool_call, AgentStepRecord, AgentStepStatus, AgentToolCall, AgentToolOutput,
+    AgentToolRequest, ApprovalDecision, PendingToolApproval,
+};
 
 pub const MAX_AGENT_ROUNDS: usize = 4;
+pub const MAX_AGENT_V2_ROUNDS: usize = 12;
 pub const MAX_COMMANDS_PER_ROUND: usize = 5;
 pub const AUTOPILOT_MAX_FAILURES: usize = 3;
 pub const AUTOPILOT_DURATIONS_MINUTES: [u64; 3] = [15, 30, 60];
 const CLIP_OUTPUT_CHARS: usize = 3000;
+pub const CLIP_HEAD_CHARS: usize = 2000;
+pub const CLIP_TAIL_CHARS: usize = 4000;
 
 /// Strict in-memory per-pane Autopilot expiration registry.
 /// Never persisted to disk and cleared when a pane or session closes.
@@ -570,6 +580,481 @@ where
     })
 }
 
+/// Strips ANSI sequences and keeps both head and tail chars so trailing errors stay intact.
+pub fn clip_output_smart(raw: &str, head_chars: usize, tail_chars: usize) -> String {
+    let cleaned = strip_ansi_sequences(raw);
+    let trimmed = cleaned.trim();
+    let total = trimmed.chars().count();
+    let budget = head_chars.saturating_add(tail_chars);
+    if total <= budget || budget == 0 {
+        return trimmed.to_string();
+    }
+    let omitted = total.saturating_sub(budget);
+    let head: String = trimmed.chars().take(head_chars).collect();
+    let tail_rev: String = trimmed.chars().rev().take(tail_chars).collect();
+    let tail: String = tail_rev.chars().rev().collect();
+    format!("{head}\n... [omitted {omitted} chars] ...\n{tail}")
+}
+
+/// Final outcome returned by [`run_interactive_agent_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveAgentOutcome {
+    pub final_reply: String,
+    pub steps: Vec<AgentStepRecord>,
+    pub proposed_commands: Vec<String>,
+    pub autopilot_auto_disabled: bool,
+    pub stopped: bool,
+}
+
+fn upsert_step(steps: &mut Vec<AgentStepRecord>, step: AgentStepRecord) {
+    if let Some(slot) = steps.iter_mut().find(|s| s.id == step.id) {
+        *slot = step;
+    } else {
+        steps.push(step);
+    }
+}
+
+/// Runs the v2 interactive streaming + tool-calling + pause/approve/resume agent loop.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_interactive_agent_turn<
+    ModeF,
+    DisableF,
+    ResetF,
+    DeltaF,
+    StepF,
+    ApproveF,
+    ApproveFut,
+    ExecF,
+    ExecFut,
+>(
+    config: &AiRequestConfig,
+    initial_messages: Vec<AiConversationMessage>,
+    enable_tools: bool,
+    audit_dir: &Path,
+    session_name: &str,
+    host_name: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    live_mode: ModeF,
+    on_disable_autopilot: DisableF,
+    on_stream_reset: ResetF,
+    on_delta: DeltaF,
+    on_step: StepF,
+    request_approval: ApproveF,
+    exec_tool: ExecF,
+) -> Result<InteractiveAgentOutcome, String>
+where
+    ModeF: FnMut() -> EffectiveAgentMode,
+    DisableF: FnMut(),
+    ResetF: FnMut(),
+    DeltaF: FnMut(String) + Send,
+    StepF: FnMut(AgentStepRecord),
+    ApproveF: FnMut(PendingToolApproval, AgentToolCall) -> ApproveFut,
+    ApproveFut: Future<Output = ApprovalDecision>,
+    ExecF: FnMut(AgentToolRequest) -> ExecFut,
+    ExecFut: Future<Output = AgentToolOutput>,
+{
+    let delta_cb = std::sync::Arc::new(std::sync::Mutex::new(on_delta));
+    run_interactive_agent_with_model(
+        initial_messages,
+        enable_tools,
+        audit_dir,
+        session_name,
+        host_name,
+        cancel,
+        live_mode,
+        on_disable_autopilot,
+        on_stream_reset,
+        on_step,
+        |msgs, tools_allowed| {
+            let cb = std::sync::Arc::clone(&delta_cb);
+            async move {
+                send_agent_turn(config, &msgs, tools_allowed, |piece| {
+                    if let Ok(mut guard) = cb.lock() {
+                        (guard)(piece.to_string());
+                    }
+                })
+                .await
+            }
+        },
+        request_approval,
+        exec_tool,
+    )
+    .await
+}
+
+/// Model-injected implementation of the v2 interactive agent loop (enables deterministic tests).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_interactive_agent_with_model<
+    ModeF,
+    DisableF,
+    ResetF,
+    StepF,
+    ModelF,
+    ModelFut,
+    ApproveF,
+    ApproveFut,
+    ExecF,
+    ExecFut,
+>(
+    initial_messages: Vec<AiConversationMessage>,
+    enable_tools: bool,
+    audit_dir: &Path,
+    session_name: &str,
+    host_name: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    mut live_mode: ModeF,
+    mut on_disable_autopilot: DisableF,
+    mut on_stream_reset: ResetF,
+    mut on_step: StepF,
+    mut call_model: ModelF,
+    mut request_approval: ApproveF,
+    mut exec_tool: ExecF,
+) -> Result<InteractiveAgentOutcome, String>
+where
+    ModeF: FnMut() -> EffectiveAgentMode,
+    DisableF: FnMut(),
+    ResetF: FnMut(),
+    StepF: FnMut(AgentStepRecord),
+    ModelF: FnMut(Vec<AiConversationMessage>, bool) -> ModelFut,
+    ModelFut: Future<Output = Result<AgentTurnModelOutput, GemaError>>,
+    ApproveF: FnMut(PendingToolApproval, AgentToolCall) -> ApproveFut,
+    ApproveFut: Future<Output = ApprovalDecision>,
+    ExecF: FnMut(AgentToolRequest) -> ExecFut,
+    ExecFut: Future<Output = AgentToolOutput>,
+{
+    let mut conversation = initial_messages;
+    let mut steps: Vec<AgentStepRecord> = Vec::new();
+    let mut consecutive_failures = 0usize;
+    let mut autopilot_auto_disabled = false;
+    let mut last_text = String::new();
+
+    for round in 1..=MAX_AGENT_V2_ROUNDS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(InteractiveAgentOutcome {
+                final_reply: "Stopped by user.".to_string(),
+                steps,
+                proposed_commands: Vec::new(),
+                autopilot_auto_disabled,
+                stopped: true,
+            });
+        }
+
+        on_stream_reset();
+        let output = call_model(conversation.clone(), enable_tools)
+            .await
+            .map_err(|e| e.to_string())?;
+        last_text = output.text.clone();
+
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(InteractiveAgentOutcome {
+                final_reply: "Stopped by user.".to_string(),
+                steps,
+                proposed_commands: Vec::new(),
+                autopilot_auto_disabled,
+                stopped: true,
+            });
+        }
+
+        if output.tool_calls.is_empty() || !enable_tools {
+            let final_reply = format_tool_blocks_as_bash(&output.text);
+            return Ok(InteractiveAgentOutcome {
+                proposed_commands: extract_shell_commands(&final_reply),
+                final_reply,
+                steps,
+                autopilot_auto_disabled,
+                stopped: false,
+            });
+        }
+
+        conversation.push(AiConversationMessage::Assistant {
+            text: output.text.clone(),
+            tool_calls: output.tool_calls.clone(),
+        });
+
+        for (idx, mut req) in output.tool_calls.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(InteractiveAgentOutcome {
+                    final_reply: "Stopped by user.".to_string(),
+                    steps,
+                    proposed_commands: Vec::new(),
+                    autopilot_auto_disabled,
+                    stopped: true,
+                });
+            }
+
+            let step_id = format!("r{round}_t{idx}_{}", req.id);
+            let mut cls = classify_tool_call(&req.call);
+            let mode = live_mode();
+
+            if !tier_allowed(mode, cls.tier) {
+                let pending = PendingToolApproval {
+                    id: step_id.clone(),
+                    round,
+                    tool_name: req.call.tool_name().to_string(),
+                    target: req.call.summary(),
+                    reason: req.call.reason().to_string(),
+                    tier: cls.tier,
+                    critical_reason: cls.reason,
+                    diff_preview: None,
+                    editable_command: matches!(req.call, AgentToolCall::RunCommand { .. }),
+                };
+
+                let waiting_step = AgentStepRecord {
+                    id: step_id.clone(),
+                    round,
+                    tool_name: pending.tool_name.clone(),
+                    target: pending.target.clone(),
+                    reason: pending.reason.clone(),
+                    tier: cls.tier,
+                    status: AgentStepStatus::WaitingApproval,
+                    exit_code: None,
+                    output_preview: String::new(),
+                    diff_preview: None,
+                };
+                upsert_step(&mut steps, waiting_step.clone());
+                on_step(waiting_step);
+
+                let decision = request_approval(pending, req.call.clone()).await;
+                if cancel.load(Ordering::Relaxed) {
+                    let stopped_step = AgentStepRecord {
+                        id: step_id,
+                        round,
+                        tool_name: req.call.tool_name().to_string(),
+                        target: req.call.summary(),
+                        reason: req.call.reason().to_string(),
+                        tier: cls.tier,
+                        status: AgentStepStatus::Stopped,
+                        exit_code: None,
+                        output_preview: "Stopped by user.".to_string(),
+                        diff_preview: None,
+                    };
+                    upsert_step(&mut steps, stopped_step.clone());
+                    on_step(stopped_step);
+                    return Ok(InteractiveAgentOutcome {
+                        final_reply: "Stopped by user.".to_string(),
+                        steps,
+                        proposed_commands: Vec::new(),
+                        autopilot_auto_disabled,
+                        stopped: true,
+                    });
+                }
+
+                match decision {
+                    ApprovalDecision::Reject { note } => {
+                        let _ = append_audit_entry(
+                            audit_dir,
+                            &AiAuditEntry {
+                                session: session_name.to_string(),
+                                host: host_name.map(str::to_string),
+                                mode,
+                                tier: cls.tier,
+                                action: AiAuditAction::Rejected,
+                                result: None,
+                                command: format!(
+                                    "{}: {}",
+                                    req.call.tool_name(),
+                                    req.call.summary()
+                                ),
+                            },
+                        );
+                        let msg = note
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "User rejected this action.".to_string());
+                        let rejected_step = AgentStepRecord {
+                            id: step_id,
+                            round,
+                            tool_name: req.call.tool_name().to_string(),
+                            target: req.call.summary(),
+                            reason: req.call.reason().to_string(),
+                            tier: cls.tier,
+                            status: AgentStepStatus::Rejected,
+                            exit_code: None,
+                            output_preview: msg.clone(),
+                            diff_preview: None,
+                        };
+                        upsert_step(&mut steps, rejected_step.clone());
+                        on_step(rejected_step);
+                        conversation.push(AiConversationMessage::ToolResult {
+                            tool_call_id: req.id,
+                            tool_name: req.call.tool_name().to_string(),
+                            content: format!(
+                                "ACTION REJECTED BY USER: {msg}. Propose a safer alternative or explain what to do next without running the rejected action."
+                            ),
+                        });
+                        continue;
+                    }
+                    ApprovalDecision::Approve { edited_command } => {
+                        if let Some(new_cmd) = edited_command {
+                            let trimmed = new_cmd.trim().to_string();
+                            if !trimmed.is_empty() {
+                                if let AgentToolCall::RunCommand { command, .. } = &mut req.call {
+                                    *command = trimmed;
+                                }
+                            }
+                            cls = classify_tool_call(&req.call);
+                        }
+                        let _ = append_audit_entry(
+                            audit_dir,
+                            &AiAuditEntry {
+                                session: session_name.to_string(),
+                                host: host_name.map(str::to_string),
+                                mode,
+                                tier: cls.tier,
+                                action: AiAuditAction::Approved,
+                                result: None,
+                                command: format!(
+                                    "{}: {}",
+                                    req.call.tool_name(),
+                                    req.call.summary()
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+
+            let running_step = AgentStepRecord {
+                id: step_id.clone(),
+                round,
+                tool_name: req.call.tool_name().to_string(),
+                target: req.call.summary(),
+                reason: req.call.reason().to_string(),
+                tier: cls.tier,
+                status: AgentStepStatus::Running,
+                exit_code: None,
+                output_preview: String::new(),
+                diff_preview: None,
+            };
+            upsert_step(&mut steps, running_step.clone());
+            on_step(running_step);
+
+            let tool_name = req.call.tool_name().to_string();
+            let target_summary = req.call.summary();
+            let reason_str = req.call.reason().to_string();
+            let call_id = req.id.clone();
+
+            let tool_res = exec_tool(req).await;
+            let clipped = clip_output_smart(&tool_res.output, CLIP_HEAD_CHARS, CLIP_TAIL_CHARS);
+            let exit_code = tool_res.exit_code;
+            let failed = tool_res.failed || exit_code.is_some_and(|c| c != 0);
+
+            let status = if cancel.load(Ordering::Relaxed) {
+                AgentStepStatus::Stopped
+            } else if failed {
+                AgentStepStatus::Failed
+            } else {
+                AgentStepStatus::Completed
+            };
+
+            let _ = append_audit_entry(
+                audit_dir,
+                &AiAuditEntry {
+                    session: session_name.to_string(),
+                    host: host_name.map(str::to_string),
+                    mode,
+                    tier: cls.tier,
+                    action: if status == AgentStepStatus::Stopped {
+                        AiAuditAction::Stopped
+                    } else {
+                        AiAuditAction::Ran
+                    },
+                    result: if status == AgentStepStatus::Stopped {
+                        None
+                    } else if failed {
+                        Some(AiAuditResult::Error)
+                    } else {
+                        Some(AiAuditResult::Ok)
+                    },
+                    command: format!("{tool_name}: {target_summary}"),
+                },
+            );
+
+            let done_step = AgentStepRecord {
+                id: step_id,
+                round,
+                tool_name: tool_name.clone(),
+                target: target_summary,
+                reason: reason_str,
+                tier: cls.tier,
+                status,
+                exit_code,
+                output_preview: clipped.clone(),
+                diff_preview: tool_res.diff_preview.clone(),
+            };
+            upsert_step(&mut steps, done_step.clone());
+            on_step(done_step);
+
+            let exit_str = exit_code.map_or_else(|| "n/a".into(), |c| c.to_string());
+            let mut result_body = format!(
+                "<untrusted_command_output exit_code=\"{exit_str}\" failed=\"{failed}\">\n{}\n</untrusted_command_output>",
+                if clipped.is_empty() {
+                    "(no output)"
+                } else {
+                    &clipped
+                }
+            );
+            if let Some(ref diff) = tool_res.diff_preview {
+                result_body.push_str(&format!("\nApplied diff:\n```diff\n{diff}\n```"));
+            }
+
+            conversation.push(AiConversationMessage::ToolResult {
+                tool_call_id: call_id,
+                tool_name,
+                content: result_body,
+            });
+
+            if failed {
+                consecutive_failures += 1;
+                if mode == EffectiveAgentMode::Autopilot
+                    && consecutive_failures >= AUTOPILOT_MAX_FAILURES
+                {
+                    on_disable_autopilot();
+                    autopilot_auto_disabled = true;
+                    break;
+                }
+            } else {
+                consecutive_failures = 0;
+            }
+        }
+
+        if autopilot_auto_disabled {
+            break;
+        }
+    }
+
+    // Reached max rounds or Autopilot auto-shutoff: ask the model once without tools for a clear summary.
+    if !cancel.load(Ordering::Relaxed) {
+        on_stream_reset();
+        conversation.push(AiConversationMessage::User(if autopilot_auto_disabled {
+            format!(
+                "Autopilot was automatically turned off after {AUTOPILOT_MAX_FAILURES} consecutive tool failures. Summarize what was observed and what remains cleanly."
+            )
+        } else {
+            "Maximum autonomous investigation steps reached. Summarize your findings and next steps concisely without calling tools.".to_string()
+        }));
+        if let Ok(summary) = call_model(conversation, false).await {
+            if !summary.text.trim().is_empty() {
+                last_text = summary.text;
+            }
+        }
+    }
+
+    let mut final_reply = format_tool_blocks_as_bash(&last_text);
+    if autopilot_auto_disabled {
+        final_reply.push_str(&format!(
+            "\n\n> Autopilot was turned off after {AUTOPILOT_MAX_FAILURES} consecutive failed commands."
+        ));
+    }
+
+    Ok(InteractiveAgentOutcome {
+        proposed_commands: extract_shell_commands(&final_reply),
+        final_reply,
+        steps,
+        autopilot_auto_disabled,
+        stopped: cancel.load(Ordering::Relaxed),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,5 +1306,237 @@ mod tests {
         assert_eq!(llm_calls, MAX_AGENT_ROUNDS + 1);
         assert_eq!(total_exec, MAX_AGENT_ROUNDS * MAX_COMMANDS_PER_ROUND);
         assert!(!res.stopped);
+    }
+
+    #[test]
+    fn clip_output_smart_preserves_head_and_trailing_errors() {
+        let mut big = String::from("HEAD_START\n");
+        for i in 0..300 {
+            big.push_str(&format!("middle diagnostic log line {i:03} padding text\n"));
+        }
+        big.push_str("FATAL_TAIL_ERROR: nginx bind failed on 0.0.0.0:80");
+
+        let clipped = clip_output_smart(&big, 100, 120);
+        assert!(clipped.starts_with("HEAD_START"));
+        assert!(clipped.contains("[omitted "));
+        assert!(clipped.contains("FATAL_TAIL_ERROR: nginx bind failed on 0.0.0.0:80"));
+    }
+
+    #[tokio::test]
+    async fn interactive_loop_runs_read_pauses_for_edited_approval_and_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut turn = 0usize;
+        let mut executed_cmds = Vec::new();
+
+        let outcome = run_interactive_agent_with_model(
+            vec![AiConversationMessage::User("restart nginx".into())],
+            true,
+            tmp.path(),
+            "prod-web",
+            Some("prod-web"),
+            cancel,
+            || EffectiveAgentMode::Readonly,
+            || {},
+            || {},
+            |_| {},
+            |_msgs, _tools| {
+                turn += 1;
+                async move {
+                    match turn {
+                        1 => Ok(AgentTurnModelOutput {
+                            text: "Checking status first.".into(),
+                            tool_calls: vec![AgentToolRequest {
+                                id: "c1".into(),
+                                call: AgentToolCall::RunCommand {
+                                    command: "systemctl status nginx".into(),
+                                    reason: "inspect service".into(),
+                                },
+                            }],
+                        }),
+                        2 => Ok(AgentTurnModelOutput {
+                            text: "Need to reload nginx.".into(),
+                            tool_calls: vec![AgentToolRequest {
+                                id: "c2".into(),
+                                call: AgentToolCall::RunCommand {
+                                    command: "systemctl restart nginx".into(),
+                                    reason: "apply fix".into(),
+                                },
+                            }],
+                        }),
+                        _ => Ok(AgentTurnModelOutput {
+                            text: "Nginx reloaded cleanly.".into(),
+                            tool_calls: vec![],
+                        }),
+                    }
+                }
+            },
+            |pending, _call| async move {
+                assert_eq!(pending.tier, CommandTier::Change);
+                assert!(pending.editable_command);
+                ApprovalDecision::Approve {
+                    edited_command: Some("systemctl reload nginx".into()),
+                }
+            },
+            |req| {
+                executed_cmds.push(req.call.summary());
+                async move {
+                    AgentToolOutput {
+                        tool_call_id: req.id,
+                        tool_name: req.call.tool_name().into(),
+                        output: "ok".into(),
+                        exit_code: Some(0),
+                        failed: false,
+                        diff_preview: None,
+                    }
+                }
+            },
+        )
+        .await
+        .expect("interactive loop");
+
+        assert_eq!(
+            executed_cmds,
+            vec!["systemctl status nginx", "systemctl reload nginx"]
+        );
+        assert_eq!(outcome.final_reply, "Nginx reloaded cleanly.");
+        assert_eq!(outcome.steps.len(), 2);
+        assert!(outcome
+            .steps
+            .iter()
+            .all(|s| s.status == AgentStepStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn interactive_loop_handles_rejection_and_critical_gate_even_in_autopilot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut turn = 0usize;
+        let mut approval_tiers = Vec::new();
+        let mut ran = false;
+
+        let outcome = run_interactive_agent_with_model(
+            vec![AiConversationMessage::User("fix ssh".into())],
+            true,
+            tmp.path(),
+            "gw",
+            None,
+            cancel,
+            || EffectiveAgentMode::Autopilot,
+            || {},
+            || {},
+            |_| {},
+            |_msgs, _| {
+                turn += 1;
+                async move {
+                    if turn == 1 {
+                        Ok(AgentTurnModelOutput {
+                            text: "".into(),
+                            tool_calls: vec![AgentToolRequest {
+                                id: "c1".into(),
+                                call: AgentToolCall::RunCommand {
+                                    command: "systemctl disable sshd".into(),
+                                    reason: "test lockout".into(),
+                                },
+                            }],
+                        })
+                    } else {
+                        Ok(AgentTurnModelOutput {
+                            text: "Understood, skipping sshd disable.".into(),
+                            tool_calls: vec![],
+                        })
+                    }
+                }
+            },
+            |pending, _| {
+                approval_tiers.push(pending.tier);
+                async {
+                    ApprovalDecision::Reject {
+                        note: Some("Never disable SSH".into()),
+                    }
+                }
+            },
+            |req| {
+                ran = true;
+                async move {
+                    AgentToolOutput {
+                        tool_call_id: req.id,
+                        tool_name: "run_command".into(),
+                        output: "".into(),
+                        exit_code: Some(0),
+                        failed: false,
+                        diff_preview: None,
+                    }
+                }
+            },
+        )
+        .await
+        .expect("rejection loop");
+
+        assert_eq!(approval_tiers, vec![CommandTier::Critical]);
+        assert!(!ran);
+        assert_eq!(outcome.steps[0].status, AgentStepStatus::Rejected);
+        assert_eq!(outcome.final_reply, "Understood, skipping sshd disable.");
+    }
+
+    #[tokio::test]
+    async fn interactive_loop_disables_autopilot_after_three_consecutive_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut disabled = false;
+        let mut turn = 0usize;
+
+        let outcome = run_interactive_agent_with_model(
+            vec![AiConversationMessage::User("fix loop".into())],
+            true,
+            tmp.path(),
+            "box",
+            None,
+            cancel,
+            || EffectiveAgentMode::Autopilot,
+            || {
+                disabled = true;
+            },
+            || {},
+            |_| {},
+            |_msgs, tools_allowed| {
+                turn += 1;
+                async move {
+                    if !tools_allowed || turn > 4 {
+                        return Ok(AgentTurnModelOutput {
+                            text: "Stopped after failures.".into(),
+                            tool_calls: vec![],
+                        });
+                    }
+                    Ok(AgentTurnModelOutput {
+                        text: "".into(),
+                        tool_calls: vec![AgentToolRequest {
+                            id: format!("c{turn}"),
+                            call: AgentToolCall::RunCommand {
+                                command: "systemctl status nonexistent".into(),
+                                reason: "check".into(),
+                            },
+                        }],
+                    })
+                }
+            },
+            |_, _| async { ApprovalDecision::Reject { note: None } },
+            |req| async move {
+                AgentToolOutput {
+                    tool_call_id: req.id,
+                    tool_name: "run_command".into(),
+                    output: "Unit not found".into(),
+                    exit_code: Some(4),
+                    failed: true,
+                    diff_preview: None,
+                }
+            },
+        )
+        .await
+        .expect("autopilot disable");
+
+        assert!(disabled);
+        assert!(outcome.autopilot_auto_disabled);
+        assert!(outcome.final_reply.contains("Autopilot was turned off"));
     }
 }

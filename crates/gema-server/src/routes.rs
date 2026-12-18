@@ -2,8 +2,10 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -14,13 +16,17 @@ use crate::db::{
     ApiAuthResponse, ApiInviteResponse, ApiJoinResponse, ApiSyncRequest, ApiSyncResponse,
     ApiTeamMember, ApiVault, AuthUser, DbError, ServerDb,
 };
+use crate::share_hub::{CreateShareParams, ShareHub, ShareHubError, ShareMode, ShareRoom};
 use crate::ws_hub::WsHub;
+
+const SHARE_VIEWER_HTML: &str = include_str!("share_viewer.html");
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: ServerConfig,
     pub db: ServerDb,
     pub ws_hub: WsHub,
+    pub share_hub: ShareHub,
     pub rate_limiter: AuthRateLimiter,
 }
 
@@ -52,6 +58,16 @@ impl From<DbError> for ApiErr {
             _ => err.to_string(),
         };
         Self(status, msg)
+    }
+}
+
+impl From<ShareHubError> for ApiErr {
+    fn from(err: ShareHubError) -> Self {
+        match err {
+            ShareHubError::NotFound(m) => Self(StatusCode::NOT_FOUND, m.to_string()),
+            ShareHubError::Forbidden(m) => Self(StatusCode::FORBIDDEN, m.to_string()),
+            ShareHubError::Validation(m) => Self(StatusCode::BAD_REQUEST, m.to_string()),
+        }
     }
 }
 
@@ -120,11 +136,64 @@ struct WsQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ShareViewerQuery {
+    passcode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateShareBody {
+    title: String,
+    cols: u16,
+    rows: u16,
+    mode: ShareMode,
+    ttl_minutes: u64,
+    #[serde(default)]
+    passcode: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateShareResponse {
+    share_id: String,
+    public_path: String,
+    host_token: String,
+    mode: ShareMode,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateShareBody {
+    mode: ShareMode,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateShareResponse {
+    mode: ShareMode,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareInfoResponse {
+    share_id: String,
+    title: String,
+    mode: ShareMode,
+    cols: u16,
+    rows: u16,
+    requires_passcode: bool,
+    viewer_count: usize,
+    expires_at: String,
+}
+
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
     Router::new()
         .route("/health", get(health))
         .route("/healthz", get(health))
+        .route("/s/{share_id}", get(share_viewer_page))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/me", get(get_me))
@@ -136,6 +205,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/team/invite", post(create_invite))
         .route("/api/v1/team/join", post(join_team))
         .route("/api/v1/team/members", get(list_members))
+        .route("/api/v1/shares", post(create_share))
+        .route("/api/v1/shares/{share_id}", patch(update_share))
+        .route("/api/v1/shares/{share_id}", delete(delete_share))
+        .route("/api/v1/shares/{share_id}/info", get(get_share_info))
+        .route("/api/v1/shares/{share_id}/ws/host", get(share_host_ws))
+        .route("/api/v1/shares/{share_id}/ws/viewer", get(share_viewer_ws))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -430,6 +505,322 @@ async fn handle_vault_socket(socket: WebSocket, ws_hub: WsHub, vault_id: String)
         while let Some(Ok(frame)) = receiver.next().await {
             if matches!(frame, WsMessage::Close(_)) {
                 break;
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = &mut send_task => recv_task.abort(),
+        _ = &mut recv_task => send_task.abort(),
+    }
+}
+
+async fn create_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateShareBody>,
+) -> Result<(StatusCode, Json<CreateShareResponse>), ApiErr> {
+    let (user, _) = authenticate_headers(&state.db, &headers).await?;
+    let created = state.share_hub.create_share(CreateShareParams {
+        owner_user_id: user.id,
+        title: body.title,
+        cols: body.cols,
+        rows: body.rows,
+        mode: body.mode,
+        ttl_minutes: body.ttl_minutes,
+        passcode: body.passcode.as_deref(),
+    })?;
+    let share_id = created.room.id.clone();
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateShareResponse {
+            public_path: format!("/s/{share_id}"),
+            share_id,
+            host_token: created.host_token,
+            mode: created.mode,
+            expires_at: created.expires_at,
+        }),
+    ))
+}
+
+async fn update_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+    Json(body): Json<UpdateShareBody>,
+) -> Result<Json<UpdateShareResponse>, ApiErr> {
+    let (user, _) = authenticate_headers(&state.db, &headers).await?;
+    let mode = state
+        .share_hub
+        .update_mode(&share_id, &user.id, body.mode)?;
+    Ok(Json(UpdateShareResponse { mode }))
+}
+
+async fn delete_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> Result<StatusCode, ApiErr> {
+    let (user, _) = authenticate_headers(&state.db, &headers).await?;
+    state
+        .share_hub
+        .stop_share(&share_id, Some(&user.id), "Stopped by host")?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_share_info(
+    State(state): State<AppState>,
+    Path(share_id): Path<String>,
+) -> Result<Json<ShareInfoResponse>, ApiErr> {
+    let room = state
+        .share_hub
+        .get_active(&share_id)
+        .ok_or(ShareHubError::NotFound("Share session not found"))?;
+    Ok(Json(ShareInfoResponse {
+        share_id: room.id.clone(),
+        title: room.title.clone(),
+        mode: room.mode(),
+        cols: room.cols.load(std::sync::atomic::Ordering::Relaxed),
+        rows: room.rows.load(std::sync::atomic::Ordering::Relaxed),
+        requires_passcode: room.requires_passcode(),
+        viewer_count: room.viewer_count(),
+        expires_at: room.expires_at_iso.clone(),
+    }))
+}
+
+async fn share_viewer_page() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        SHARE_VIEWER_HTML,
+    )
+        .into_response()
+}
+
+async fn share_host_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    let token = query
+        .token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| extract_bearer_token(&headers))
+        .ok_or_else(|| ApiErr(StatusCode::UNAUTHORIZED, "Missing share host token".into()))?;
+
+    let room = state
+        .share_hub
+        .get_active(&share_id)
+        .ok_or(ShareHubError::NotFound("Share session not found"))?;
+    if !room.verify_host_token(&token) {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "Invalid share host token".into(),
+        ));
+    }
+
+    let hub = state.share_hub.clone();
+    Ok(ws.on_upgrade(move |socket| handle_share_host_socket(socket, hub, room)))
+}
+
+async fn handle_share_host_socket(
+    socket: WebSocket,
+    hub: ShareHub,
+    room: std::sync::Arc<ShareRoom>,
+) {
+    let mut rx = room.subscribe_host();
+    let (mut sender, mut receiver) = socket.split();
+
+    let mut send_task = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if sender.send(WsMessage::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let room_in = room.clone();
+    let mut recv_task = tokio::spawn(async move {
+        #[derive(Deserialize)]
+        struct HostFrame {
+            #[serde(rename = "type")]
+            kind: String,
+            data: Option<String>,
+            cols: Option<u16>,
+            rows: Option<u16>,
+            mode: Option<ShareMode>,
+        }
+        while let Some(Ok(frame)) = receiver.next().await {
+            match frame {
+                WsMessage::Text(txt) => {
+                    let Ok(parsed) = serde_json::from_str::<HostFrame>(&txt) else {
+                        continue;
+                    };
+                    match parsed.kind.as_str() {
+                        "output" => {
+                            if let Some(b64) = parsed.data {
+                                if let Ok(bytes) = BASE64_STD.decode(b64.as_bytes()) {
+                                    room_in.push_output(&bytes);
+                                }
+                            }
+                        }
+                        "resize" => {
+                            if let (Some(c), Some(r)) = (parsed.cols, parsed.rows) {
+                                room_in.set_size(c, r);
+                            }
+                        }
+                        "mode" => {
+                            if let Some(next_mode) = parsed.mode {
+                                room_in.set_mode_internal(next_mode);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = &mut send_task => recv_task.abort(),
+        _ = &mut recv_task => send_task.abort(),
+    }
+
+    let _ = hub.stop_share(&room.id, None, "Host disconnected");
+}
+
+struct ViewerDropGuard {
+    room: std::sync::Arc<ShareRoom>,
+}
+
+impl Drop for ViewerDropGuard {
+    fn drop(&mut self) {
+        self.room.viewer_left();
+    }
+}
+
+async fn share_viewer_ws(
+    State(state): State<AppState>,
+    Path(share_id): Path<String>,
+    Query(query): Query<ShareViewerQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    let room = state
+        .share_hub
+        .get_active(&share_id)
+        .ok_or(ShareHubError::NotFound("Share session not found"))?;
+
+    if room.requires_passcode() {
+        let rate_key = format!("share-passcode:{share_id}");
+        if !state.rate_limiter.allow(&rate_key) {
+            return Err(ApiErr(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many passcode attempts; try again later".into(),
+            ));
+        }
+        if !room.verify_passcode(query.passcode.as_deref()) {
+            return Err(ApiErr(
+                StatusCode::FORBIDDEN,
+                "Invalid share passcode".into(),
+            ));
+        }
+    }
+
+    Ok(ws.on_upgrade(move |socket| handle_share_viewer_socket(socket, room)))
+}
+
+async fn handle_share_viewer_socket(socket: WebSocket, room: std::sync::Arc<ShareRoom>) {
+    let _guard = ViewerDropGuard { room: room.clone() };
+    let viewers = room.viewer_joined();
+    let mut rx = room.subscribe_viewer();
+    let (mut sender, mut receiver) = socket.split();
+
+    let init_frame = serde_json::json!({
+        "type": "init",
+        "title": room.title,
+        "mode": room.mode().as_str(),
+        "cols": room.cols.load(std::sync::atomic::Ordering::Relaxed),
+        "rows": room.rows.load(std::sync::atomic::Ordering::Relaxed),
+        "viewers": viewers,
+        "history": BASE64_STD.encode(room.history_bytes()),
+    });
+    if sender
+        .send(WsMessage::Text(init_frame.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut send_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(msg) => {
+                        if sender.send(WsMessage::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+                direct = direct_rx.recv() => match direct {
+                    Some(msg) => {
+                        if sender.send(WsMessage::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    });
+
+    let room_in = room.clone();
+    let mut recv_task = tokio::spawn(async move {
+        #[derive(Deserialize)]
+        struct ViewerFrame {
+            #[serde(rename = "type")]
+            kind: String,
+            data: Option<String>,
+        }
+        while let Some(Ok(frame)) = receiver.next().await {
+            match frame {
+                WsMessage::Text(txt) => {
+                    let Ok(parsed) = serde_json::from_str::<ViewerFrame>(&txt) else {
+                        continue;
+                    };
+                    if parsed.kind == "input" {
+                        if let Some(b64) = parsed.data {
+                            if let Ok(bytes) = BASE64_STD.decode(b64.as_bytes()) {
+                                if let Err(msg) = room_in.forward_viewer_input(&bytes) {
+                                    let err_json = serde_json::json!({
+                                        "type": "error",
+                                        "message": msg,
+                                    });
+                                    let _ = direct_tx.send(err_json.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
             }
         }
     });

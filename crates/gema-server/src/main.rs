@@ -2,6 +2,7 @@ use gema_server::auth::AuthRateLimiter;
 use gema_server::config::ServerConfig;
 use gema_server::db::ServerDb;
 use gema_server::routes::{build_router, AppState};
+use gema_server::share_hub::ShareHub;
 use gema_server::ws_hub::WsHub;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -39,6 +40,7 @@ async fn main() {
         config: cfg,
         db,
         ws_hub: WsHub::new(),
+        share_hub: ShareHub::new(),
     };
     let app = build_router(state);
 

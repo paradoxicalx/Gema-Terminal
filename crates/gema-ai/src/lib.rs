@@ -7,3 +7,4 @@ pub mod audit;
 pub mod classifier;
 pub mod client;
 pub mod hermes;
+pub mod tools;

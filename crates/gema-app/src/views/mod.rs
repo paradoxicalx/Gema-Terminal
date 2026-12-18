@@ -281,6 +281,10 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         layers.push(ai_panel::view_autopilot_dialog(dialog, palette));
     }
 
+    if let Some(modal) = &app.share_modal {
+        layers.push(terminal::view_share_modal(modal, palette));
+    }
+
     if let Some(modal) = &app.remove_confirm_modal {
         layers.push(hosts::view_remove_confirm_modal(app, modal, palette));
     }
@@ -660,7 +664,20 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
     if !is_macos {
         bar = bar.push(settings_btn);
     }
-    bar = bar.push(tabs_and_drag).push(ai_btn);
+    bar = bar.push(tabs_and_drag);
+    if is_session {
+        let share_active = app.focused_active_share().is_some();
+        let share_btn = titlebar_action_btn(
+            icons::SHARE,
+            15.0,
+            share_active,
+            true,
+            palette,
+            Some(Message::OpenShareModal),
+        );
+        bar = bar.push(share_btn);
+    }
+    bar = bar.push(ai_btn);
     if is_session {
         let drawer_btn = titlebar_action_btn(
             icons::PANEL_RIGHT,

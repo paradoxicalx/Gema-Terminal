@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gema Live Terminal</title>
+<style>
+  :root {
+    --bg: #131622;
+    --panel: #1b1e2e;
+    --elev: #232738;
+    --border: #2c3149;
+    --fg: #e2e8f0;
+    --muted: #8c96b5;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 13px;
+    color: #fff;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(34,197,94,0.7);
+  }
+  .dot.offline { background: var(--danger); box-shadow: none; }
+  .title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 34vw;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--elev);
+    color: var(--muted);
+  }
+  .pill.view-only {
+    color: var(--accent);
+    border-color: rgba(56,189,248,0.45);
+    background: rgba(56,189,248,0.12);
+  }
+  .pill.interactive {
+    color: var(--warn);
+    border-color: rgba(245,158,11,0.55);
+    background: rgba(245,158,11,0.14);
+  }
+  .spacer { flex: 1; }
+  .btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--elev);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn:hover { background: #2c3149; }
+  .banner {
+    display: none;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    border-bottom: 1px solid var(--border);
+  }
+  .banner.warn {
+    display: block;
+    background: rgba(245,158,11,0.14);
+    color: #fbbf24;
+  }
+  .banner.error {
+    display: block;
+    background: rgba(239,68,68,0.16);
+    color: #fca5a5;
+  }
+  .stage {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    padding: 12px;
+    overflow: auto;
+    background: #0d101b;
+    outline: none;
+  }
+  .screen {
+    margin: 0;
+    font-family: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    font-size: 13.5px;
+    line-height: 1.42;
+    white-space: pre;
+    tab-size: 8;
+    user-select: text;
+    color: #e2e8f0;
+  }
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 14px;
+    font-size: 11.5px;
+    color: var(--muted);
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(10,12,20,0.82);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 20;
+  }
+  .overlay.open { display: flex; }
+  .modal {
+    width: 340px;
+    max-width: 92vw;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+  }
+  .modal h3 { margin: 0 0 6px; font-size: 15px; color: #fff; }
+  .modal p { margin: 0 0 12px; font-size: 12.5px; color: var(--muted); }
+  .modal input {
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: #fff;
+    font-size: 13px;
+    margin-bottom: 10px;
+  }
+  .modal .err { color: #fca5a5; font-size: 12px; min-height: 16px; margin-bottom: 8px; }
+  .modal .primary {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 0;
+    background: #1b68ff;
+    color: #fff;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <span class="brand"><span id="connDot" class="dot offline"></span>Gema Live</span>
+    <span id="sessionTitle" class="title">Connecting…</span>
+    <span id="modePill" class="pill view-only">VIEW ONLY</span>
+    <span id="viewerPill" class="pill">0 viewers</span>
+    <span id="sizePill" class="pill">80x24</span>
+    <span class="spacer"></span>
+    <button id="copyBtn" class="btn" type="button">Copy Screen</button>
+    <button id="reconnectBtn" class="btn" type="button">Reconnect</button>
+  </div>
+  <div id="statusBanner" class="banner"></div>
+  <div id="stage" class="stage" tabindex="0" aria-label="Shared Terminal Screen">
+    <pre id="screen" class="screen"></pre>
+  </div>
+  <div class="footer">
+    <span id="footerHint">Read-only viewer: keyboard input is disabled.</span>
+    <span id="expiryText"></span>
+  </div>
+</div>
+
+<div id="passcodeOverlay" class="overlay">
+  <form id="passcodeForm" class="modal">
+    <h3>Passcode Required</h3>
+    <p>Enter the session passcode shared by the host to view this terminal.</p>
+    <input id="passcodeInput" type="password" placeholder="Session passcode" autocomplete="off" />
+    <div id="passcodeErr" class="err"></div>
+    <button class="primary" type="submit">Join Session</button>
+  </form>
+</div>
+
+<script>
+(function () {
+  const parts = window.location.pathname.split("/").filter(Boolean);
+  const shareId = parts[parts.length - 1] || "";
+
+  const connDot = document.getElementById("connDot");
+  const sessionTitle = document.getElementById("sessionTitle");
+  const modePill = document.getElementById("modePill");
+  const viewerPill = document.getElementById("viewerPill");
+  const sizePill = document.getElementById("sizePill");
+  const statusBanner = document.getElementById("statusBanner");
+  const stage = document.getElementById("stage");
+  const screenEl = document.getElementById("screen");
+  const footerHint = document.getElementById("footerHint");
+  const expiryText = document.getElementById("expiryText");
+  const passcodeOverlay = document.getElementById("passcodeOverlay");
+  const passcodeForm = document.getElementById("passcodeForm");
+  const passcodeInput = document.getElementById("passcodeInput");
+  const passcodeErr = document.getElementById("passcodeErr");
+
+  let mode = "view_only";
+  let passcode = "";
+  let ws = null;
+  let term = null;
+  const utf8Dec = new TextDecoder("utf-8", { fatal: false });
+  const utf8Enc = new TextEncoder();
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  const ANSI16 = [
+    "#1e2233", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
+    "#5c6370", "#f47078", "#a9dc76", "#ffd866", "#78dce8", "#ab9df2", "#78e2d4", "#ffffff"
+  ];
+
+  function xterm256Color(n) {
+    if (n < 16) return ANSI16[n];
+    if (n < 232) {
+      const idx = n - 16;
+      const r = Math.floor(idx / 36);
+      const g = Math.floor((idx % 36) / 6);
+      const b = idx % 6;
+      const map = [0, 95, 135, 175, 215, 255];
+      return `rgb(${map[r]},${map[g]},${map[b]})`;
+    }
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+
+  class MiniTerm {
+    constructor(cols, rows) {
+      this.resize(cols, rows);
+      this.reset();
+    }
+    reset() {
+      this.cx = 0;
+      this.cy = 0;
+      this.lines = [this.blankRow()];
+      this.style = { fg: null, bg: null, bold: false, inv: false, ul: false };
+      this.state = "normal";
+      this.csi = "";
+      this.oscEsc = false;
+    }
+    blankRow() { return []; }
+    resize(cols, rows) {
+      this.cols = Math.max(20, cols || 80);
+      this.rows = Math.max(8, rows || 24);
+      sizePill.textContent = `${this.cols}x${this.rows}`;
+    }
+    ensureRow(y) {
+      while (this.lines.length <= y) this.lines.push(this.blankRow());
+      if (this.lines.length > 1500) {
+        const cut = this.lines.length - 1500;
+        this.lines.splice(0, cut);
+        this.cy = Math.max(0, this.cy - cut);
+      }
+    }
+    topRowIndex() {
+      return Math.max(0, this.lines.length - this.rows);
+    }
+    putChar(ch) {
+      if (this.cx >= this.cols) {
+        this.cx = 0;
+        this.cy++;
+      }
+      this.ensureRow(this.cy);
+      const row = this.lines[this.cy];
+      while (row.length <= this.cx) row.push({ ch: " ", st: null });
+      const st = (this.style.fg || this.style.bg || this.style.bold || this.style.inv || this.style.ul)
+        ? { ...this.style } : null;
+      row[this.cx] = { ch, st };
+      this.cx++;
+    }
+    applySgr(params) {
+      const nums = params === "" ? [0] : params.split(";").map((x) => parseInt(x || "0", 10));
+      for (let i = 0; i < nums.length; i++) {
+        const p = Number.isNaN(nums[i]) ? 0 : nums[i];
+        if (p === 0) this.style = { fg: null, bg: null, bold: false, inv: false, ul: false };
+        else if (p === 1) this.style.bold = true;
+        else if (p === 4) this.style.ul = true;
+        else if (p === 7) this.style.inv = true;
+        else if (p === 22) this.style.bold = false;
+        else if (p === 24) this.style.ul = false;
+        else if (p === 27) this.style.inv = false;
+        else if (p >= 30 && p <= 37) this.style.fg = ANSI16[p - 30];
+        else if (p === 39) this.style.fg = null;
+        else if (p >= 40 && p <= 47) this.style.bg = ANSI16[p - 40];
+        else if (p === 49) this.style.bg = null;
+        else if (p >= 90 && p <= 97) this.style.fg = ANSI16[8 + (p - 90)];
+        else if (p >= 100 && p <= 107) this.style.bg = ANSI16[8 + (p - 100)];
+        else if (p === 38 || p === 48) {
+          const isFg = p === 38;
+          const mode = nums[i + 1];
+          if (mode === 5 && nums[i + 2] !== undefined) {
+            const col = xterm256Color(nums[i + 2]);
+            if (isFg) this.style.fg = col; else this.style.bg = col;
+            i += 2;
+          } else if (mode === 2 && nums[i + 4] !== undefined) {
+            const col = `rgb(${nums[i + 2]},${nums[i + 3]},${nums[i + 4]})`;
+            if (isFg) this.style.fg = col; else this.style.bg = col;
+            i += 4;
+          }
+        }
+      }
+    }
+    handleCsi(cmd, body) {
+      const clean = body.replace(/^[?>!]/, "");
+      const nums = clean === "" ? [] : clean.split(";").map((x) => parseInt(x, 10));
+      const n1 = Number.isNaN(nums[0]) || !nums[0] ? 1 : nums[0];
+      const base = this.topRowIndex();
+      switch (cmd) {
+        case "m": this.applySgr(clean); break;
+        case "H":
+        case "f": {
+          const r = (Number.isNaN(nums[0]) || !nums[0] ? 1 : nums[0]) - 1;
+          const c = (Number.isNaN(nums[1]) || !nums[1] ? 1 : nums[1]) - 1;
+          this.cy = base + Math.max(0, Math.min(this.rows - 1, r));
+          this.cx = Math.max(0, Math.min(this.cols - 1, c));
+          this.ensureRow(this.cy);
+          break;
+        }
+        case "A": this.cy = Math.max(base, this.cy - n1); break;
+        case "B": this.cy = Math.min(base + this.rows - 1, this.cy + n1); this.ensureRow(this.cy); break;
+        case "C": this.cx = Math.min(this.cols - 1, this.cx + n1); break;
+        case "D": this.cx = Math.max(0, this.cx - n1); break;
+        case "G": this.cx = Math.max(0, Math.min(this.cols - 1, n1 - 1)); break;
+        case "J": {
+          const mode = nums[0] || 0;
+          if (mode === 2 || mode === 3) {
+            this.lines = [this.blankRow()];
+            this.cx = 0;
+            this.cy = 0;
+          } else if (mode === 0) {
+            this.ensureRow(this.cy);
+            this.lines[this.cy].length = Math.min(this.lines[this.cy].length, this.cx);
+            this.lines.length = this.cy + 1;
+          }
+          break;
+        }
+        case "K": {
+          const mode = nums[0] || 0;
+          this.ensureRow(this.cy);
+          if (mode === 0) this.lines[this.cy].length = Math.min(this.lines[this.cy].length, this.cx);
+          else if (mode === 2) this.lines[this.cy] = this.blankRow();
+          else if (mode === 1) {
+            for (let k = 0; k < Math.min(this.cx, this.lines[this.cy].length); k++) {
+              this.lines[this.cy][k] = { ch: " ", st: null };
+            }
+          }
+          break;
+        }
+      }
+    }
+    feed(str) {
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        const code = ch.charCodeAt(0);
+        if (this.state === "esc") {
+          if (ch === "[") { this.state = "csi"; this.csi = ""; }
+          else if (ch === "]") { this.state = "osc"; this.oscEsc = false; }
+          else if (ch === "(" || ch === ")") { this.state = "charset"; }
+          else { this.state = "normal"; }
+          continue;
+        }
+        if (this.state === "charset") { this.state = "normal"; continue; }
+        if (this.state === "osc") {
+          if (code === 7) this.state = "normal";
+          else if (code === 27) this.oscEsc = true;
+          else if (this.oscEsc && ch === "\\") this.state = "normal";
+          else this.oscEsc = false;
+          continue;
+        }
+        if (this.state === "csi") {
+          if (code >= 0x40 && code <= 0x7e) {
+            this.state = "normal";
+            this.handleCsi(ch, this.csi);
+          } else {
+            this.csi += ch;
+          }
+          continue;
+        }
+        if (code === 27) { this.state = "esc"; continue; }
+        if (ch === "\r") { this.cx = 0; continue; }
+        if (ch === "\n") { this.cx = 0; this.cy++; this.ensureRow(this.cy); continue; }
+        if (ch === "\b") { this.cx = Math.max(0, this.cx - 1); continue; }
+        if (ch === "\t") {
+          const nextTab = (Math.floor(this.cx / 8) + 1) * 8;
+          while (this.cx < Math.min(this.cols, nextTab)) this.putChar(" ");
+          continue;
+        }
+        if (code < 0x20) continue;
+        this.putChar(ch);
+      }
+      this.render();
+    }
+    render() {
+      const frag = document.createDocumentFragment();
+      for (let r = 0; r < this.lines.length; r++) {
+        const row = this.lines[r];
+        let spanText = "";
+        let curCss = "";
+        const flush = () => {
+          if (!spanText) return;
+          if (!curCss) frag.appendChild(document.createTextNode(spanText));
+          else {
+            const sp = document.createElement("span");
+            sp.style.cssText = curCss;
+            sp.textContent = spanText;
+            frag.appendChild(sp);
+          }
+          spanText = "";
+        };
+        for (let c = 0; c < row.length; c++) {
+          const cell = row[c] || { ch: " ", st: null };
+          let css = "";
+          if (cell.st) {
+            const fg = cell.st.inv ? (cell.st.bg || "#0d101b") : cell.st.fg;
+            const bg = cell.st.inv ? (cell.st.fg || "#e2e8f0") : cell.st.bg;
+            if (fg) css += `color:${fg};`;
+            if (bg) css += `background:${bg};`;
+            if (cell.st.bold) css += "font-weight:700;";
+            if (cell.st.ul) css += "text-decoration:underline;";
+          }
+          if (css !== curCss) {
+            flush();
+            curCss = css;
+          }
+          spanText += cell.ch;
+        }
+        flush();
+        if (r + 1 < this.lines.length) frag.appendChild(document.createTextNode("\n"));
+      }
+      screenEl.replaceChildren(frag);
+      stage.scrollTop = stage.scrollHeight;
+    }
+  }
+
+  function applyMode(nextMode) {
+    mode = nextMode === "interactive" ? "interactive" : "view_only";
+    if (mode === "interactive") {
+      modePill.textContent = "INTERACTIVE · TYPING ENABLED";
+      modePill.className = "pill interactive";
+      footerHint.textContent = "Interactive mode enabled by host — click the terminal and type to send keystrokes.";
+      statusBanner.className = "banner warn";
+      statusBanner.textContent = "Interactive mode is active. Your keystrokes are sent directly to the host terminal.";
+    } else {
+      modePill.textContent = "VIEW ONLY";
+      modePill.className = "pill view-only";
+      footerHint.textContent = "Read-only viewer: keyboard input is disabled.";
+      if (!statusBanner.classList.contains("error")) {
+        statusBanner.className = "banner";
+        statusBanner.textContent = "";
+      }
+    }
+  }
+
+  function sendInputText(str) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || mode !== "interactive" || !str) return;
+    const bytes = utf8Enc.encode(str);
+    ws.send(JSON.stringify({ type: "input", data: bytesToB64(bytes) }));
+  }
+
+  function mapKeyToVt(ev) {
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key.length === 1) {
+      const ch = ev.key.toUpperCase().charCodeAt(0);
+      if (ch >= 65 && ch <= 90) return String.fromCharCode(ch - 64);
+    }
+    if (ev.metaKey || ev.altKey) return null;
+    switch (ev.key) {
+      case "Enter": return "\r";
+      case "Backspace": return "\x7f";
+      case "Tab": return "\t";
+      case "Escape": return "\x1b";
+      case "ArrowUp": return "\x1b[A";
+      case "ArrowDown": return "\x1b[B";
+      case "ArrowRight": return "\x1b[C";
+      case "ArrowLeft": return "\x1b[D";
+      case "Home": return "\x1b[H";
+      case "End": return "\x1b[F";
+      case "Delete": return "\x1b[3~";
+      case "PageUp": return "\x1b[5~";
+      case "PageDown": return "\x1b[6~";
+      default: return ev.key.length === 1 ? ev.key : null;
+    }
+  }
+
+  stage.addEventListener("keydown", (ev) => {
+    if (mode !== "interactive" || passcodeOverlay.classList.contains("open")) return;
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "c" && String(window.getSelection()).length > 0) {
+      return;
+    }
+    const seq = mapKeyToVt(ev);
+    if (seq !== null) {
+      ev.preventDefault();
+      sendInputText(seq);
+    }
+  });
+
+  stage.addEventListener("paste", (ev) => {
+    if (mode !== "interactive" || passcodeOverlay.classList.contains("open")) return;
+    const text = (ev.clipboardData || window.clipboardData).getData("text");
+    if (text) {
+      ev.preventDefault();
+      sendInputText(text);
+    }
+  });
+
+  document.getElementById("copyBtn").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(screenEl.textContent || "");
+    } catch (_) {}
+  });
+  document.getElementById("reconnectBtn").addEventListener("click", () => connectFlow());
+
+  passcodeForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    passcode = passcodeInput.value || "";
+    passcodeErr.textContent = "";
+    openSocket();
+  });
+
+  function openSocket() {
+    if (ws) { try { ws.close(); } catch (_) {} }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const q = passcode ? `?passcode=${encodeURIComponent(passcode)}` : "";
+    const url = `${proto}//${window.location.host}/api/v1/shares/${encodeURIComponent(shareId)}/ws/viewer${q}`;
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      passcodeOverlay.classList.remove("open");
+      connDot.classList.remove("offline");
+      statusBanner.className = mode === "interactive" ? "banner warn" : "banner";
+      if (mode !== "interactive") statusBanner.textContent = "";
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg.type === "init") {
+        sessionTitle.textContent = msg.title || "Live Session";
+        if (!term) term = new MiniTerm(msg.cols || 80, msg.rows || 24);
+        else { term.resize(msg.cols || 80, msg.rows || 24); term.reset(); }
+        applyMode(msg.mode);
+        viewerPill.textContent = `${msg.viewers || 1} viewer${msg.viewers === 1 ? "" : "s"}`;
+        if (msg.history) term.feed(utf8Dec.decode(b64ToBytes(msg.history), { stream: true }));
+        stage.focus();
+      } else if (msg.type === "output" && msg.data) {
+        if (!term) term = new MiniTerm(80, 24);
+        term.feed(utf8Dec.decode(b64ToBytes(msg.data), { stream: true }));
+      } else if (msg.type === "resize") {
+        if (term) term.resize(msg.cols, msg.rows);
+      } else if (msg.type === "mode") {
+        applyMode(msg.mode);
+      } else if (msg.type === "viewers") {
+        const n = msg.count || 0;
+        viewerPill.textContent = `${n} viewer${n === 1 ? "" : "s"}`;
+      } else if (msg.type === "ended") {
+        connDot.classList.add("offline");
+        statusBanner.className = "banner error";
+        statusBanner.textContent = `Session ended: ${msg.reason || "closed by host"}`;
+      } else if (msg.type === "error") {
+        statusBanner.className = "banner error";
+        statusBanner.textContent = msg.message || "Action blocked";
+      }
+    };
+
+    ws.onclose = () => {
+      connDot.classList.add("offline");
+      if (passcode && passcodeOverlay.classList.contains("open")) {
+        passcodeErr.textContent = "Invalid passcode or expired session.";
+      }
+    };
+  }
+
+  async function connectFlow() {
+    if (!shareId) {
+      statusBanner.className = "banner error";
+      statusBanner.textContent = "Missing share ID.";
+      return;
+    }
+    try {
+      const resp = await fetch(`/api/v1/shares/${encodeURIComponent(shareId)}/info`);
+      if (!resp.ok) {
+        sessionTitle.textContent = "Session Unavailable";
+        statusBanner.className = "banner error";
+        statusBanner.textContent = resp.status === 404
+          ? "This live terminal share has expired or was stopped by the host."
+          : `Server returned HTTP ${resp.status}`;
+        return;
+      }
+      const info = await resp.json();
+      sessionTitle.textContent = info.title || "Live Session";
+      term = new MiniTerm(info.cols || 80, info.rows || 24);
+      applyMode(info.mode);
+      viewerPill.textContent = `${info.viewerCount || 0} viewers`;
+      if (info.expiresAt) expiryText.textContent = `Expires ${info.expiresAt}`;
+      if (info.requiresPasscode && !passcode) {
+        passcodeOverlay.classList.add("open");
+        passcodeInput.focus();
+      } else {
+        openSocket();
+      }
+    } catch (err) {
+      statusBanner.className = "banner error";
+      statusBanner.textContent = `Failed to reach server: ${err.message || err}`;
+    }
+  }
+
+  connectFlow();
+})();
+</script>
+</body>
+</html>

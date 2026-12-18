@@ -176,7 +176,7 @@ pub async fn run_vault_ws_listener(
     }
 }
 
-fn percent_encode_query_component(input: &str) -> Zeroizing<String> {
+pub(crate) fn percent_encode_query_component(input: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(input.len() + 8));
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

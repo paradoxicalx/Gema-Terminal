@@ -423,6 +423,43 @@ impl TerminalEngine {
             .join("\n")
     }
 
+    /// Extracts up to `max_lines` (capped at 500) trailing lines across scrollback
+    /// history and the active screen, trimmed and joined by `\n`.
+    pub fn scrollback_text(&self, max_lines: usize) -> String {
+        let cap = max_lines.min(500);
+        if cap == 0 {
+            return String::new();
+        }
+        let grid = self.term.grid();
+        let history_len = i32::try_from(self.term.history_size()).unwrap_or(i32::MAX);
+        let screen_rows = i32::from(self.size.rows);
+        let num_cols = usize::from(self.size.cols);
+
+        let mut lines = Vec::new();
+        for line_idx in -history_len..screen_rows {
+            let row = &grid[Line(line_idx)];
+            let mut line = String::with_capacity(num_cols);
+            for col_idx in 0..num_cols {
+                let cell = &row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                line.push(cell.c);
+            }
+            lines.push(line.trim_end().to_string());
+        }
+
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+
+        let start = lines.len().saturating_sub(cap);
+        lines[start..].join("\n")
+    }
+
     fn clamped_viewport_point(&self, col: usize, row: usize) -> alacritty_terminal::index::Point {
         let max_col = usize::from(self.size.cols).saturating_sub(1);
         let max_row = usize::from(self.size.rows).saturating_sub(1);
@@ -673,5 +710,23 @@ mod tests {
             },
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn extracts_scrollback_text_beyond_visible_viewport() {
+        let mut engine = TerminalEngine::new(test_size(40, 10), 200);
+        for i in 1..=80 {
+            engine.feed(format!("entry-{i:03}\r\n").as_bytes());
+        }
+
+        let visible = engine.visible_text();
+        assert!(!visible.contains("entry-040"));
+
+        let sb = engine.scrollback_text(50);
+        let extracted: Vec<&str> = sb.lines().collect();
+        assert_eq!(extracted.len(), 50);
+        assert_eq!(extracted.first().copied(), Some("entry-031"));
+        assert_eq!(extracted.last().copied(), Some("entry-080"));
+        assert_eq!(engine.scrollback_text(0), "");
     }
 }

@@ -8,6 +8,7 @@ use gema_server::config::ServerConfig;
 use gema_server::db::ServerDb;
 use gema_server::routes::AppState;
 use gema_server::serve;
+use gema_server::share_hub::ShareHub;
 use gema_server::ws_hub::WsHub;
 use gema_storage::{InMemorySecretStore, VaultStore};
 use gema_sync::client::SyncClient;
@@ -31,6 +32,7 @@ async fn spawn_real_server(rate_limit: usize) -> (String, TempDir) {
         config: cfg,
         db,
         ws_hub: WsHub::new(),
+        share_hub: ShareHub::new(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

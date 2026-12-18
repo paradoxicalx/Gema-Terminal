@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod routes;
+pub mod share_hub;
 pub mod ws_hub;
 
 use tokio::net::TcpListener;

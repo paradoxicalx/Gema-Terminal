@@ -3,6 +3,7 @@
 //! 1-bar icon-only 5-tab TerminalDrawer, dialog_shell PromptDialog modals, and flip-above Autocomplete.
 
 use gema_ssh::ConnectionStep;
+use gema_sync::share::ShareAccessMode;
 use iced::widget::pane_grid::{self, Axis, PaneGrid};
 use iced::widget::{
     button, canvas, column, container, mouse_area, row, space, stack, text, text_input, Column, Row,
@@ -12,8 +13,8 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding,
 use crate::icons;
 use crate::session_bridge::PromptKind;
 use crate::state::{
-    BroadcastScope, GemaApp, Message, PaneSession, PaneStatus, PromptModalState, SessionTab,
-    SessionTarget, TerminalDrawerTab,
+    ActiveShareState, BroadcastScope, GemaApp, Message, PaneSession, PaneStatus, PromptModalState,
+    SessionTab, SessionTarget, ShareModalState, TerminalDrawerTab,
 };
 use crate::terminal_view::{
     terminal_cell_metrics, TerminalCanvas, TERMINAL_PADDING_X, TERMINAL_PADDING_Y,
@@ -21,8 +22,9 @@ use crate::terminal_view::{
 use crate::theme::{Palette, ThemeMode, TERMINAL_THEMES};
 use crate::views::{
     centered_icon, dialog_shell, field_card_style, h_divider, modern_checkbox, modern_field,
-    modern_scrollable, pill_btn, primary_action_btn, search_input_box, transparent_btn,
-    truncate_ellipsis, v_divider, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, TERMINAL_DRAWER_WIDTH,
+    modern_input, modern_scrollable, pill_btn, primary_action_btn, search_input_box,
+    transparent_btn, truncate_ellipsis, v_divider, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
+    TERMINAL_DRAWER_WIDTH,
 };
 
 pub fn view_session_tab<'a>(
@@ -167,6 +169,11 @@ pub fn view_session_tab<'a>(
     let mut main_col = Column::new().width(Length::Fill).height(Length::Fill);
     if app.broadcast.enabled {
         main_col = main_col.push(view_broadcast_banner(app, palette, tab_id));
+    }
+    if let Some(focused) = tab.panes.get(tab.focused_pane) {
+        if let Some(share) = app.active_shares.get(&focused.id) {
+            main_col = main_col.push(view_share_banner(focused.id, share, palette));
+        }
     }
     main_col = main_col.push(pane_grid);
 
@@ -2431,5 +2438,396 @@ fn view_autocomplete_popup<'a>(
         })
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+}
+
+fn view_share_banner<'a>(
+    pane_id: u64,
+    share: &'a ActiveShareState,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let interactive = share.mode == ShareAccessMode::Interactive;
+    let accent = if interactive {
+        palette.warn
+    } else {
+        Color::from_rgb8(0x38, 0xbd, 0xf8)
+    };
+    let tint = if interactive {
+        Color::from_rgba(0.96, 0.62, 0.04, 0.14)
+    } else {
+        Color::from_rgba(0.22, 0.74, 0.97, 0.12)
+    };
+    let border_col = if interactive {
+        Color::from_rgba(0.96, 0.62, 0.04, 0.42)
+    } else {
+        Color::from_rgba(0.22, 0.74, 0.97, 0.35)
+    };
+
+    let status_label = if interactive {
+        format!(
+            "Live Share · Interactive (Viewers can type!) · exp {}",
+            share.expires_at
+        )
+    } else {
+        format!("Live Share · View-Only · exp {}", share.expires_at)
+    };
+    let toggle_label = if interactive {
+        "Lock View-Only"
+    } else {
+        "Allow Typing"
+    };
+    let viewers_label = format!(
+        "{} viewer{}",
+        share.viewer_count,
+        if share.viewer_count == 1 { "" } else { "s" }
+    );
+
+    let bar = container(
+        row![
+            icons::icon(icons::SHARE, 14.0, accent),
+            container(
+                text(status_label)
+                    .size(12.0)
+                    .font(FONT_SEMIBOLD)
+                    .color(accent)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
+            container(
+                text(viewers_label)
+                    .size(11.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg),
+            )
+            .padding([2, 8])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.bg_elev)),
+                border: Border {
+                    color: palette.border,
+                    width: 1.0,
+                    radius: 999.0.into(),
+                },
+                ..container::Style::default()
+            }),
+            pill_btn(
+                Some(icons::COPY),
+                "Copy Link",
+                palette.bg_elev,
+                palette.hover,
+                palette.fg,
+                palette.border,
+                Message::CopyShareLink(pane_id),
+            ),
+            pill_btn(
+                None,
+                toggle_label,
+                palette.bg_elev,
+                palette.hover,
+                accent,
+                border_col,
+                Message::ToggleActiveShareMode(pane_id),
+            ),
+            pill_btn(
+                None,
+                "Stop Share",
+                palette.danger_bg,
+                palette.hover,
+                palette.danger,
+                palette.danger,
+                Message::StopTerminalShare(pane_id),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 12])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(tint)),
+        ..container::Style::default()
+    });
+
+    column![
+        bar,
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(border_col)),
+                ..container::Style::default()
+            }),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn view_share_modal<'a>(modal: &'a ShareModalState, palette: Palette) -> Element<'a, Message> {
+    let sky = Color::from_rgb8(0x38, 0xbd, 0xf8);
+    let has_server = modal.server_url.is_some();
+
+    let server_card = if let Some(ref srv) = modal.server_url {
+        container(
+            row![
+                icons::icon(icons::GLOBE, 14.0, palette.ok),
+                column![
+                    text("Relay Server Connected")
+                        .size(11.5)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette.fg),
+                    text(srv.as_str()).size(11.0).color(palette.fg_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(field_card_style(palette))
+    } else {
+        container(
+            column![
+                row![
+                    icons::icon(icons::ALERT_TRIANGLE, 14.0, palette.warn),
+                    text("Gema Team Server not connected")
+                        .size(12.5)
+                        .font(FONT_SEMIBOLD)
+                        .color(palette.warn),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Sign in to your self-hosted Gema Server under Settings -> Team & Sync to generate public browser share links.")
+                    .size(11.5)
+                    .color(palette.fg_muted),
+                pill_btn(
+                    Some(icons::SETTINGS),
+                    "Open Team & Sync Settings",
+                    palette.bg_elev,
+                    palette.hover,
+                    sky,
+                    palette.border,
+                    Message::OpenShareSyncSettings,
+                ),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(field_card_style(palette))
+    };
+
+    let mode_card = |target_mode: ShareAccessMode,
+                     title: &'static str,
+                     desc: &'static str,
+                     accent: Color|
+     -> Element<'a, Message> {
+        let active = modal.mode == target_mode;
+        button(
+            column![
+                row![
+                    icons::icon(
+                        if target_mode == ShareAccessMode::ViewOnly {
+                            icons::EYE
+                        } else {
+                            icons::KEYBOARD
+                        },
+                        14.0,
+                        accent,
+                    ),
+                    text(title).size(12.5).font(FONT_SEMIBOLD).color(if active {
+                        accent
+                    } else {
+                        palette.fg
+                    }),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                text(desc).size(11.5).color(palette.fg_muted),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding(10)
+        .on_press(Message::ShareDraftMode(target_mode))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(if active {
+                palette.selected
+            } else if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                palette.input_bg
+            })),
+            border: Border {
+                color: if active { accent } else { palette.border },
+                width: if active { 1.5 } else { 1.0 },
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        })
+        .into()
+    };
+
+    let ttl_choices: [(u64, &'static str); 4] = [
+        (15, "15 min"),
+        (30, "30 min"),
+        (60, "1 hour"),
+        (240, "4 hours"),
+    ];
+    let mut ttl_row = Row::new().spacing(6).align_y(Alignment::Center);
+    for (mins, lbl) in ttl_choices {
+        let selected = modal.ttl_minutes == mins;
+        ttl_row = ttl_row.push(pill_btn(
+            None,
+            lbl,
+            if selected {
+                palette.selected
+            } else {
+                palette.bg_input
+            },
+            palette.hover,
+            if selected { sky } else { palette.fg },
+            if selected { sky } else { palette.border },
+            Message::ShareDraftTtl(mins),
+        ));
+    }
+
+    let mut body = Column::new()
+        .spacing(12)
+        .push(
+            text(format!("Session: {}", modal.title))
+                .size(12.5)
+                .font(FONT_SEMIBOLD)
+                .color(palette.fg),
+        )
+        .push(server_card)
+        .push(
+            column![
+                text("Viewer Permission")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                row![
+                    mode_card(
+                        ShareAccessMode::ViewOnly,
+                        "View-Only",
+                        "Browser viewers see output live; all keyboard input is blocked.",
+                        sky,
+                    ),
+                    mode_card(
+                        ShareAccessMode::Interactive,
+                        "Interactive",
+                        "Viewers can type and paste directly into this terminal.",
+                        palette.warn,
+                    ),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            ]
+            .spacing(6),
+        )
+        .push(
+            column![
+                text("Link Expiration")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                ttl_row,
+            ]
+            .spacing(6),
+        )
+        .push(
+            column![
+                text("Optional Passcode")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                modern_input(
+                    "Leave blank for open link",
+                    &modal.passcode,
+                    palette,
+                    true,
+                    Message::ShareDraftPasscode,
+                ),
+            ]
+            .spacing(6),
+        );
+
+    if let Some(ref err) = modal.error {
+        body = body.push(text(err.as_str()).size(12.0).color(palette.danger));
+    }
+
+    let can_start = has_server && !modal.creating;
+    let mut start_btn = primary_action_btn(
+        if modal.creating {
+            "Starting…"
+        } else {
+            "Start Live Share"
+        },
+        palette,
+        if can_start {
+            Message::StartTerminalShare
+        } else {
+            Message::CloseShareModal
+        },
+    );
+    if !can_start {
+        start_btn = button(
+            text(if modal.creating {
+                "Starting…"
+            } else {
+                "Start Live Share"
+            })
+            .size(13.0)
+            .font(FONT_SEMIBOLD)
+            .color(palette.fg_muted),
+        )
+        .padding([8, 16])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(palette.border)),
+            border: Border {
+                radius: 8.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        })
+        .into();
+    }
+
+    let actions = row![
+        pill_btn(
+            None,
+            "Cancel",
+            palette.bg_input,
+            palette.hover,
+            palette.fg,
+            palette.border,
+            Message::CloseShareModal,
+        ),
+        start_btn,
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into();
+
+    let box_el = dialog_shell(
+        palette,
+        "Share Live Terminal",
+        460.0,
+        body.into(),
+        actions,
+        Message::CloseShareModal,
+    );
+
+    container(box_el)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
+            ..container::Style::default()
+        })
         .into()
 }
