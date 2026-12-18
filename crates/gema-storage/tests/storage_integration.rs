@@ -779,3 +779,60 @@ fn team_sync_config_vaults_tombstones_and_keychain_fail_closed() {
         Err(GemaError::SecretsUnavailable(_))
     ));
 }
+
+#[test]
+fn browser_profiles_crud_and_persist_across_reopen() {
+    use gema_core::domain::BrowserProfileInput;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("vault.db");
+    let profile_id = {
+        let store = VaultStore::open(&db_path, Arc::new(InMemorySecretStore::new())).expect("open");
+        assert!(matches!(
+            store.create_browser_profile(BrowserProfileInput {
+                label: "   ".into(),
+                ..BrowserProfileInput::default()
+            }),
+            Err(GemaError::Validation(_))
+        ));
+
+        let created = store
+            .create_browser_profile(BrowserProfileInput {
+                label: "Facebook — Kerja".into(),
+                url: "https://facebook.com".into(),
+                ignore_tls_errors: false,
+                tags: vec!["social".into(), "social".into(), "akun-a".into()],
+            })
+            .expect("create browser profile");
+        assert_eq!(created.label, "Facebook — Kerja");
+        assert_eq!(created.tags, vec!["social", "akun-a"]);
+
+        let updated = store
+            .update_browser_profile(
+                &created.id,
+                BrowserProfileInput {
+                    label: "Facebook — Utama".into(),
+                    url: "https://web.facebook.com".into(),
+                    ignore_tls_errors: true,
+                    tags: vec!["akun-a".into()],
+                },
+            )
+            .expect("update browser profile");
+        assert_eq!(updated.label, "Facebook — Utama");
+        assert!(updated.ignore_tls_errors);
+        created.id
+    };
+
+    let reopened =
+        VaultStore::open(&db_path, Arc::new(InMemorySecretStore::new())).expect("reopen");
+    let list = reopened.list_browser_profiles().expect("list profiles");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, profile_id);
+    assert_eq!(list[0].url, "https://web.facebook.com");
+    assert!(list[0].ignore_tls_errors);
+
+    reopened
+        .delete_browser_profile(&profile_id)
+        .expect("delete profile");
+    assert!(reopened.list_browser_profiles().unwrap().is_empty());
+}

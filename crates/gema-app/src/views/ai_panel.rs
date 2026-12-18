@@ -14,7 +14,7 @@ use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
     button, column, container, markdown, mouse_area, pick_list, row, space, stack, text,
-    text_editor, text_input, Column, Row,
+    text_editor, text_input, Column, Id as WidgetId, Row,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Shadow, Vector,
@@ -22,8 +22,8 @@ use iced::{
 
 use crate::icons;
 use crate::state::{
-    ActiveTab, AiChatEntry, AiCommandProposal, AiPendingApprovalUi, AutopilotDialogState, GemaApp,
-    Message,
+    ActiveTab, AiChatEntry, AiCommandProposal, AiPendingApprovalUi, AutopilotDialogState,
+    BrowserState, GemaApp, Message,
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
@@ -31,6 +31,7 @@ use crate::views::{
     pill_btn, transparent_btn, truncate_ellipsis, FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
+pub const AI_TIMELINE_SCROLL_ID: &str = "__gema_ai_timeline_scroll__";
 pub const AI_COMPOSER_WIDGET_ID: &str = "__gema_ai_composer_input__";
 pub const AI_COMPOSER_LINE_HEIGHT: f32 = 18.0;
 pub const AI_COMPOSER_MIN_LINES: usize = 1;
@@ -156,12 +157,13 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         ..container::Style::default()
     });
 
-    let active_session_title = match app.active_tab {
+    let active_session_title: Option<String> = match app.active_tab {
         ActiveTab::Session(tab_id) => app
             .sessions
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| t.title.as_str()),
+            .map(|t| t.title.clone()),
+        ActiveTab::Browser(tab_id) => app.browser.tab(tab_id).map(BrowserState::tab_display_title),
         _ => None,
     };
 
@@ -264,6 +266,7 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
             container(
                 text(
                     active_session_title
+                        .as_deref()
                         .map(|t| truncate_ellipsis(t, 22))
                         .unwrap_or_else(|| "No active terminal".to_string()),
                 )
@@ -487,6 +490,8 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
             container(feed).padding([12, 14]).width(Length::Fill),
             palette,
         )
+        .id(WidgetId::new(AI_TIMELINE_SCROLL_ID))
+        .on_scroll(|vp| Message::AiTimelineScrolled(vp.relative_offset().y))
         .height(Length::Fill)
         .width(Length::Fill),
     )

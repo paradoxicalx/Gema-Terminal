@@ -80,6 +80,23 @@ pub enum AgentToolCall {
         #[serde(default)]
         filter: Option<String>,
     },
+    BrowserReadPage {
+        #[serde(default)]
+        reason: String,
+    },
+    BrowserNavigate {
+        url: String,
+        #[serde(default)]
+        reason: String,
+    },
+    BrowserInteract {
+        action: String,
+        selector: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 impl AgentToolCall {
@@ -90,6 +107,9 @@ impl AgentToolCall {
             Self::WriteFile { .. } => "write_file",
             Self::SearchWorkspace { .. } => "search_workspace",
             Self::InspectScrollback { .. } => "inspect_scrollback",
+            Self::BrowserReadPage { .. } => "browser_read_page",
+            Self::BrowserNavigate { .. } => "browser_navigate",
+            Self::BrowserInteract { .. } => "browser_interact",
         }
     }
 
@@ -104,6 +124,17 @@ impl AgentToolCall {
                 }
                 _ => format!("last {} lines", lines.unwrap_or(120)),
             },
+            Self::BrowserReadPage { .. } => "capture active browser page DOM & errors".to_string(),
+            Self::BrowserNavigate { url, .. } => url.clone(),
+            Self::BrowserInteract {
+                action,
+                selector,
+                text,
+                ..
+            } => match text.as_deref().filter(|s| !s.is_empty()) {
+                Some(_) if action == "type" => format!("type into {selector}"),
+                _ => format!("{action} {selector}"),
+            },
         }
     }
 
@@ -111,7 +142,10 @@ impl AgentToolCall {
         match self {
             Self::RunCommand { reason, .. }
             | Self::ReadFile { reason, .. }
-            | Self::WriteFile { reason, .. } => reason.as_str(),
+            | Self::WriteFile { reason, .. }
+            | Self::BrowserReadPage { reason }
+            | Self::BrowserNavigate { reason, .. }
+            | Self::BrowserInteract { reason, .. } => reason.as_str(),
             Self::SearchWorkspace { .. } => "Search workspace notes and snippets",
             Self::InspectScrollback { .. } => "Inspect recent terminal scrollback",
         }
@@ -159,6 +193,29 @@ impl AgentToolCall {
                     obj.insert("filter".into(), serde_json::json!(f));
                 }
                 serde_json::Value::Object(obj)
+            }
+            Self::BrowserReadPage { reason } => serde_json::json!({
+                "reason": reason,
+            }),
+            Self::BrowserNavigate { url, reason } => serde_json::json!({
+                "url": url,
+                "reason": reason,
+            }),
+            Self::BrowserInteract {
+                action,
+                selector,
+                text,
+                reason,
+            } => {
+                let mut obj = serde_json::json!({
+                    "action": action,
+                    "selector": selector,
+                    "reason": reason,
+                });
+                if let Some(val) = text {
+                    obj["text"] = serde_json::json!(val);
+                }
+                obj
             }
         }
     }
@@ -229,6 +286,17 @@ pub struct AgentStepRecord {
     pub diff_preview: Option<String>,
 }
 
+/// Compact browser state snapshot shared with the AI assistant when Page Ctx is enabled.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BrowserContextSummary {
+    pub url: String,
+    pub title: String,
+    pub engine: String,
+    pub page_text: String,
+    pub console_errors: Vec<String>,
+    pub network_errors: Vec<String>,
+}
+
 /// Rich host & session context injected into the v2 system prompt.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AgentEnvironmentContext {
@@ -242,6 +310,7 @@ pub struct AgentEnvironmentContext {
     pub open_tabs: Vec<String>,
     pub terminal_screen: Option<String>,
     pub cwd_hint: Option<String>,
+    pub browser_context: Option<BrowserContextSummary>,
 }
 
 impl AgentEnvironmentContext {
@@ -293,13 +362,80 @@ fn is_critical_write_path(path: &str) -> bool {
         .any(|prefix| lower == prefix.trim_end_matches('/') || lower.starts_with(prefix))
 }
 
+fn is_allowed_browser_url_policy(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank" {
+        return true;
+    }
+    const BLOCKED: &[&str] = &[
+        "file:",
+        "javascript:",
+        "data:",
+        "chrome:",
+        "chrome-extension:",
+        "devtools:",
+        "vbscript:",
+        "view-source:",
+    ];
+    if BLOCKED.iter().any(|prefix| lower.starts_with(prefix)) {
+        return false;
+    }
+    if let Some(idx) = lower.find("://") {
+        let scheme = &lower[..idx];
+        return matches!(scheme, "http" | "https");
+    }
+    // Reject opaque scheme:payload URIs while allowing host:port (e.g. localhost:3000/app).
+    let head = lower.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((_, after_colon)) = head.split_once(':') {
+        let port_part = after_colon.trim_end_matches(']');
+        if !head.starts_with('[') && !port_part.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Fail-closed risk classification for typed [`AgentToolCall`] requests.
 pub fn classify_tool_call(call: &AgentToolCall) -> CommandClassification {
     match call {
-        AgentToolCall::SearchWorkspace { .. } | AgentToolCall::InspectScrollback { .. } => {
-            CommandClassification {
-                tier: CommandTier::Read,
-                reason: None,
+        AgentToolCall::SearchWorkspace { .. }
+        | AgentToolCall::InspectScrollback { .. }
+        | AgentToolCall::BrowserReadPage { .. } => CommandClassification {
+            tier: CommandTier::Read,
+            reason: None,
+        },
+        AgentToolCall::BrowserNavigate { url, .. } => {
+            if is_allowed_browser_url_policy(url) {
+                CommandClassification {
+                    tier: CommandTier::Change,
+                    reason: None,
+                }
+            } else {
+                CommandClassification {
+                    tier: CommandTier::Critical,
+                    reason: Some(CriticalReason::Dangerous),
+                }
+            }
+        }
+        AgentToolCall::BrowserInteract {
+            action, selector, ..
+        } => {
+            let valid_action = matches!(action.trim(), "click" | "type");
+            let sel = selector.trim();
+            if !valid_action || sel.is_empty() || sel.chars().any(char::is_control) {
+                CommandClassification {
+                    tier: CommandTier::Critical,
+                    reason: Some(CriticalReason::Dangerous),
+                }
+            } else {
+                CommandClassification {
+                    tier: CommandTier::Destructive,
+                    reason: None,
+                }
             }
         }
         AgentToolCall::RunCommand { command, .. } => classify_command(command),
@@ -606,6 +742,64 @@ fn tool_definitions_raw() -> serde_json::Value {
                     }
                 }
             }
+        },
+        {
+            "name": "browser_read_page",
+            "description": "Read the current built-in Gema Browser page URL, title, visible DOM/reader text, recent console errors, and HTTP/network failures.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Why inspecting the current web page helps."
+                    }
+                }
+            }
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate Gema's built-in browser to an http:// or https:// URL (such as a forwarded localhost port or service dashboard).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Target http:// or https:// URL to open in Gema Browser."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why opening this URL is needed."
+                    }
+                },
+                "required": ["url", "reason"]
+            }
+        },
+        {
+            "name": "browser_interact",
+            "description": "Click a DOM element or type text into an input inside Gema's built-in CDP browser (requires Chromium engine; pauses for approval outside Autopilot).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "type"],
+                        "description": "DOM action to perform: 'click' or 'type'."
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "CSS selector matching the target element (e.g. 'button[type=submit]', '#username')."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to enter when action is 'type'."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why performing this browser interaction helps."
+                    }
+                },
+                "required": ["action", "selector", "reason"]
+            }
         }
     ])
 }
@@ -715,6 +909,31 @@ pub fn parse_tool_call_from_json(name: &str, args: &serde_json::Value) -> Option
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             Some(AgentToolCall::InspectScrollback { lines, filter })
+        }
+        "browser_read_page" => Some(AgentToolCall::BrowserReadPage { reason }),
+        "browser_navigate" => {
+            let url = args.get("url")?.as_str()?.trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some(AgentToolCall::BrowserNavigate { url, reason })
+        }
+        "browser_interact" => {
+            let action = args.get("action")?.as_str()?.trim().to_ascii_lowercase();
+            let selector = args.get("selector")?.as_str()?.trim().to_string();
+            if action.is_empty() || selector.is_empty() {
+                return None;
+            }
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            Some(AgentToolCall::BrowserInteract {
+                action,
+                selector,
+                text,
+                reason,
+            })
         }
         _ => None,
     }
@@ -899,5 +1118,79 @@ mod tests {
             ..Default::default()
         };
         assert!(screen_ctx.is_router_os());
+    }
+
+    #[test]
+    fn classifies_and_parses_browser_tools_fail_closed() {
+        assert_eq!(
+            classify_tool_call(&AgentToolCall::BrowserReadPage {
+                reason: "inspect page".into(),
+            })
+            .tier,
+            CommandTier::Read
+        );
+        assert_eq!(
+            classify_tool_call(&AgentToolCall::BrowserNavigate {
+                url: "http://127.0.0.1:8080/health".into(),
+                reason: "check app".into(),
+            })
+            .tier,
+            CommandTier::Change
+        );
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "chrome://settings",
+        ] {
+            let cls = classify_tool_call(&AgentToolCall::BrowserNavigate {
+                url: blocked.into(),
+                reason: "blocked".into(),
+            });
+            assert_eq!(cls.tier, CommandTier::Critical, "url={blocked}");
+            assert_eq!(cls.reason, Some(CriticalReason::Dangerous));
+        }
+
+        assert_eq!(
+            classify_tool_call(&AgentToolCall::BrowserInteract {
+                action: "click".into(),
+                selector: "button.save".into(),
+                text: None,
+                reason: "submit".into(),
+            })
+            .tier,
+            CommandTier::Destructive
+        );
+        assert_eq!(
+            classify_tool_call(&AgentToolCall::BrowserInteract {
+                action: "eval".into(),
+                selector: "body".into(),
+                text: None,
+                reason: "unsupported".into(),
+            })
+            .tier,
+            CommandTier::Critical
+        );
+
+        let nav = parse_tool_call_from_json(
+            "browser_navigate",
+            &serde_json::json!({
+                "url": "https://example.org",
+                "reason": "verify vhost"
+            }),
+        )
+        .expect("browser_navigate");
+        assert_eq!(nav.tool_name(), "browser_navigate");
+
+        let click = parse_tool_call_from_json(
+            "browser_interact",
+            &serde_json::json!({
+                "action": "CLICK",
+                "selector": "#submit",
+                "reason": "submit form"
+            }),
+        )
+        .expect("browser_interact");
+        assert_eq!(click.summary(), "click #submit");
     }
 }

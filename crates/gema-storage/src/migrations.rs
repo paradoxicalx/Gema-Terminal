@@ -197,6 +197,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (vault_id, entity_type, entity_id)
     );
     "#,
+    r#"
+    CREATE TABLE browser_profiles (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        url TEXT NOT NULL DEFAULT '',
+        ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub(crate) fn ensure_secure_parent_dir(db_path: &Path) -> Result<(), GemaError> {

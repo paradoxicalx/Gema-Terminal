@@ -557,6 +557,27 @@ pub struct TeamConfig {
     pub updated_at: String,
 }
 
+/// Persisted host-like built-in Browser profile with isolated persistent Chromium data dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfile {
+    pub id: Id,
+    pub label: String,
+    pub url: String,
+    pub ignore_tls_errors: bool,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserProfileInput {
+    pub label: String,
+    pub url: String,
+    pub ignore_tls_errors: bool,
+    pub tags: Vec<String>,
+}
+
 /// Persisted metadata for a shared encrypted Team Vault (`encrypted_key` holds the
 /// X25519-wrapped vault symmetric key JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

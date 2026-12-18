@@ -1,7 +1,7 @@
 //! Port Forwarding screen matching Lintas Terminal (`PortForwardingScreen.tsx`).
 
 use gema_core::domain::{HostsViewPref, PortForward, PortForwardType};
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column};
+use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
@@ -304,7 +304,15 @@ fn view_pf_card<'a>(
         ..button::Style::default()
     });
 
-    let menu_items = vec![
+    let local_browser_url = (pf.forward_type == PortForwardType::Local).then(|| {
+        let host = match pf.bind_address.trim() {
+            "" | "0.0.0.0" | "::" => "127.0.0.1",
+            other => other,
+        };
+        format!("http://{host}:{}", pf.bind_port)
+    });
+
+    let mut menu_items = vec![
         ContextMenuItem {
             label: if is_active {
                 "Stop tunnel".to_string()
@@ -338,6 +346,55 @@ fn view_pf_card<'a>(
             action: Box::new(Message::PromptRemovePortForward(pf.id.clone())),
         },
     ];
+    if let Some(url) = &local_browser_url {
+        menu_items.insert(
+            1,
+            ContextMenuItem {
+                label: "Open in Gema Browser".to_string(),
+                icon: Some(icons::GLOBE),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::BrowserOpenUrl(url.clone())),
+            },
+        );
+    }
+
+    let open_browser_btn = (is_active)
+        .then(|| local_browser_url.clone())
+        .flatten()
+        .map(|url| {
+            button(
+                container(
+                    row![
+                        icons::icon(icons::GLOBE, 12.0, palette.accent),
+                        text("Open")
+                            .size(11.5)
+                            .font(FONT_SEMIBOLD)
+                            .color(palette.accent),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(28.0))
+            .padding([0, 9])
+            .on_press(Message::BrowserOpenUrl(url))
+            .style(move |_, s| button::Style {
+                background: Some(Background::Color(if matches!(s, button::Status::Hovered) {
+                    Color::from_rgba(palette.accent.r, palette.accent.g, palette.accent.b, 0.20)
+                } else {
+                    Color::from_rgba(palette.accent.r, palette.accent.g, palette.accent.b, 0.10)
+                })),
+                border: Border {
+                    width: 1.0,
+                    color: palette.accent,
+                    radius: 6.0.into(),
+                },
+                ..button::Style::default()
+            })
+        });
 
     let more_btn = toolbar_icon_btn(
         icons::MORE_VERTICAL,
@@ -345,6 +402,12 @@ fn view_pf_card<'a>(
         palette,
         Message::OpenContextMenu(menu_items.clone()),
     );
+
+    let mut action_row = Row::new().spacing(4).align_y(Alignment::Center);
+    if let Some(open_btn) = open_browser_btn {
+        action_row = action_row.push(open_btn);
+    }
+    action_row = action_row.push(toggle_btn).push(more_btn);
 
     let height = if is_list { 52.0 } else { 66.0 };
     let label_units = if is_list { 90 } else { 42 };
@@ -371,9 +434,7 @@ fn view_pf_card<'a>(
                     .spacing(2)
                     .width(Length::Fill),
                 ),
-                row![toggle_btn, more_btn]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+                action_row,
             ]
             .spacing(12)
             .align_y(Alignment::Center)

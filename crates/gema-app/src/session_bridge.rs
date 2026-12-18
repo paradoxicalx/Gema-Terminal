@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gema_ai::agent::{AgentProgressEvent, ExecCaptureResult};
 use gema_ai::tools::{AgentStepRecord, ApprovalDecision, PendingToolApproval};
+use gema_browser::{run_cdp_browser_session, BrowserCommand, BrowserEvent};
 use gema_core::ansi::strip_ansi_sequences;
 use gema_core::domain::{HostInput, KnownHostEntry, PortForward, SecretUpdate, SshKeyInput};
 use gema_core::host_key::HostKeyCheck;
@@ -334,6 +335,10 @@ pub enum BridgeEvent {
     ShareEnded {
         pane_id: u64,
         reason: String,
+    },
+    Browser {
+        tab_id: u64,
+        event: BrowserEvent,
     },
 }
 
@@ -1482,6 +1487,58 @@ impl SessionBridge {
         });
 
         out_tx
+    }
+
+    /// Launches an isolated headless Chrome/Chromium CDP browser controller for one Browser tab.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_browser_cdp(
+        &self,
+        tab_id: u64,
+        binary: PathBuf,
+        profile_dir: PathBuf,
+        cleanup_profile_on_exit: bool,
+        initial_url: String,
+        initial_width: u32,
+        initial_height: u32,
+        ignore_tls_errors: bool,
+    ) -> mpsc::UnboundedSender<BrowserCommand> {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let bridge_tx = self.event_tx.clone();
+        let profile_cleanup = cleanup_profile_on_exit.then(|| profile_dir.clone());
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let runner = run_cdp_browser_session(
+                    binary,
+                    profile_dir,
+                    initial_url,
+                    initial_width,
+                    initial_height,
+                    ignore_tls_errors,
+                    cmd_rx,
+                    ev_tx,
+                );
+                let fwd = async move {
+                    while let Some(event) = ev_rx.recv().await {
+                        if bridge_tx
+                            .send(BridgeEvent::Browser { tab_id, event })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::join!(runner, fwd);
+                if let Some(dir) = profile_cleanup {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            });
+        } else if let Some(dir) = profile_cleanup {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        cmd_tx
     }
 }
 

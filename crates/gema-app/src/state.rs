@@ -24,7 +24,12 @@ use gema_ai::hermes::{
 };
 use gema_ai::tools::{
     compute_unified_diff, AgentEnvironmentContext, AgentStepRecord, AgentToolCall, AgentToolOutput,
-    AgentToolRequest, ApprovalDecision,
+    AgentToolRequest, ApprovalDecision, BrowserContextSummary,
+};
+use gema_browser::{
+    fetch_fallback_page, find_chromium_binary, normalize_browser_url, BrowserCommand,
+    BrowserConsoleEntry, BrowserContextHit, BrowserEvent, BrowserMouseButton, BrowserNetworkError,
+    FallbackPage,
 };
 use gema_core::ansi::strip_ansi_sequences;
 use gema_core::autocomplete::{
@@ -32,11 +37,11 @@ use gema_core::autocomplete::{
 };
 use gema_core::credentials::{ResolvedConnection, ResolvedSecrets};
 use gema_core::domain::{
-    AiAgentMode, AiProvider, BackspaceMode, CursorStylePref, Group, GroupInput, Host, HostInput,
-    HostsSortPref, HostsViewPref, Identity, IdentityInput, KeyType, KnownHost, Note, NoteInput,
-    PortForward, PortForwardInput, PortForwardStatus, PortForwardType, ProxyType, SecretUpdate,
-    SessionLog, SessionLogType, Settings, Snippet, SnippetInput, SshKey, SshKeyInput, TeamConfig,
-    TeamVault, ThemePreference,
+    AiAgentMode, AiProvider, BackspaceMode, BrowserProfile, BrowserProfileInput, CursorStylePref,
+    Group, GroupInput, Host, HostInput, HostsSortPref, HostsViewPref, Identity, IdentityInput,
+    KeyType, KnownHost, Note, NoteInput, PortForward, PortForwardInput, PortForwardStatus,
+    PortForwardType, ProxyType, SecretUpdate, SessionLog, SessionLogType, Settings, Snippet,
+    SnippetInput, SshKey, SshKeyInput, TeamConfig, TeamVault, ThemePreference,
 };
 use gema_core::metrics::ServerMetrics;
 use gema_core::quick_connect::{parse_quick_connect, QuickConnectProtocol};
@@ -83,6 +88,7 @@ use gema_sync::share::{
 use gema_term::{CellColor, SearchMatch, SearchOptions, TerminalEngine, TerminalSnapshot};
 use iced::keyboard;
 use iced::widget::canvas::Cache;
+use iced::widget::image as browser_image;
 use iced::widget::markdown;
 use iced::widget::operation;
 use iced::widget::pane_grid::{self, Axis};
@@ -118,11 +124,12 @@ pub enum VaultSection {
     Notes,
     KnownHosts,
     Logs,
+    Browser,
     Hermes,
 }
 
 impl VaultSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Hosts,
         Self::Keychain,
         Self::PortForwarding,
@@ -130,6 +137,7 @@ impl VaultSection {
         Self::Notes,
         Self::KnownHosts,
         Self::Logs,
+        Self::Browser,
         Self::Hermes,
     ];
 
@@ -142,6 +150,7 @@ impl VaultSection {
             Self::Notes => "Notes",
             Self::KnownHosts => "Known Hosts",
             Self::Logs => "Logs",
+            Self::Browser => "Browser",
             Self::Hermes => "Hermes Agent",
         }
     }
@@ -155,6 +164,7 @@ impl VaultSection {
             Self::Notes => icons::NOTEBOOK,
             Self::KnownHosts => icons::FINGERPRINT,
             Self::Logs => icons::HISTORY,
+            Self::Browser => icons::GLOBE,
             Self::Hermes => icons::BOT,
         }
     }
@@ -166,6 +176,7 @@ pub enum ActiveTab {
     Sftp,
     Settings,
     Session(u64),
+    Browser(u64),
     Log(u64),
 }
 
@@ -1450,6 +1461,17 @@ impl SerialDraft {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BrowserProfileDraft {
+    pub editing_id: Option<String>,
+    pub attach_tab_id: Option<u64>,
+    pub label: String,
+    pub url: String,
+    pub ignore_tls_errors: bool,
+    pub tags_input: String,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum DrawerState {
     Host(Box<HostDraft>),
@@ -1459,6 +1481,7 @@ pub enum DrawerState {
     Snippet(SnippetDraft),
     PortForward(PortForwardDraft),
     Serial(SerialDraft),
+    BrowserProfile(BrowserProfileDraft),
 }
 
 #[derive(Debug, Clone)]
@@ -1840,6 +1863,7 @@ pub struct AiPendingApprovalUi {
 #[derive(Debug, Clone)]
 pub struct AiPanelState {
     pub open: bool,
+    pub auto_scroll: bool,
     pub input: String,
     pub include_terminal_context: bool,
     pub busy: bool,
@@ -1854,6 +1878,7 @@ impl Default for AiPanelState {
     fn default() -> Self {
         Self {
             open: false,
+            auto_scroll: true,
             input: String::new(),
             include_terminal_context: true,
             busy: false,
@@ -1927,7 +1952,382 @@ impl HermesUiState {
     pub fn is_installed(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.installed)
     }
+}
 
+pub const MAX_BROWSER_CONSOLE_ENTRIES: usize = 80;
+pub const MAX_BROWSER_NETWORK_ERRORS: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BrowserEngineMode {
+    #[default]
+    Idle,
+    ChromiumCdp(String),
+    HttpFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserInspectorTab {
+    #[default]
+    Console,
+    Network,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowserSurfaceMsg {
+    Move {
+        x: f32,
+        y: f32,
+        buttons: u32,
+        modifiers: u32,
+    },
+    Press {
+        x: f32,
+        y: f32,
+        button: BrowserMouseButton,
+        buttons: u32,
+        click_count: u32,
+        modifiers: u32,
+    },
+    Release {
+        x: f32,
+        y: f32,
+        button: BrowserMouseButton,
+        buttons: u32,
+        click_count: u32,
+        modifiers: u32,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: u32,
+    },
+    Key {
+        key: String,
+        code: String,
+        text: Option<String>,
+        windows_vk: u32,
+        modifiers: u32,
+        commands: Vec<String>,
+    },
+    Resize(u32, u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserTabState {
+    pub id: u64,
+    pub profile_id: Option<String>,
+    pub label: String,
+    pub profile_dir: PathBuf,
+    pub url_input: String,
+    pub current_url: String,
+    pub title: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub engine: BrowserEngineMode,
+    pub ignore_tls_errors: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: BrowserInspectorTab,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub frame_allocation: Option<browser_image::Allocation>,
+    pub frame_size: (u32, u32),
+    pub frame_allocating: bool,
+    pub pending_frame: Option<(Vec<u8>, u32, u32)>,
+    pub fallback_page: Option<FallbackPage>,
+    pub console_logs: Vec<BrowserConsoleEntry>,
+    pub network_errors: Vec<BrowserNetworkError>,
+    pub cached_dom_text: String,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub cmd_tx: Option<mpsc::UnboundedSender<BrowserCommand>>,
+    pub focused: bool,
+}
+
+pub fn persistent_browser_profile_dir(profile_id: &str) -> PathBuf {
+    resolve_data_dir()
+        .join("browser_profiles")
+        .join(format!("profile-{profile_id}"))
+}
+
+impl BrowserTabState {
+    pub fn new_ephemeral(id: u64) -> Self {
+        let profile_dir = resolve_data_dir().join("browser_profiles").join(format!(
+            "ephemeral-{}-{}",
+            std::process::id(),
+            id
+        ));
+        Self {
+            id,
+            profile_id: None,
+            label: format!("Incognito {id}"),
+            profile_dir,
+            url_input: String::new(),
+            current_url: String::new(),
+            title: String::new(),
+            loading: false,
+            error: None,
+            engine: BrowserEngineMode::Idle,
+            ignore_tls_errors: false,
+            inspector_open: false,
+            inspector_tab: BrowserInspectorTab::Console,
+            viewport_width: 1280,
+            viewport_height: 800,
+            frame_allocation: None,
+            frame_size: (1280, 800),
+            frame_allocating: false,
+            pending_frame: None,
+            fallback_page: None,
+            console_logs: Vec::new(),
+            network_errors: Vec::new(),
+            cached_dom_text: String::new(),
+            history: Vec::new(),
+            history_index: None,
+            cmd_tx: None,
+            focused: false,
+        }
+    }
+
+    pub fn new_persistent(id: u64, profile: &BrowserProfile) -> Self {
+        let start_url = profile.url.trim().to_string();
+        Self {
+            id,
+            profile_id: Some(profile.id.clone()),
+            label: profile.label.clone(),
+            profile_dir: persistent_browser_profile_dir(&profile.id),
+            url_input: start_url,
+            current_url: String::new(),
+            title: profile.label.clone(),
+            loading: false,
+            error: None,
+            engine: BrowserEngineMode::Idle,
+            ignore_tls_errors: profile.ignore_tls_errors,
+            inspector_open: false,
+            inspector_tab: BrowserInspectorTab::Console,
+            viewport_width: 1280,
+            viewport_height: 800,
+            frame_allocation: None,
+            frame_size: (1280, 800),
+            frame_allocating: false,
+            pending_frame: None,
+            fallback_page: None,
+            console_logs: Vec::new(),
+            network_errors: Vec::new(),
+            cached_dom_text: String::new(),
+            history: Vec::new(),
+            history_index: None,
+            cmd_tx: None,
+            focused: false,
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.profile_id.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserState {
+    pub tabs: Vec<BrowserTabState>,
+    pub next_tab_id: u64,
+    pub include_in_ai: bool,
+    pub pending_context_menu_pos: Option<Point>,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            next_tab_id: 1,
+            include_in_ai: true,
+            pending_context_menu_pos: None,
+        }
+    }
+}
+
+impl BrowserState {
+    pub fn tab(&self, id: u64) -> Option<&BrowserTabState> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut BrowserTabState> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn tab_for_profile(&self, profile_id: &str) -> Option<&BrowserTabState> {
+        self.tabs
+            .iter()
+            .find(|t| t.profile_id.as_deref() == Some(profile_id))
+    }
+
+    pub fn tab_display_title(tab: &BrowserTabState) -> String {
+        if tab.profile_id.is_some() {
+            return tab.label.clone();
+        }
+        let title = tab.title.trim();
+        if !title.is_empty() {
+            return title.to_string();
+        }
+        let url = tab.current_url.trim();
+        if !url.is_empty() && url != "about:blank" {
+            let stripped = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            let host = stripped.split('/').next().unwrap_or(stripped);
+            if !host.is_empty() {
+                return host.to_string();
+            }
+        }
+        "Incognito".to_string()
+    }
+}
+
+fn build_browser_context_menu_items(
+    tab: &BrowserTabState,
+    hit: &BrowserContextHit,
+) -> Vec<ContextMenuItem> {
+    let mut items = Vec::new();
+    let sel = hit.selected_text.trim();
+    if !sel.is_empty() {
+        items.push(ContextMenuItem {
+            label: "Copy".to_string(),
+            icon: Some(crate::icons::COPY),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserCopySelection),
+        });
+        if hit.is_editable {
+            items.push(ContextMenuItem {
+                label: "Cut".to_string(),
+                icon: Some(crate::icons::PENCIL),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::BrowserCutSelection),
+            });
+        }
+    }
+    if hit.is_editable {
+        items.push(ContextMenuItem {
+            label: "Paste".to_string(),
+            icon: Some(crate::icons::FILE_TEXT),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserPasteClipboard),
+        });
+    }
+    items.push(ContextMenuItem {
+        label: "Select All".to_string(),
+        icon: Some(crate::icons::CHECK),
+        danger: false,
+        divider_before: false,
+        action: Box::new(Message::BrowserSelectAll),
+    });
+
+    if !sel.is_empty() {
+        let truncated: String = sel.chars().take(1200).collect();
+        items.push(ContextMenuItem {
+            label: "Ask AI about Selection".to_string(),
+            icon: Some(crate::icons::SPARKLES),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserAskAi(format!(
+                "Explain or help with this selected text from the page:\n\n{truncated}"
+            ))),
+        });
+    }
+
+    if let Some(ref link) = hit.link_url {
+        items.push(ContextMenuItem {
+            label: "Open Link in New Tab".to_string(),
+            icon: Some(crate::icons::GLOBE),
+            danger: false,
+            divider_before: true,
+            action: Box::new(Message::BrowserOpenUrlInNewTab(link.clone())),
+        });
+        items.push(ContextMenuItem {
+            label: "Copy Link Address".to_string(),
+            icon: Some(crate::icons::LINK),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserCopyText(link.clone())),
+        });
+    }
+
+    if let Some(ref img) = hit.image_url {
+        items.push(ContextMenuItem {
+            label: "Open Image in New Tab".to_string(),
+            icon: Some(crate::icons::GLOBE),
+            danger: false,
+            divider_before: hit.link_url.is_none(),
+            action: Box::new(Message::BrowserOpenUrlInNewTab(img.clone())),
+        });
+        items.push(ContextMenuItem {
+            label: "Copy Image Address".to_string(),
+            icon: Some(crate::icons::COPY),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserCopyText(img.clone())),
+        });
+    }
+
+    let can_back = tab.cmd_tx.is_some() || tab.history_index.is_some_and(|i| i > 0);
+    let can_fwd =
+        tab.cmd_tx.is_some() || tab.history_index.is_some_and(|i| i + 1 < tab.history.len());
+    let mut need_nav_divider = true;
+    if can_back {
+        items.push(ContextMenuItem {
+            label: "Back".to_string(),
+            icon: Some(crate::icons::CHEVRON_LEFT),
+            danger: false,
+            divider_before: std::mem::take(&mut need_nav_divider),
+            action: Box::new(Message::BrowserBack),
+        });
+    }
+    if can_fwd {
+        items.push(ContextMenuItem {
+            label: "Forward".to_string(),
+            icon: Some(crate::icons::CHEVRON_RIGHT),
+            danger: false,
+            divider_before: std::mem::take(&mut need_nav_divider),
+            action: Box::new(Message::BrowserForward),
+        });
+    }
+    items.push(ContextMenuItem {
+        label: "Reload".to_string(),
+        icon: Some(crate::icons::REFRESH),
+        danger: false,
+        divider_before: std::mem::take(&mut need_nav_divider),
+        action: Box::new(Message::BrowserReload),
+    });
+
+    let page_url = if !hit.page_url.trim().is_empty() {
+        hit.page_url.clone()
+    } else {
+        tab.current_url.clone()
+    };
+    if !page_url.is_empty() && page_url != "about:blank" {
+        items.push(ContextMenuItem {
+            label: "Copy Page URL".to_string(),
+            icon: Some(crate::icons::LINK),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::BrowserCopyText(page_url)),
+        });
+    }
+    items.push(ContextMenuItem {
+        label: "Toggle Inspector".to_string(),
+        icon: Some(crate::icons::CODE),
+        danger: false,
+        divider_before: false,
+        action: Box::new(Message::BrowserToggleInspector),
+    });
+
+    items
+}
+
+impl HermesUiState {
     pub fn filtered_sessions(&self) -> Vec<&HermesSession> {
         let q = self.search.trim().to_ascii_lowercase();
         self.sessions
@@ -2653,6 +3053,59 @@ pub enum Message {
     RunCloudApiImport,
     CloudImportCompleted(Result<CloudImportReport, String>),
     OpenDataImportSettings,
+
+    // AI Auto-scroll
+    AiTimelineScrolled(f32),
+
+    // Built-in AI Browser (persistent profiles + isolated incognito tabs)
+    BrowserProfileSearchChanged(String),
+    HoverBrowserProfile(String),
+    LeaveBrowserProfile(String),
+    OpenNewBrowserProfileDrawer,
+    OpenEditBrowserProfileDrawer(String),
+    OpenSaveBrowserTabAsProfileDrawer(u64),
+    BrowserProfileLabelChanged(String),
+    BrowserProfileUrlChanged(String),
+    BrowserProfileTagsChanged(String),
+    BrowserProfileIgnoreTlsChanged(bool),
+    SaveBrowserProfile {
+        open_after: bool,
+    },
+    DeleteBrowserProfile(String),
+    ClearBrowserProfileData(String),
+    OpenBrowserProfile(String),
+    BrowserOpenIncognito,
+    BrowserCloseTab(u64),
+    BrowserUrlChanged(String),
+    BrowserNavigateSubmit,
+    BrowserOpenUrl(String),
+    BrowserOpenUrlInNewTab(String),
+    BrowserBack,
+    BrowserForward,
+    BrowserReload,
+    BrowserToggleIgnoreTls,
+    BrowserToggleIncludeAi,
+    BrowserToggleInspector,
+    BrowserInspectorTabChanged(BrowserInspectorTab),
+    BrowserClearInspector,
+    BrowserAskAi(String),
+    BrowserDebugErrorsWithAi,
+    BrowserFallbackLoaded(u64, Result<FallbackPage, String>),
+    BrowserFrameAllocated {
+        tab_id: u64,
+        width: u32,
+        height: u32,
+        result: Result<browser_image::Allocation, String>,
+    },
+    BrowserRestartEngine,
+    BrowserSurface(BrowserSurfaceMsg),
+    BrowserFocusSurface,
+    BrowserCopySelection,
+    BrowserCutSelection,
+    BrowserSelectAll,
+    BrowserCopyText(String),
+    BrowserPasteClipboard,
+    BrowserPasteReady(Option<String>),
 }
 
 pub struct GemaApp {
@@ -2751,12 +3204,34 @@ pub struct GemaApp {
     pub active_snippet_run: Option<SnippetRunModalState>,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
+    pub browser_profiles: Vec<BrowserProfile>,
+    pub browser_profile_search: String,
+    pub hovered_browser_profile_id: Option<String>,
+    pub browser: BrowserState,
     pub toasts: Vec<Toast>,
     pub sessions: Vec<SessionTab>,
     pub open_log_tabs: Vec<OpenLogTab>,
     next_toast_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
+}
+
+#[cfg(not(test))]
+fn cleanup_stale_browser_profiles() {
+    let dir = resolve_data_dir().join("browser_profiles");
+    let current_ephemeral = format!("ephemeral-{}-", std::process::id());
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            // Never delete `profile-*` directories (those hold persistent user sessions).
+            let is_stale_ephemeral = s.starts_with("tab-")
+                || (s.starts_with("ephemeral-") && !s.starts_with(&current_ephemeral));
+            if is_stale_ephemeral {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 
 fn unfocus_all_inputs() -> Task<Message> {
@@ -2906,6 +3381,10 @@ impl GemaApp {
             active_snippet_run: None,
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
+            browser_profiles: Vec::new(),
+            browser_profile_search: String::new(),
+            hovered_browser_profile_id: None,
+            browser: BrowserState::default(),
             toasts: Vec::new(),
             sessions: Vec::new(),
             open_log_tabs: Vec::new(),
@@ -2914,6 +3393,8 @@ impl GemaApp {
             next_pane_id: 1,
         };
         app.refresh_vault();
+        #[cfg(not(test))]
+        cleanup_stale_browser_profiles();
         (app, Task::none())
     }
 
@@ -2928,6 +3409,21 @@ impl GemaApp {
             && self.split_menu.is_none()
     }
 
+    pub fn is_browser_active(&self) -> bool {
+        matches!(self.active_tab, ActiveTab::Browser(_))
+    }
+
+    pub fn active_browser_tab(&self) -> Option<&BrowserTabState> {
+        match self.active_tab {
+            ActiveTab::Browser(id) => self.browser.tab(id),
+            _ => self.browser.tabs.last(),
+        }
+    }
+
+    pub fn active_browser_tab_id(&self) -> Option<u64> {
+        self.active_browser_tab().map(|t| t.id)
+    }
+
     pub fn title(&self) -> String {
         match self.active_tab {
             ActiveTab::Vaults => format!("Gema Terminal — {}", self.active_section.label()),
@@ -2939,6 +3435,11 @@ impl GemaApp {
                 .find(|t| t.id == tab_id)
                 .map(|t| format!("Gema Terminal — {}", t.title))
                 .unwrap_or_else(|| "Gema Terminal".to_string()),
+            ActiveTab::Browser(tab_id) => self
+                .browser
+                .tab(tab_id)
+                .map(|t| format!("Gema Terminal — {}", BrowserState::tab_display_title(t)))
+                .unwrap_or_else(|| "Gema Terminal — Browser".to_string()),
             ActiveTab::Log(tab_id) => self
                 .open_log_tabs
                 .iter()
@@ -3112,6 +3613,9 @@ impl GemaApp {
             }
             self.notes = notes;
         }
+        if let Ok(profiles) = self.store.list_browser_profiles() {
+            self.browser_profiles = profiles;
+        }
         self.refresh_session_logs();
         self.team_config = self.store.get_team_config().ok().flatten();
         self.team_vaults = self.store.list_team_vaults().unwrap_or_default();
@@ -3217,6 +3721,7 @@ impl GemaApp {
             }
             Message::WindowClosed(closed_id) => {
                 if self.main_window_id == Some(closed_id) {
+                    self.close_all_browser_sessions();
                     return iced::exit();
                 }
                 self.sftp_editors.retain(|e| e.window_id != closed_id);
@@ -3284,6 +3789,7 @@ impl GemaApp {
                 };
             }
             Message::CloseWindow => {
+                self.close_all_browser_sessions();
                 return if let Some(id) = self.main_window_id {
                     window::close(id)
                 } else {
@@ -3321,10 +3827,18 @@ impl GemaApp {
                 self.active_tab = tab;
                 self.hovered_host_id = None;
                 self.hovered_group_id = None;
+                self.hovered_browser_profile_id = None;
                 self.sync_ai_chat_context();
                 if matches!(tab, ActiveTab::Session(_)) {
                     self.terminal_keyboard_focused = true;
                     return unfocus_all_inputs();
+                }
+                if let ActiveTab::Browser(bid) = tab {
+                    self.terminal_keyboard_focused = false;
+                    if let Some(btab) = self.browser.tab_mut(bid) {
+                        btab.focused = true;
+                    }
+                    return self.flush_active_browser_pending_frame();
                 }
                 if let ActiveTab::Log(tab_id) = tab {
                     if let Some(log_id) = self
@@ -3357,6 +3871,7 @@ impl GemaApp {
                 self.active_section = section;
                 self.hovered_host_id = None;
                 self.hovered_group_id = None;
+                self.hovered_browser_profile_id = None;
                 self.drawer = None;
                 self.drawer_confirm_delete = false;
                 self.vault_switcher_open = false;
@@ -3365,6 +3880,7 @@ impl GemaApp {
                 self.pf_new_menu_open = false;
                 self.pf_sort_menu_open = false;
                 self.active_tab = ActiveTab::Vaults;
+                self.sync_ai_chat_context();
                 if section == VaultSection::Logs {
                     self.refresh_session_logs();
                 }
@@ -4156,6 +4672,7 @@ impl GemaApp {
             }
             Message::AiComposerAction(action) => {
                 self.terminal_keyboard_focused = false;
+                self.unfocus_active_browser();
                 let is_edit = action.is_edit();
                 self.ai_composer_content.perform(action);
                 if is_edit {
@@ -4164,9 +4681,11 @@ impl GemaApp {
             }
             Message::FocusAiPanel | Message::UnfocusTerminal => {
                 self.terminal_keyboard_focused = false;
+                self.unfocus_active_browser();
             }
             Message::FocusAiComposer => {
                 self.terminal_keyboard_focused = false;
+                self.unfocus_active_browser();
                 return operation::focus(WidgetId::new(
                     crate::views::ai_panel::AI_COMPOSER_WIDGET_ID,
                 ));
@@ -4219,6 +4738,50 @@ impl GemaApp {
             | Message::ActiveShareModeToggled(_, _)
             | Message::CopyShareLink(_)
             | Message::StopTerminalShare(_) => return self.handle_share_message(message),
+            Message::AiTimelineScrolled(rel_y) => {
+                self.ai_panel.auto_scroll = rel_y >= 0.95;
+            }
+            Message::BrowserProfileSearchChanged(_)
+            | Message::HoverBrowserProfile(_)
+            | Message::LeaveBrowserProfile(_)
+            | Message::OpenNewBrowserProfileDrawer
+            | Message::OpenEditBrowserProfileDrawer(_)
+            | Message::OpenSaveBrowserTabAsProfileDrawer(_)
+            | Message::BrowserProfileLabelChanged(_)
+            | Message::BrowserProfileUrlChanged(_)
+            | Message::BrowserProfileTagsChanged(_)
+            | Message::BrowserProfileIgnoreTlsChanged(_)
+            | Message::SaveBrowserProfile { .. }
+            | Message::DeleteBrowserProfile(_)
+            | Message::ClearBrowserProfileData(_)
+            | Message::OpenBrowserProfile(_)
+            | Message::BrowserOpenIncognito
+            | Message::BrowserCloseTab(_)
+            | Message::BrowserUrlChanged(_)
+            | Message::BrowserNavigateSubmit
+            | Message::BrowserOpenUrl(_)
+            | Message::BrowserOpenUrlInNewTab(_)
+            | Message::BrowserBack
+            | Message::BrowserForward
+            | Message::BrowserReload
+            | Message::BrowserToggleIgnoreTls
+            | Message::BrowserToggleIncludeAi
+            | Message::BrowserToggleInspector
+            | Message::BrowserInspectorTabChanged(_)
+            | Message::BrowserClearInspector
+            | Message::BrowserAskAi(_)
+            | Message::BrowserDebugErrorsWithAi
+            | Message::BrowserFallbackLoaded(_, _)
+            | Message::BrowserFrameAllocated { .. }
+            | Message::BrowserRestartEngine
+            | Message::BrowserSurface(_)
+            | Message::BrowserFocusSurface
+            | Message::BrowserCopySelection
+            | Message::BrowserCutSelection
+            | Message::BrowserSelectAll
+            | Message::BrowserCopyText(_)
+            | Message::BrowserPasteClipboard
+            | Message::BrowserPasteReady(_) => return self.handle_browser_message(message),
             Message::HermesRefresh
             | Message::HermesLoaded { .. }
             | Message::HermesTabChanged(_)
@@ -6051,6 +6614,9 @@ impl GemaApp {
                     let _ = logger.finish(&self.store);
                 }
             }
+            if let Ok(profiles) = self.store.list_browser_profiles() {
+                self.browser_profiles = profiles;
+            }
             self.refresh_session_logs();
             if self.active_tab == ActiveTab::Session(tab_id) {
                 self.active_tab = self
@@ -6260,6 +6826,9 @@ impl GemaApp {
                     if remove_tab {
                         self.close_session_tab(tab_id);
                     } else if finalized_any {
+                        if let Ok(profiles) = self.store.list_browser_profiles() {
+                            self.browser_profiles = profiles;
+                        }
                         self.refresh_session_logs();
                     }
                 }
@@ -6710,6 +7279,9 @@ impl GemaApp {
         });
         if let Some(mut logger) = stale_logger {
             let _ = logger.finish(&self.store);
+            if let Ok(profiles) = self.store.list_browser_profiles() {
+                self.browser_profiles = profiles;
+            }
             self.refresh_session_logs();
         }
 
@@ -7194,6 +7766,9 @@ impl GemaApp {
                             pane.logger = Some(new_logger);
                         });
                     }
+                    if let Ok(profiles) = self.store.list_browser_profiles() {
+                        self.browser_profiles = profiles;
+                    }
                     self.refresh_session_logs();
                 }
                 if let Some(snippet_id) = pending_startup {
@@ -7263,6 +7838,9 @@ impl GemaApp {
                 });
                 if let Some(mut logger) = finished_logger {
                     let _ = logger.finish(&self.store);
+                    if let Ok(profiles) = self.store.list_browser_profiles() {
+                        self.browser_profiles = profiles;
+                    }
                     self.refresh_session_logs();
                 }
             }
@@ -7282,6 +7860,9 @@ impl GemaApp {
                 });
                 if let Some(mut logger) = finished_logger {
                     let _ = logger.finish(&self.store);
+                    if let Ok(profiles) = self.store.list_browser_profiles() {
+                        self.browser_profiles = profiles;
+                    }
                     self.refresh_session_logs();
                 }
             }
@@ -7487,12 +8068,14 @@ impl GemaApp {
                 } else {
                     self.ai_progress.push(ev);
                 }
+                return self.maybe_auto_scroll_ai();
             }
             BridgeEvent::AiStreamReset => {
                 self.ai_panel.streaming_draft.clear();
             }
             BridgeEvent::AiStreamDelta(chunk) => {
                 self.ai_panel.streaming_draft.push_str(&chunk);
+                return self.maybe_auto_scroll_ai();
             }
             BridgeEvent::AiStepUpdate(step) => {
                 if let Some(slot) = self
@@ -7505,6 +8088,7 @@ impl GemaApp {
                 } else {
                     self.ai_panel.live_steps.push(step);
                 }
+                return self.maybe_auto_scroll_ai();
             }
             BridgeEvent::AiApprovalRequested(pending) => {
                 let draft = pending.info.target.clone();
@@ -7513,6 +8097,7 @@ impl GemaApp {
                     command_draft: draft,
                     armed_critical: false,
                 });
+                return self.maybe_auto_scroll_ai();
             }
             BridgeEvent::SyncVaultUpdated {
                 vault_id,
@@ -7575,6 +8160,111 @@ impl GemaApp {
                     );
                 }
             }
+            BridgeEvent::Browser { tab_id, event } => match event {
+                BrowserEvent::Ready { engine } => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        tab.engine = BrowserEngineMode::ChromiumCdp(engine);
+                        tab.error = None;
+                    }
+                }
+                BrowserEvent::Frame {
+                    jpeg_bytes,
+                    width,
+                    height,
+                } => {
+                    return self.start_browser_frame_allocation(tab_id, jpeg_bytes, width, height);
+                }
+                BrowserEvent::Navigated { url, title } => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        if !url.is_empty() && url != "about:blank" {
+                            tab.current_url = url.clone();
+                            tab.url_input = url;
+                        }
+                        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                            tab.title = t;
+                        }
+                        tab.loading = false;
+                        tab.error = None;
+                    }
+                }
+                BrowserEvent::TitleChanged(title) => {
+                    if !title.trim().is_empty() {
+                        if let Some(tab) = self.browser.tab_mut(tab_id) {
+                            tab.title = title;
+                        }
+                    }
+                }
+                BrowserEvent::LoadState(loading) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        tab.loading = loading;
+                    }
+                }
+                BrowserEvent::Console(entry) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        if tab.console_logs.len() >= MAX_BROWSER_CONSOLE_ENTRIES {
+                            let drop_n = tab.console_logs.len() + 1 - MAX_BROWSER_CONSOLE_ENTRIES;
+                            tab.console_logs.drain(0..drop_n);
+                        }
+                        tab.console_logs.push(entry);
+                    }
+                }
+                BrowserEvent::NetworkError(err) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        if tab.network_errors.len() >= MAX_BROWSER_NETWORK_ERRORS {
+                            let drop_n = tab.network_errors.len() + 1 - MAX_BROWSER_NETWORK_ERRORS;
+                            tab.network_errors.drain(0..drop_n);
+                        }
+                        tab.network_errors.push(err);
+                    }
+                }
+                BrowserEvent::ClipboardWrite(txt) => {
+                    if !txt.is_empty() {
+                        self.set_toast(ToastTone::Success, "Copied to clipboard");
+                        return clipboard::write(txt);
+                    }
+                }
+                BrowserEvent::ContextMenu(hit) => {
+                    if self.active_tab == ActiveTab::Browser(tab_id) {
+                        let pos =
+                            self.browser
+                                .pending_context_menu_pos
+                                .take()
+                                .unwrap_or_else(|| {
+                                    last_cursor_pos_for(self.main_window_id)
+                                        .unwrap_or(self.cursor_pos)
+                                });
+                        if let Some(tab) = self.browser.tab(tab_id) {
+                            let items = build_browser_context_menu_items(tab, &hit);
+                            if !items.is_empty() {
+                                self.vault_switcher_open = false;
+                                self.tag_popover_open = false;
+                                self.keychain_new_menu_open = false;
+                                self.pf_new_menu_open = false;
+                                self.pf_sort_menu_open = false;
+                                self.context_menu = Some(ContextMenuState {
+                                    position: pos,
+                                    items,
+                                });
+                            }
+                        }
+                    }
+                }
+                BrowserEvent::Error(msg) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        tab.loading = false;
+                        tab.error = Some(msg);
+                        if matches!(tab.engine, BrowserEngineMode::Idle) {
+                            tab.engine = BrowserEngineMode::HttpFallback;
+                        }
+                    }
+                }
+                BrowserEvent::NavigateRequested(url) => {
+                    if tab_id == 0 {
+                        return self.update(Message::BrowserOpenUrl(url));
+                    }
+                    return self.browser_navigate_tab_to(tab_id, &url);
+                }
+            },
         }
         Task::none()
     }
@@ -9387,10 +10077,16 @@ impl GemaApp {
         match message {
             Message::LogsSearchChanged(q) => {
                 self.logs_ui.search = q;
+                if let Ok(profiles) = self.store.list_browser_profiles() {
+                    self.browser_profiles = profiles;
+                }
                 self.refresh_session_logs();
             }
             Message::LogsProtocolFilterChanged(proto) => {
                 self.logs_ui.protocol_filter = proto;
+                if let Ok(profiles) = self.store.list_browser_profiles() {
+                    self.browser_profiles = profiles;
+                }
                 self.refresh_session_logs();
             }
             Message::LogsToggleSortOrder => {
@@ -9440,6 +10136,9 @@ impl GemaApp {
                 }
             }
             Message::LogsRefresh => {
+                if let Ok(profiles) = self.store.list_browser_profiles() {
+                    self.browser_profiles = profiles;
+                }
                 self.refresh_session_logs();
             }
             Message::LogsViewModeChanged(mode) => self.logs_ui.view_mode = mode,
@@ -9453,6 +10152,9 @@ impl GemaApp {
                     .unwrap_or(true);
                 match self.store.toggle_session_log_saved(&id, next_saved) {
                     Ok(Some(updated)) => {
+                        if let Ok(profiles) = self.store.list_browser_profiles() {
+                            self.browser_profiles = profiles;
+                        }
                         self.refresh_session_logs();
                         let state = if updated.saved {
                             "Pinned session log (protected from pruning)"
@@ -9476,6 +10178,9 @@ impl GemaApp {
                     if self.logs_ui.selected_id.as_deref() == Some(id.as_str()) {
                         self.clear_selected_log_view();
                     }
+                    if let Ok(profiles) = self.store.list_browser_profiles() {
+                        self.browser_profiles = profiles;
+                    }
                     self.refresh_session_logs();
                     self.set_toast(ToastTone::Success, "Session log deleted");
                 }
@@ -9485,6 +10190,9 @@ impl GemaApp {
                 self.logs_ui.confirm_clear = false;
                 match self.store.clear_unsaved_session_logs() {
                     Ok(res) => {
+                        if let Ok(profiles) = self.store.list_browser_profiles() {
+                            self.browser_profiles = profiles;
+                        }
                         self.refresh_session_logs();
                         self.set_toast(
                             ToastTone::Success,
@@ -9504,6 +10212,9 @@ impl GemaApp {
                     .prune_session_logs(self.settings.log_retention_days)
                 {
                     Ok(res) => {
+                        if let Ok(profiles) = self.store.list_browser_profiles() {
+                            self.browser_profiles = profiles;
+                        }
                         self.refresh_session_logs();
                         self.set_toast(
                             ToastTone::Success,
@@ -10109,6 +10820,11 @@ impl GemaApp {
                 "Inspect and export 0600 session transcripts",
             ),
             (
+                VaultSection::Browser,
+                "Browser",
+                "Open isolated multi-tab AI Web Browser",
+            ),
+            (
                 VaultSection::Hermes,
                 "Hermes Agent",
                 "AI terminal assistant and bounded Autopilot mode",
@@ -10351,6 +11067,16 @@ impl GemaApp {
     }
 
     pub fn active_ai_context_key(&self) -> String {
+        if let ActiveTab::Browser(tab_id) = self.active_tab {
+            return match self
+                .browser
+                .tab(tab_id)
+                .and_then(|t| t.profile_id.as_deref())
+            {
+                Some(pid) => format!("browser:profile:{pid}"),
+                None => format!("browser:tab:{tab_id}"),
+            };
+        }
         let tab = match self.active_tab {
             ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
             _ => None,
@@ -10393,19 +11119,92 @@ impl GemaApp {
         self.ai_panel.expanded_live_steps.clear();
     }
 
+    pub(crate) fn build_browser_context_summary(&self) -> Option<BrowserContextSummary> {
+        if !self.browser.include_in_ai {
+            return None;
+        }
+        let btab = self.active_browser_tab()?;
+        let has_content = !btab.current_url.is_empty()
+            || !btab.console_logs.is_empty()
+            || !btab.network_errors.is_empty()
+            || !btab.cached_dom_text.is_empty()
+            || btab.fallback_page.is_some();
+        if !has_content && !self.is_browser_active() {
+            return None;
+        }
+        let engine = match &btab.engine {
+            BrowserEngineMode::Idle => "Standby",
+            BrowserEngineMode::ChromiumCdp(name) => name.as_str(),
+            BrowserEngineMode::HttpFallback => "HTTP Reader Fallback",
+        }
+        .to_string();
+        let page_text = if let Some(fb) = &btab.fallback_page {
+            format!("HTTP {}\n{}", fb.status, fb.body_text)
+        } else {
+            btab.cached_dom_text.clone()
+        };
+        let mut console_errors: Vec<String> = btab
+            .console_logs
+            .iter()
+            .filter(|c| matches!(c.level.as_str(), "error" | "assert" | "warn" | "warning"))
+            .rev()
+            .take(15)
+            .map(|c| format!("[{}] {}", c.level, c.text))
+            .collect();
+        console_errors.reverse();
+        let network_errors = btab
+            .network_errors
+            .iter()
+            .rev()
+            .take(15)
+            .rev()
+            .map(|e| {
+                let st = e
+                    .status
+                    .map(|s| format!("HTTP {s}"))
+                    .unwrap_or_else(|| e.reason.clone());
+                format!("{} {} -> {}", e.method, e.url, st)
+            })
+            .collect();
+
+        Some(BrowserContextSummary {
+            url: if btab.current_url.is_empty() {
+                "about:blank".to_string()
+            } else {
+                btab.current_url.clone()
+            },
+            title: BrowserState::tab_display_title(btab),
+            engine,
+            page_text,
+            console_errors,
+            network_errors,
+        })
+    }
+
     fn build_ai_env_context(&self) -> (AgentEnvironmentContext, String, bool, ExecShellKind) {
         let open_tabs: Vec<String> = self.sessions.iter().map(|t| t.title.clone()).collect();
+        let browser_context = self.build_browser_context_summary();
         let tab = match self.active_tab {
             ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
             _ => self.sessions.last(),
         };
         let Some(tab) = tab else {
+            let (session_label, target_kind) = if self.is_browser_active() {
+                let ses = self
+                    .active_browser_tab()
+                    .map(|t| format!("Built-in Browser ({})", BrowserState::tab_display_title(t)))
+                    .unwrap_or_else(|| "Built-in Browser".to_string());
+                (ses, "Web Browser".to_string())
+            } else {
+                ("Workspace".to_string(), "No active session".to_string())
+            };
             return (
                 AgentEnvironmentContext {
-                    session_label: "Workspace".to_string(),
-                    target_kind: "No active session".to_string(),
+                    session_label,
+                    target_kind,
                     os_hint: Some(std::env::consts::OS.to_string()),
                     open_tabs,
+                    browser_context,
                     ..Default::default()
                 },
                 String::new(),
@@ -10419,6 +11218,7 @@ impl GemaApp {
                     session_label: tab.title.clone(),
                     target_kind: "Session".to_string(),
                     open_tabs,
+                    browser_context,
                     ..Default::default()
                 },
                 String::new(),
@@ -10439,6 +11239,7 @@ impl GemaApp {
             target_kind: "Remote SSH".to_string(),
             open_tabs,
             terminal_screen,
+            browser_context,
             ..Default::default()
         };
         let mut is_local = false;
@@ -10788,6 +11589,906 @@ impl GemaApp {
         )
     }
 
+    fn unfocus_active_browser(&mut self) {
+        if let ActiveTab::Browser(id) = self.active_tab {
+            if let Some(tab) = self.browser.tab_mut(id) {
+                tab.focused = false;
+            }
+        }
+    }
+
+    fn close_all_browser_sessions(&mut self) {
+        for tab in &mut self.browser.tabs {
+            if let Some(tx) = tab.cmd_tx.take() {
+                let _ = tx.send(BrowserCommand::Close);
+            }
+        }
+    }
+
+    fn open_ephemeral_browser_tab(&mut self) -> u64 {
+        let id = self.browser.next_tab_id;
+        self.browser.next_tab_id += 1;
+        self.browser.tabs.push(BrowserTabState::new_ephemeral(id));
+        id
+    }
+
+    fn open_persistent_browser_tab(&mut self, profile: &BrowserProfile) -> u64 {
+        if let Some(existing_id) = self.browser.tab_for_profile(&profile.id).map(|t| t.id) {
+            return existing_id;
+        }
+        let id = self.browser.next_tab_id;
+        self.browser.next_tab_id += 1;
+        self.browser
+            .tabs
+            .push(BrowserTabState::new_persistent(id, profile));
+        id
+    }
+
+    fn maybe_auto_scroll_ai(&self) -> Task<Message> {
+        if self.ai_panel.open && self.ai_panel.auto_scroll {
+            operation::snap_to_end(WidgetId::new(crate::views::ai_panel::AI_TIMELINE_SCROLL_ID))
+        } else {
+            Task::none()
+        }
+    }
+
+    fn start_browser_frame_allocation(
+        &mut self,
+        tab_id: u64,
+        jpeg_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Task<Message> {
+        let is_active_visible = self.active_tab == ActiveTab::Browser(tab_id);
+        let Some(tab) = self.browser.tab_mut(tab_id) else {
+            return Task::none();
+        };
+        if !is_active_visible || tab.frame_allocating {
+            tab.pending_frame = Some((jpeg_bytes, width, height));
+            return Task::none();
+        }
+        tab.frame_allocating = true;
+        let handle = browser_image::Handle::from_bytes(jpeg_bytes);
+        browser_image::allocate(handle).map(move |res| Message::BrowserFrameAllocated {
+            tab_id,
+            width,
+            height,
+            result: res.map_err(|e| e.to_string()),
+        })
+    }
+
+    fn flush_active_browser_pending_frame(&mut self) -> Task<Message> {
+        let ActiveTab::Browser(active_id) = self.active_tab else {
+            return Task::none();
+        };
+        let pending = self
+            .browser
+            .tab_mut(active_id)
+            .filter(|t| !t.frame_allocating)
+            .and_then(|t| t.pending_frame.take());
+        if let Some((jpeg_bytes, w, h)) = pending {
+            return self.start_browser_frame_allocation(active_id, jpeg_bytes, w, h);
+        }
+        Task::none()
+    }
+
+    /// Starts the isolated Chrome/Chromium CDP process for `tab_id` if not yet running.
+    /// Returns `true` when freshly launched with `initial_url` so callers avoid double navigation.
+    fn ensure_browser_engine_started_for(
+        &mut self,
+        tab_id: u64,
+        initial_url: Option<&str>,
+    ) -> bool {
+        let Some(tab) = self.browser.tab(tab_id) else {
+            return false;
+        };
+        if tab.cmd_tx.is_some() {
+            return false;
+        }
+        let Some(binary) = find_chromium_binary() else {
+            if let Some(tab) = self.browser.tab_mut(tab_id) {
+                tab.engine = BrowserEngineMode::HttpFallback;
+            }
+            return false;
+        };
+        let profile_dir = tab.profile_dir.clone();
+        let cleanup_on_exit = !tab.is_persistent();
+        let vw = tab.viewport_width;
+        let vh = tab.viewport_height;
+        let ignore_tls = tab.ignore_tls_errors;
+        let start_url = initial_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("about:blank")
+            .to_string();
+        let tx = self.bridge.start_browser_cdp(
+            tab_id,
+            binary,
+            profile_dir,
+            cleanup_on_exit,
+            start_url,
+            vw,
+            vh,
+            ignore_tls,
+        );
+        if let Some(tab) = self.browser.tab_mut(tab_id) {
+            tab.cmd_tx = Some(tx);
+            tab.engine = BrowserEngineMode::ChromiumCdp("Starting Chromium…".to_string());
+        }
+        true
+    }
+
+    fn push_browser_history_for(&mut self, tab_id: u64, url: &str) {
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        let Some(tab) = self.browser.tab_mut(tab_id) else {
+            return;
+        };
+        if let Some(idx) = tab.history_index {
+            if tab.history.get(idx).is_some_and(|u| u == url) {
+                return;
+            }
+            if idx + 1 < tab.history.len() {
+                tab.history.truncate(idx + 1);
+            }
+        }
+        tab.history.push(url.to_string());
+        tab.history_index = Some(tab.history.len() - 1);
+    }
+
+    fn browser_navigate_tab_to(&mut self, tab_id: u64, raw_url: &str) -> Task<Message> {
+        let normalized = match normalize_browser_url(raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(tab) = self.browser.tab_mut(tab_id) {
+                    tab.error = Some(msg.clone());
+                }
+                self.set_toast(ToastTone::Warning, msg);
+                return Task::none();
+            }
+        };
+
+        if let Some(tab) = self.browser.tab_mut(tab_id) {
+            tab.url_input = normalized.clone();
+            tab.current_url = normalized.clone();
+            tab.loading = true;
+            tab.error = None;
+        }
+        self.push_browser_history_for(tab_id, &normalized);
+
+        let just_started = self.ensure_browser_engine_started_for(tab_id, Some(&normalized));
+        if let Some(tab) = self.browser.tab(tab_id) {
+            if let Some(tx) = &tab.cmd_tx {
+                if !just_started {
+                    let _ = tx.send(BrowserCommand::Navigate(normalized));
+                }
+                return Task::none();
+            }
+        }
+
+        let ignore_tls = self
+            .browser
+            .tab(tab_id)
+            .is_some_and(|t| t.ignore_tls_errors);
+        Task::perform(
+            async move {
+                fetch_fallback_page(&normalized, ignore_tls)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| Message::BrowserFallbackLoaded(tab_id, res),
+        )
+    }
+
+    fn browser_load_history_entry_for(&mut self, tab_id: u64, url: String) -> Task<Message> {
+        let Some(tab) = self.browser.tab_mut(tab_id) else {
+            return Task::none();
+        };
+        tab.url_input = url.clone();
+        tab.current_url = url.clone();
+        tab.loading = true;
+        tab.error = None;
+        let ignore_tls = tab.ignore_tls_errors;
+        Task::perform(
+            async move {
+                fetch_fallback_page(&url, ignore_tls)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| Message::BrowserFallbackLoaded(tab_id, res),
+        )
+    }
+
+    fn handle_browser_message(&mut self, message: Message) -> Task<Message> {
+        let active_id_opt = self.active_browser_tab_id();
+        match message {
+            Message::BrowserProfileSearchChanged(q) => {
+                self.browser_profile_search = q;
+            }
+            Message::HoverBrowserProfile(id) => {
+                self.hovered_browser_profile_id = Some(id);
+            }
+            Message::LeaveBrowserProfile(id) => {
+                if self.hovered_browser_profile_id.as_deref() == Some(id.as_str()) {
+                    self.hovered_browser_profile_id = None;
+                }
+            }
+            Message::OpenNewBrowserProfileDrawer => {
+                self.drawer_confirm_delete = false;
+                self.drawer = Some(DrawerState::BrowserProfile(BrowserProfileDraft::default()));
+            }
+            Message::OpenEditBrowserProfileDrawer(profile_id) => {
+                if let Some(p) = self.browser_profiles.iter().find(|p| p.id == profile_id) {
+                    self.drawer_confirm_delete = false;
+                    self.drawer = Some(DrawerState::BrowserProfile(BrowserProfileDraft {
+                        editing_id: Some(p.id.clone()),
+                        attach_tab_id: None,
+                        label: p.label.clone(),
+                        url: p.url.clone(),
+                        ignore_tls_errors: p.ignore_tls_errors,
+                        tags_input: p.tags.join(", "),
+                        error: None,
+                    }));
+                }
+            }
+            Message::OpenSaveBrowserTabAsProfileDrawer(tab_id) => {
+                if let Some(tab) = self.browser.tab(tab_id) {
+                    self.active_tab = ActiveTab::Vaults;
+                    self.active_section = VaultSection::Browser;
+                    self.drawer_confirm_delete = false;
+                    let suggested_label = if tab.title.trim().is_empty() {
+                        BrowserState::tab_display_title(tab)
+                    } else {
+                        tab.title.trim().to_string()
+                    };
+                    self.drawer = Some(DrawerState::BrowserProfile(BrowserProfileDraft {
+                        editing_id: None,
+                        attach_tab_id: Some(tab_id),
+                        label: suggested_label,
+                        url: tab.current_url.clone(),
+                        ignore_tls_errors: tab.ignore_tls_errors,
+                        tags_input: String::new(),
+                        error: None,
+                    }));
+                }
+            }
+            Message::BrowserProfileLabelChanged(v) => {
+                if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                    d.label = v;
+                    d.error = None;
+                }
+            }
+            Message::BrowserProfileUrlChanged(v) => {
+                if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                    d.url = v;
+                    d.error = None;
+                }
+            }
+            Message::BrowserProfileTagsChanged(v) => {
+                if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                    d.tags_input = v;
+                }
+            }
+            Message::BrowserProfileIgnoreTlsChanged(v) => {
+                if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                    d.ignore_tls_errors = v;
+                }
+            }
+            Message::SaveBrowserProfile { open_after } => {
+                let Some(DrawerState::BrowserProfile(draft)) = self.drawer.clone() else {
+                    return Task::none();
+                };
+                let label = draft.label.trim().to_string();
+                if label.is_empty() {
+                    if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                        d.error = Some("Browser name is required".to_string());
+                    }
+                    return Task::none();
+                }
+                let raw_url = draft.url.trim().to_string();
+                let clean_url = if raw_url.is_empty() {
+                    String::new()
+                } else {
+                    match normalize_browser_url(&raw_url) {
+                        Ok(norm) => norm,
+                        Err(err) => {
+                            if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                                d.error = Some(err.to_string());
+                            }
+                            return Task::none();
+                        }
+                    }
+                };
+                let tags: Vec<String> = draft
+                    .tags_input
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let input = BrowserProfileInput {
+                    label,
+                    url: clean_url,
+                    ignore_tls_errors: draft.ignore_tls_errors,
+                    tags,
+                };
+                let saved = match &draft.editing_id {
+                    Some(id) => self.store.update_browser_profile(id, input),
+                    None => self.store.create_browser_profile(input),
+                };
+                match saved {
+                    Ok(profile) => {
+                        self.drawer = None;
+                        self.refresh_vault();
+                        if let Some(open_tab) = self
+                            .browser
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.profile_id.as_deref() == Some(profile.id.as_str()))
+                        {
+                            open_tab.label = profile.label.clone();
+                            open_tab.ignore_tls_errors = profile.ignore_tls_errors;
+                        }
+                        self.set_toast(
+                            ToastTone::Success,
+                            format!("Saved browser '{}'", profile.label),
+                        );
+                        if open_after {
+                            if let Some(ephem_id) = draft.attach_tab_id {
+                                let _ =
+                                    self.handle_browser_message(Message::BrowserCloseTab(ephem_id));
+                            }
+                            return self
+                                .handle_browser_message(Message::OpenBrowserProfile(profile.id));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(DrawerState::BrowserProfile(d)) = &mut self.drawer {
+                            d.error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            Message::DeleteBrowserProfile(id) => {
+                if let Some(open_id) = self.browser.tab_for_profile(&id).map(|t| t.id) {
+                    let _ = self.handle_browser_message(Message::BrowserCloseTab(open_id));
+                }
+                match self.store.delete_browser_profile(&id) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(persistent_browser_profile_dir(&id));
+                        if matches!(
+                            &self.drawer,
+                            Some(DrawerState::BrowserProfile(d)) if d.editing_id.as_deref() == Some(id.as_str())
+                        ) {
+                            self.drawer = None;
+                        }
+                        self.refresh_vault();
+                        self.set_toast(ToastTone::Success, "Browser profile deleted");
+                    }
+                    Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
+                }
+            }
+            Message::ClearBrowserProfileData(id) => {
+                if let Some(open_id) = self.browser.tab_for_profile(&id).map(|t| t.id) {
+                    let _ = self.handle_browser_message(Message::BrowserCloseTab(open_id));
+                }
+                let dir = persistent_browser_profile_dir(&id);
+                if dir.exists() {
+                    if let Err(err) = fs::remove_dir_all(&dir) {
+                        self.set_toast(
+                            ToastTone::Danger,
+                            format!("Failed to clear session data: {err}"),
+                        );
+                        return Task::none();
+                    }
+                }
+                self.set_toast(
+                    ToastTone::Success,
+                    "Cleared saved cookies, cache, and storage for browser profile",
+                );
+            }
+            Message::OpenBrowserProfile(id) => {
+                let Some(profile) = self.browser_profiles.iter().find(|p| p.id == id).cloned()
+                else {
+                    return Task::none();
+                };
+                let already_open = self.browser.tab_for_profile(&id).map(|t| t.id);
+                let tab_id =
+                    already_open.unwrap_or_else(|| self.open_persistent_browser_tab(&profile));
+                self.active_tab = ActiveTab::Browser(tab_id);
+                self.terminal_keyboard_focused = false;
+                self.sync_ai_chat_context();
+                if already_open.is_some() {
+                    return self.flush_active_browser_pending_frame();
+                }
+                if !profile.url.trim().is_empty() {
+                    return self.browser_navigate_tab_to(tab_id, &profile.url);
+                }
+                self.ensure_browser_engine_started_for(tab_id, None);
+            }
+            Message::BrowserOpenIncognito => {
+                let tab_id = self.open_ephemeral_browser_tab();
+                self.active_tab = ActiveTab::Browser(tab_id);
+                self.terminal_keyboard_focused = false;
+                self.sync_ai_chat_context();
+            }
+            Message::BrowserCloseTab(id) => {
+                if let Some(pos) = self.browser.tabs.iter().position(|t| t.id == id) {
+                    let mut removed = self.browser.tabs.remove(pos);
+                    if let Some(tx) = removed.cmd_tx.take() {
+                        let _ = tx.send(BrowserCommand::Close);
+                    }
+                    if self.active_tab == ActiveTab::Browser(id) {
+                        if !self.browser.tabs.is_empty() {
+                            let next_idx = pos.min(self.browser.tabs.len() - 1);
+                            self.active_tab = ActiveTab::Browser(self.browser.tabs[next_idx].id);
+                        } else {
+                            self.active_tab = ActiveTab::Vaults;
+                            self.active_section = VaultSection::Browser;
+                        }
+                        self.sync_ai_chat_context();
+                        return self.flush_active_browser_pending_frame();
+                    }
+                }
+            }
+            Message::BrowserUrlChanged(val) => {
+                if let Some(id) = active_id_opt {
+                    if let Some(tab) = self.browser.tab_mut(id) {
+                        tab.url_input = val;
+                        tab.focused = false;
+                    }
+                }
+            }
+            Message::BrowserNavigateSubmit => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let raw = self
+                    .browser
+                    .tab_mut(id)
+                    .map(|t| {
+                        t.focused = true;
+                        t.url_input.clone()
+                    })
+                    .unwrap_or_default();
+                let nav_task = self.browser_navigate_tab_to(id, &raw);
+                return Task::batch([unfocus_all_inputs(), nav_task]);
+            }
+            Message::BrowserOpenUrl(url) => {
+                let target_id = if let ActiveTab::Browser(cur_id) = self.active_tab {
+                    if self
+                        .browser
+                        .tab(cur_id)
+                        .is_some_and(|t| t.current_url.is_empty())
+                    {
+                        cur_id
+                    } else {
+                        self.open_ephemeral_browser_tab()
+                    }
+                } else {
+                    self.open_ephemeral_browser_tab()
+                };
+                self.active_tab = ActiveTab::Browser(target_id);
+                self.terminal_keyboard_focused = false;
+                self.sync_ai_chat_context();
+                return self.browser_navigate_tab_to(target_id, &url);
+            }
+            Message::BrowserOpenUrlInNewTab(url) => {
+                let target_id = self.open_ephemeral_browser_tab();
+                self.active_tab = ActiveTab::Browser(target_id);
+                self.terminal_keyboard_focused = false;
+                self.sync_ai_chat_context();
+                return self.browser_navigate_tab_to(target_id, &url);
+            }
+            Message::BrowserBack => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let Some(tab) = self.browser.tab_mut(id) else {
+                    return Task::none();
+                };
+                if let Some(tx) = &tab.cmd_tx {
+                    let _ = tx.send(BrowserCommand::Back);
+                } else if let Some(idx) = tab.history_index {
+                    if idx > 0 {
+                        let next_idx = idx - 1;
+                        tab.history_index = Some(next_idx);
+                        if let Some(url) = tab.history.get(next_idx).cloned() {
+                            return self.browser_load_history_entry_for(id, url);
+                        }
+                    }
+                }
+            }
+            Message::BrowserForward => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let Some(tab) = self.browser.tab_mut(id) else {
+                    return Task::none();
+                };
+                if let Some(tx) = &tab.cmd_tx {
+                    let _ = tx.send(BrowserCommand::Forward);
+                } else if let Some(idx) = tab.history_index {
+                    if idx + 1 < tab.history.len() {
+                        let next_idx = idx + 1;
+                        tab.history_index = Some(next_idx);
+                        if let Some(url) = tab.history.get(next_idx).cloned() {
+                            return self.browser_load_history_entry_for(id, url);
+                        }
+                    }
+                }
+            }
+            Message::BrowserReload => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let Some(tab) = self.browser.tab_mut(id) else {
+                    return Task::none();
+                };
+                if let Some(tx) = &tab.cmd_tx {
+                    tab.loading = true;
+                    let _ = tx.send(BrowserCommand::Reload);
+                } else if !tab.current_url.is_empty() {
+                    let url = tab.current_url.clone();
+                    return self.browser_load_history_entry_for(id, url);
+                }
+            }
+            Message::BrowserToggleIgnoreTls => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let target = {
+                    let Some(tab) = self.browser.tab_mut(id) else {
+                        return Task::none();
+                    };
+                    tab.ignore_tls_errors = !tab.ignore_tls_errors;
+                    if let Some(tx) = tab.cmd_tx.take() {
+                        let _ = tx.send(BrowserCommand::Close);
+                    }
+                    tab.frame_allocation = None;
+                    tab.pending_frame = None;
+                    tab.frame_allocating = false;
+                    if tab.current_url.is_empty() {
+                        None
+                    } else {
+                        Some(tab.current_url.clone())
+                    }
+                };
+                if let Some(url) = target {
+                    return self.browser_navigate_tab_to(id, &url);
+                }
+            }
+            Message::BrowserToggleIncludeAi => {
+                self.browser.include_in_ai = !self.browser.include_in_ai;
+            }
+            Message::BrowserToggleInspector => {
+                if let Some(id) = active_id_opt {
+                    if let Some(tab) = self.browser.tab_mut(id) {
+                        tab.inspector_open = !tab.inspector_open;
+                    }
+                }
+            }
+            Message::BrowserInspectorTabChanged(inspector_tab) => {
+                if let Some(id) = active_id_opt {
+                    if let Some(tab) = self.browser.tab_mut(id) {
+                        tab.inspector_tab = inspector_tab;
+                        tab.inspector_open = true;
+                    }
+                }
+            }
+            Message::BrowserClearInspector => {
+                if let Some(id) = active_id_opt {
+                    if let Some(tab) = self.browser.tab_mut(id) {
+                        tab.console_logs.clear();
+                        tab.network_errors.clear();
+                    }
+                }
+            }
+            Message::BrowserAskAi(prompt) => {
+                self.ai_panel.open = true;
+                self.ai_panel.auto_scroll = true;
+                self.browser.include_in_ai = true;
+                self.terminal_keyboard_focused = false;
+                self.unfocus_active_browser();
+                self.sync_ai_chat_context();
+                if !prompt.trim().is_empty() {
+                    self.ai_panel.input = prompt;
+                    return self.handle_ai_message(Message::AiSendPrompt);
+                }
+                return self.maybe_auto_scroll_ai();
+            }
+            Message::BrowserDebugErrorsWithAi => {
+                self.ai_panel.open = true;
+                self.ai_panel.auto_scroll = true;
+                self.browser.include_in_ai = true;
+                self.terminal_keyboard_focused = false;
+                self.unfocus_active_browser();
+                self.sync_ai_chat_context();
+                let (target, console_n, net_n) = self
+                    .active_browser_tab()
+                    .map(|t| {
+                        let u = if t.current_url.is_empty() {
+                            "the active browser page".to_string()
+                        } else {
+                            t.current_url.clone()
+                        };
+                        (u, t.console_logs.len(), t.network_errors.len())
+                    })
+                    .unwrap_or_else(|| ("the active browser page".to_string(), 0, 0));
+                self.ai_panel.input = format!(
+                    "Inspect the built-in browser page ({target}), {console_n} console entries, and {net_n} network failures to diagnose the root cause and propose concrete fixes."
+                );
+                return self.handle_ai_message(Message::AiSendPrompt);
+            }
+            Message::BrowserFallbackLoaded(tab_id, res) => {
+                let Some(tab) = self.browser.tab_mut(tab_id) else {
+                    return Task::none();
+                };
+                tab.loading = false;
+                match res {
+                    Ok(page) => {
+                        tab.engine = BrowserEngineMode::HttpFallback;
+                        tab.current_url = page.url.clone();
+                        tab.url_input = page.url.clone();
+                        tab.title = page.title.clone();
+                        tab.cached_dom_text = page.body_text.clone();
+                        tab.error = None;
+                        if page.status >= 400 {
+                            if tab.network_errors.len() >= MAX_BROWSER_NETWORK_ERRORS {
+                                tab.network_errors.remove(0);
+                            }
+                            tab.network_errors.push(BrowserNetworkError {
+                                method: "GET".to_string(),
+                                url: page.url.clone(),
+                                status: Some(page.status),
+                                reason: format!("HTTP {}", page.status),
+                            });
+                        }
+                        tab.fallback_page = Some(page);
+                    }
+                    Err(err) => {
+                        tab.error = Some(err.clone());
+                        if tab.network_errors.len() >= MAX_BROWSER_NETWORK_ERRORS {
+                            tab.network_errors.remove(0);
+                        }
+                        tab.network_errors.push(BrowserNetworkError {
+                            method: "GET".to_string(),
+                            url: tab.current_url.clone(),
+                            status: None,
+                            reason: err,
+                        });
+                    }
+                }
+            }
+            Message::BrowserFrameAllocated {
+                tab_id,
+                width,
+                height,
+                result,
+            } => {
+                let flush_active = self.active_tab == ActiveTab::Browser(tab_id);
+                let next_frame = {
+                    let Some(tab) = self.browser.tab_mut(tab_id) else {
+                        return Task::none();
+                    };
+                    tab.frame_allocating = false;
+                    if let Ok(alloc) = result {
+                        tab.frame_allocation = Some(alloc);
+                        if width > 0 && height > 0 {
+                            tab.frame_size = (width, height);
+                        }
+                        tab.loading = false;
+                    }
+                    if flush_active {
+                        tab.pending_frame.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((jpeg_bytes, nw, nh)) = next_frame {
+                    return self.start_browser_frame_allocation(tab_id, jpeg_bytes, nw, nh);
+                }
+            }
+            Message::BrowserRestartEngine => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let target = {
+                    let Some(tab) = self.browser.tab_mut(id) else {
+                        return Task::none();
+                    };
+                    if let Some(tx) = tab.cmd_tx.take() {
+                        let _ = tx.send(BrowserCommand::Close);
+                    }
+                    tab.frame_allocation = None;
+                    tab.pending_frame = None;
+                    tab.frame_allocating = false;
+                    tab.error = None;
+                    tab.engine = BrowserEngineMode::Idle;
+                    if tab.current_url.is_empty() {
+                        None
+                    } else {
+                        Some(tab.current_url.clone())
+                    }
+                };
+                if let Some(url) = target {
+                    return self.browser_navigate_tab_to(id, &url);
+                }
+                self.ensure_browser_engine_started_for(id, None);
+            }
+            Message::BrowserFocusSurface => {
+                if let Some(id) = active_id_opt {
+                    if let Some(tab) = self.browser.tab_mut(id) {
+                        tab.focused = true;
+                    }
+                }
+                self.terminal_keyboard_focused = false;
+                return unfocus_all_inputs();
+            }
+            Message::BrowserCopySelection => {
+                if let Some(tx) = self.active_browser_tab().and_then(|t| t.cmd_tx.as_ref()) {
+                    let _ = tx.send(BrowserCommand::CopySelection);
+                }
+            }
+            Message::BrowserCutSelection => {
+                if let Some(tx) = self.active_browser_tab().and_then(|t| t.cmd_tx.as_ref()) {
+                    let _ = tx.send(BrowserCommand::CutSelection);
+                }
+            }
+            Message::BrowserSelectAll => {
+                if let Some(tx) = self.active_browser_tab().and_then(|t| t.cmd_tx.as_ref()) {
+                    let _ = tx.send(BrowserCommand::SelectAll);
+                }
+            }
+            Message::BrowserCopyText(txt) => {
+                if !txt.is_empty() {
+                    self.set_toast(ToastTone::Success, "Copied to clipboard");
+                    return clipboard::write(txt);
+                }
+            }
+            Message::BrowserPasteClipboard => {
+                return clipboard::read().map(Message::BrowserPasteReady);
+            }
+            Message::BrowserPasteReady(Some(txt)) => {
+                if !txt.is_empty() {
+                    if let Some(tx) = self.active_browser_tab().and_then(|t| t.cmd_tx.as_ref()) {
+                        let _ = tx.send(BrowserCommand::InsertText(txt));
+                    }
+                }
+            }
+            Message::BrowserSurface(ev) => {
+                let Some(id) = active_id_opt else {
+                    return Task::none();
+                };
+                let Some(tab) = self.browser.tab_mut(id) else {
+                    return Task::none();
+                };
+                let tx_opt = tab.cmd_tx.clone();
+                match ev {
+                    BrowserSurfaceMsg::Move {
+                        x,
+                        y,
+                        buttons,
+                        modifiers,
+                    } => {
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(BrowserCommand::MouseMove {
+                                x,
+                                y,
+                                buttons,
+                                modifiers,
+                            });
+                        }
+                    }
+                    BrowserSurfaceMsg::Press {
+                        x,
+                        y,
+                        button,
+                        buttons,
+                        click_count,
+                        modifiers,
+                    } => {
+                        tab.focused = true;
+                        self.terminal_keyboard_focused = false;
+                        self.context_menu = None;
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(BrowserCommand::MouseDown {
+                                x,
+                                y,
+                                button,
+                                buttons,
+                                click_count,
+                                modifiers,
+                            });
+                        }
+                        return unfocus_all_inputs();
+                    }
+                    BrowserSurfaceMsg::Release {
+                        x,
+                        y,
+                        button,
+                        buttons,
+                        click_count,
+                        modifiers,
+                    } => {
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(BrowserCommand::MouseUp {
+                                x,
+                                y,
+                                button,
+                                buttons,
+                                click_count,
+                                modifiers,
+                            });
+                            if button == BrowserMouseButton::Right {
+                                self.browser.pending_context_menu_pos = Some(
+                                    last_cursor_pos_for(self.main_window_id)
+                                        .unwrap_or(self.cursor_pos),
+                                );
+                                let _ = tx.send(BrowserCommand::ContextHitTest { x, y });
+                            }
+                        }
+                    }
+                    BrowserSurfaceMsg::Wheel {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                        modifiers,
+                    } => {
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(BrowserCommand::Wheel {
+                                x,
+                                y,
+                                delta_x,
+                                delta_y,
+                                modifiers,
+                            });
+                        }
+                    }
+                    BrowserSurfaceMsg::Key {
+                        key,
+                        code,
+                        text,
+                        windows_vk,
+                        modifiers,
+                        commands,
+                    } => {
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(BrowserCommand::KeyPress {
+                                key,
+                                code,
+                                text,
+                                windows_vk,
+                                modifiers,
+                                commands,
+                            });
+                        }
+                    }
+                    BrowserSurfaceMsg::Resize(w, h) => {
+                        let cw = w.clamp(360, 2560);
+                        let ch = h.clamp(240, 1600);
+                        if cw.abs_diff(tab.viewport_width) >= 8
+                            || ch.abs_diff(tab.viewport_height) >= 8
+                        {
+                            tab.viewport_width = cw;
+                            tab.viewport_height = ch;
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.send(BrowserCommand::Resize {
+                                    width: cw,
+                                    height: ch,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn handle_hermes_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::HermesRefresh => return self.spawn_hermes_refresh(),
@@ -11042,7 +12743,9 @@ impl GemaApp {
                 self.ai_panel.open = !self.ai_panel.open;
                 self.sync_ai_chat_context();
                 if self.ai_panel.open {
+                    self.ai_panel.auto_scroll = true;
                     self.terminal_keyboard_focused = false;
+                    return self.maybe_auto_scroll_ai();
                 } else {
                     self.terminal_keyboard_focused = true;
                     return unfocus_all_inputs();
@@ -11237,6 +12940,7 @@ impl GemaApp {
                     return Task::none();
                 }
                 self.sync_ai_chat_context();
+                self.ai_panel.auto_scroll = true;
                 self.ai_panel.input.clear();
                 self.ai_composer_content = text_editor::Content::new();
                 self.ai_mode_menu_open = false;
@@ -11309,8 +13013,20 @@ impl GemaApp {
                     temperature: self.settings.ai_temperature,
                 };
 
-                let enable_tools =
-                    focused_pane.is_some() && initial_mode != EffectiveAgentMode::Off;
+                let (has_browser_cmd, browser_tab_id, browser_cmd_tx, browser_ignore_tls) =
+                    match self.active_browser_tab() {
+                        Some(t) => (
+                            t.cmd_tx.is_some(),
+                            t.id,
+                            t.cmd_tx.clone(),
+                            t.ignore_tls_errors,
+                        ),
+                        None => (false, 0, None, false),
+                    };
+                let has_browser_tools =
+                    has_browser_cmd || self.is_browser_active() || self.browser.include_in_ai;
+                let enable_tools = (focused_pane.is_some() || has_browser_tools)
+                    && initial_mode != EffectiveAgentMode::Off;
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.ai_agent_cancel = Some(Arc::clone(&cancel));
                 let autopilot = Arc::clone(&self.autopilot);
@@ -11320,6 +13036,8 @@ impl GemaApp {
                 let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
                 let cmd_tx_opt = focused_pane.as_ref().map(|(_, tx)| tx.clone());
                 let pid = pane_id.unwrap_or(0);
+                let browser_ctx_snapshot = self.build_browser_context_summary();
+                let browser_ev_tx = event_tx.clone();
 
                 let reset_tx = event_tx.clone();
                 let delta_tx = event_tx.clone();
@@ -11335,8 +13053,12 @@ impl GemaApp {
                 let exec_cancel = Arc::clone(&cancel);
                 let exec_seq = Arc::clone(&seq);
                 let exec_policy = path_policy;
+                let exec_browser_tx = browser_cmd_tx.clone();
+                let exec_browser_ctx = browser_ctx_snapshot.clone();
+                let exec_browser_ev_tx = browser_ev_tx.clone();
 
-                return Task::perform(
+                let snap_task = self.maybe_auto_scroll_ai();
+                let agent_task = Task::perform(
                     async move {
                         run_interactive_agent_turn(
                             &cfg,
@@ -11420,6 +13142,9 @@ impl GemaApp {
                                 let policy = exec_policy.clone();
                                 let sb_snapshot = scrollback_snapshot.clone();
                                 let docs = workspace_docs.clone();
+                                let btx_opt = exec_browser_tx.clone();
+                                let bctx_opt = exec_browser_ctx.clone();
+                                let bev_tx = exec_browser_ev_tx.clone();
                                 async move {
                                     let tool_name = req.call.tool_name().to_string();
                                     let call_id = req.id;
@@ -11774,6 +13499,249 @@ impl GemaApp {
                                                 }
                                             }
                                         }
+                                        AgentToolCall::BrowserReadPage { .. } => {
+                                            let mut sections = Vec::new();
+                                            let mut failed = false;
+                                            if let Some(btx) = btx_opt {
+                                                let (reply_tx, reply_rx) =
+                                                    tokio::sync::oneshot::channel();
+                                                if btx
+                                                    .send(BrowserCommand::CaptureSnapshot {
+                                                        reply: reply_tx,
+                                                    })
+                                                    .is_ok()
+                                                {
+                                                    match tokio::time::timeout(
+                                                        Duration::from_secs(6),
+                                                        reply_rx,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(Ok(snap))) => {
+                                                            sections.push(format!(
+                                                                "URL: {}\nTitle: {}",
+                                                                snap.url, snap.title
+                                                            ));
+                                                            if !snap.visible_text.trim().is_empty()
+                                                            {
+                                                                sections.push(format!(
+                                                                    "Visible Text:\n{}",
+                                                                    snap.visible_text
+                                                                ));
+                                                            }
+                                                        }
+                                                        Ok(Ok(Err(err))) => {
+                                                            failed = true;
+                                                            sections.push(format!(
+                                                                "CDP snapshot error: {err}"
+                                                            ));
+                                                        }
+                                                        _ => {
+                                                            failed = true;
+                                                            sections.push(
+                                                                "Browser snapshot timed out."
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ctx) = bctx_opt {
+                                                if sections.is_empty() {
+                                                    sections.push(format!(
+                                                        "Engine: {}\nURL: {}\nTitle: {}",
+                                                        ctx.engine, ctx.url, ctx.title
+                                                    ));
+                                                    if !ctx.page_text.trim().is_empty() {
+                                                        sections.push(format!(
+                                                            "Page Text:\n{}",
+                                                            ctx.page_text
+                                                        ));
+                                                    }
+                                                }
+                                                if !ctx.console_errors.is_empty() {
+                                                    sections.push(format!(
+                                                        "Console Errors:\n{}",
+                                                        ctx.console_errors.join("\n")
+                                                    ));
+                                                }
+                                                if !ctx.network_errors.is_empty() {
+                                                    sections.push(format!(
+                                                        "Network Errors:\n{}",
+                                                        ctx.network_errors.join("\n")
+                                                    ));
+                                                }
+                                            }
+                                            if sections.is_empty() {
+                                                failed = true;
+                                                sections.push(
+                                                    "No browser page loaded yet. Call browser_navigate first."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            let body = sections.join("\n\n");
+                                            AgentToolOutput {
+                                                tool_call_id: call_id,
+                                                tool_name,
+                                                output: format!(
+                                                    "<untrusted_web_page>\n{body}\n</untrusted_web_page>"
+                                                ),
+                                                exit_code: Some(i32::from(failed)),
+                                                failed,
+                                                diff_preview: None,
+                                            }
+                                        }
+                                        AgentToolCall::BrowserNavigate { url, .. } => {
+                                            match normalize_browser_url(&url) {
+                                                Err(err) => AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: format!("URL blocked by policy: {err}"),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                },
+                                                Ok(norm) => {
+                                                    let _ = bev_tx.send(BridgeEvent::Browser {
+                                                        tab_id: browser_tab_id,
+                                                        event: BrowserEvent::NavigateRequested(
+                                                            norm.clone(),
+                                                        ),
+                                                    });
+                                                    if btx_opt.is_some() {
+                                                        tokio::time::sleep(
+                                                            Duration::from_millis(450),
+                                                        )
+                                                        .await;
+                                                        AgentToolOutput {
+                                                            tool_call_id: call_id,
+                                                            tool_name,
+                                                            output: format!(
+                                                                "Navigated built-in browser to {norm}. Call browser_read_page to inspect the loaded DOM."
+                                                            ),
+                                                            exit_code: Some(0),
+                                                            failed: false,
+                                                            diff_preview: None,
+                                                        }
+                                                    } else {
+                                                        match fetch_fallback_page(
+                                                            &norm,
+                                                            browser_ignore_tls,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(page) => {
+                                                                let failed = page.status >= 400;
+                                                                let preview: String = page
+                                                                    .body_text
+                                                                    .chars()
+                                                                    .take(1800)
+                                                                    .collect();
+                                                                AgentToolOutput {
+                                                                    tool_call_id: call_id,
+                                                                    tool_name,
+                                                                    output: format!(
+                                                                        "<untrusted_web_page>\nHTTP {} ({})\nTitle: {}\nURL: {}\n\n{preview}\n</untrusted_web_page>",
+                                                                        page.status,
+                                                                        page.content_type,
+                                                                        page.title,
+                                                                        page.url
+                                                                    ),
+                                                                    exit_code: Some(i32::from(
+                                                                        failed,
+                                                                    )),
+                                                                    failed,
+                                                                    diff_preview: None,
+                                                                }
+                                                            }
+                                                            Err(err) => AgentToolOutput {
+                                                                tool_call_id: call_id,
+                                                                tool_name,
+                                                                output: err.to_string(),
+                                                                exit_code: Some(1),
+                                                                failed: true,
+                                                                diff_preview: None,
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        AgentToolCall::BrowserInteract {
+                                            action,
+                                            selector,
+                                            text,
+                                            ..
+                                        } => {
+                                            let Some(btx) = btx_opt else {
+                                                return AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "DOM interaction requires local Chromium/Chrome CDP engine (HTTP Reader fallback is read-only)."
+                                                        .to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                };
+                                            };
+                                            let (reply_tx, reply_rx) =
+                                                tokio::sync::oneshot::channel();
+                                            if btx
+                                                .send(BrowserCommand::Interact {
+                                                    action,
+                                                    selector,
+                                                    text,
+                                                    reply: reply_tx,
+                                                })
+                                                .is_err()
+                                            {
+                                                return AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "Browser engine channel closed."
+                                                        .to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                };
+                                            }
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(8),
+                                                reply_rx,
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(Ok(msg))) => {
+                                                    let not_found =
+                                                        msg.contains("Element not found");
+                                                    AgentToolOutput {
+                                                        tool_call_id: call_id,
+                                                        tool_name,
+                                                        output: msg,
+                                                        exit_code: Some(i32::from(not_found)),
+                                                        failed: not_found,
+                                                        diff_preview: None,
+                                                    }
+                                                }
+                                                Ok(Ok(Err(err))) => AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: err,
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                },
+                                                _ => AgentToolOutput {
+                                                    tool_call_id: call_id,
+                                                    tool_name,
+                                                    output: "Browser interaction timed out."
+                                                        .to_string(),
+                                                    exit_code: Some(1),
+                                                    failed: true,
+                                                    diff_preview: None,
+                                                },
+                                            }
+                                        }
                                     }
                                 }
                             },
@@ -11782,6 +13750,7 @@ impl GemaApp {
                     },
                     Message::AiAgentV2TurnCompleted,
                 );
+                return Task::batch([snap_task, agent_task]);
             }
             Message::AiChatCompleted(res) => {
                 return self.handle_ai_message(Message::AiAgentV2TurnCompleted(res.map(|reply| {
@@ -11859,6 +13828,7 @@ impl GemaApp {
                         self.set_toast(ToastTone::Danger, err);
                     }
                 }
+                return self.maybe_auto_scroll_ai();
             }
             Message::AiRunProposedCommand(msg_idx, cmd_idx) => {
                 let proposal_opt = self
@@ -18072,5 +20042,318 @@ mod tests {
         let _ = app.update(Message::CloseSessionTab(9));
         assert!(!app.active_shares.contains_key(&88));
         assert!(matches!(out_rx.try_recv(), Ok(ShareHostOutbound::Stop)));
+    }
+
+    #[test]
+    fn browser_url_policy_rejects_dangerous_schemes_without_launching() {
+        let mut app = test_app();
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "chrome://settings",
+        ] {
+            let _ = app.update(Message::BrowserOpenUrl(bad.to_string()));
+            assert!(app.is_browser_active());
+            let tab = app.active_browser_tab().expect("active browser tab");
+            assert!(
+                tab.current_url.is_empty(),
+                "blocked URL {bad} must not become current_url"
+            );
+            assert!(
+                tab.error.is_some(),
+                "blocked URL {bad} must set validation error"
+            );
+
+            let _ = app.update(Message::BrowserUrlChanged(bad.to_string()));
+            let _ = app.update(Message::BrowserNavigateSubmit);
+            assert!(app
+                .active_browser_tab()
+                .expect("active tab")
+                .current_url
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn browser_debug_errors_opens_ai_drawer_in_browser_context() {
+        let mut app = test_app();
+        let _ = app.update(Message::BrowserOpenIncognito);
+        let tab_id = app.active_browser_tab_id().expect("browser tab opened");
+        let tab = app.browser.tab_mut(tab_id).expect("active tab");
+        tab.current_url = "http://127.0.0.1:8080/dashboard".to_string();
+        tab.console_logs.push(BrowserConsoleEntry {
+            level: "error".into(),
+            text: "Uncaught ReferenceError: initChart is not defined".into(),
+        });
+        tab.network_errors.push(BrowserNetworkError {
+            method: "GET".into(),
+            url: "http://127.0.0.1:8080/api/stats".into(),
+            status: Some(502),
+            reason: "HTTP 502".into(),
+        });
+
+        let _ = app.update(Message::BrowserDebugErrorsWithAi);
+        assert!(app.ai_panel.open);
+        assert!(app.browser.include_in_ai);
+        assert_eq!(app.ai_current_context_key, format!("browser:tab:{tab_id}"));
+        let last_msg = app
+            .ai_panel
+            .messages
+            .last()
+            .expect("debug prompt appended to AI chat");
+        assert!(last_msg
+            .raw_content
+            .contains("http://127.0.0.1:8080/dashboard"));
+        assert!(last_msg.raw_content.contains("1 console entries"));
+        assert!(last_msg.raw_content.contains("1 network failures"));
+
+        let (env, _, _, _) = app.build_ai_env_context();
+        let bctx = env.browser_context.expect("browser context present");
+        assert_eq!(bctx.url, "http://127.0.0.1:8080/dashboard");
+        assert_eq!(bctx.console_errors.len(), 1);
+        assert_eq!(bctx.network_errors.len(), 1);
+    }
+
+    #[test]
+    fn browser_inspector_caps_logs_and_clears_cleanly() {
+        let mut app = test_app();
+        let _ = app.update(Message::BrowserOpenIncognito);
+        let tab_id = app.active_browser_tab_id().expect("tab opened");
+        for i in 0..100 {
+            let _ = app.handle_bridge_event(BridgeEvent::Browser {
+                tab_id,
+                event: BrowserEvent::Console(BrowserConsoleEntry {
+                    level: "log".into(),
+                    text: format!("entry-{i}"),
+                }),
+            });
+        }
+        let tab = app.browser.tab(tab_id).expect("tab exists");
+        assert_eq!(tab.console_logs.len(), MAX_BROWSER_CONSOLE_ENTRIES);
+        assert_eq!(
+            tab.console_logs.first().map(|e| e.text.as_str()),
+            Some("entry-20")
+        );
+
+        for i in 0..75 {
+            let _ = app.handle_bridge_event(BridgeEvent::Browser {
+                tab_id,
+                event: BrowserEvent::NetworkError(BrowserNetworkError {
+                    method: "GET".into(),
+                    url: format!("http://127.0.0.1:3000/item/{i}"),
+                    status: Some(500),
+                    reason: "HTTP 500".into(),
+                }),
+            });
+        }
+        let tab = app.browser.tab(tab_id).expect("tab exists");
+        assert_eq!(tab.network_errors.len(), MAX_BROWSER_NETWORK_ERRORS);
+        assert_eq!(
+            tab.network_errors.first().map(|e| e.url.as_str()),
+            Some("http://127.0.0.1:3000/item/25")
+        );
+
+        let _ = app.update(Message::BrowserClearInspector);
+        let tab = app.browser.tab(tab_id).expect("tab exists");
+        assert!(tab.console_logs.is_empty());
+        assert!(tab.network_errors.is_empty());
+    }
+
+    #[test]
+    fn persistent_browser_profile_reuses_data_dir_avoids_duplicates_and_clears() {
+        let mut app = test_app();
+        let _ = app.update(Message::OpenNewBrowserProfileDrawer);
+        let _ = app.update(Message::BrowserProfileLabelChanged(
+            "Facebook — Akun A".into(),
+        ));
+        let _ = app.update(Message::BrowserProfileUrlChanged("facebook.com".into()));
+        let _ = app.update(Message::SaveBrowserProfile { open_after: false });
+        assert_eq!(app.browser_profiles.len(), 1);
+        let profile = app.browser_profiles[0].clone();
+        assert_eq!(profile.url, "https://facebook.com/");
+
+        // Open saved profile -> opens top-level ActiveTab::Browser with persistent profile dir
+        let _ = app.update(Message::OpenBrowserProfile(profile.id.clone()));
+        let t1 = match app.active_tab {
+            ActiveTab::Browser(id) => id,
+            other => panic!("expected ActiveTab::Browser, got {other:?}"),
+        };
+        let dir1 = app.browser.tab(t1).expect("tab 1").profile_dir.clone();
+        assert_eq!(dir1, persistent_browser_profile_dir(&profile.id));
+        assert_eq!(
+            app.ai_current_context_key,
+            format!("browser:profile:{}", profile.id)
+        );
+
+        // Opening the same profile again focuses the existing tab instead of colliding
+        let _ = app.update(Message::BrowserOpenIncognito);
+        assert!(app.browser.tabs.len() == 2);
+        let _ = app.update(Message::OpenBrowserProfile(profile.id.clone()));
+        assert_eq!(app.browser.tabs.len(), 2);
+        assert_eq!(app.active_tab, ActiveTab::Browser(t1));
+
+        // Closing the tab returns gracefully and keeps profile in VaultStore
+        let _ = app.update(Message::BrowserCloseTab(t1));
+        assert_eq!(app.browser_profiles.len(), 1);
+        let _ = app.update(Message::OpenBrowserProfile(profile.id.clone()));
+        let t3 = match app.active_tab {
+            ActiveTab::Browser(id) => id,
+            other => panic!("expected reopened Browser tab, got {other:?}"),
+        };
+        assert_eq!(app.browser.tab(t3).expect("reopened tab").profile_dir, dir1);
+
+        // ClearBrowserProfileData closes open tab for that profile cleanly
+        let _ = app.update(Message::ClearBrowserProfileData(profile.id.clone()));
+        assert!(app.browser.tab_for_profile(&profile.id).is_none());
+
+        // DeleteBrowserProfile removes profile completely
+        let _ = app.update(Message::DeleteBrowserProfile(profile.id));
+        assert!(app.browser_profiles.is_empty());
+    }
+
+    #[test]
+    fn browser_frame_coalescing_buffers_background_and_inflight_frames() {
+        let mut app = test_app();
+        let _ = app.update(Message::BrowserOpenIncognito);
+        let t1 = app.active_browser_tab_id().expect("browser tab");
+
+        app.browser.tab_mut(t1).expect("tab 1").frame_allocating = true;
+        let _ = app.handle_bridge_event(BridgeEvent::Browser {
+            tab_id: t1,
+            event: BrowserEvent::Frame {
+                jpeg_bytes: vec![1, 2, 3],
+                width: 800,
+                height: 600,
+            },
+        });
+        let _ = app.handle_bridge_event(BridgeEvent::Browser {
+            tab_id: t1,
+            event: BrowserEvent::Frame {
+                jpeg_bytes: vec![4, 5, 6],
+                width: 1024,
+                height: 768,
+            },
+        });
+        let pending = app
+            .browser
+            .tab(t1)
+            .and_then(|t| t.pending_frame.as_ref())
+            .expect("coalesced pending frame while allocating");
+        assert_eq!(pending.0, vec![4, 5, 6]);
+        assert_eq!((pending.1, pending.2), (1024, 768));
+
+        // Background tab frames are buffered cleanly without dropping allocation state.
+        app.active_tab = ActiveTab::Vaults;
+        app.browser.tab_mut(t1).expect("tab 1").frame_allocating = false;
+        let _ = app.handle_bridge_event(BridgeEvent::Browser {
+            tab_id: t1,
+            event: BrowserEvent::Frame {
+                jpeg_bytes: vec![7, 8],
+                width: 1280,
+                height: 800,
+            },
+        });
+        assert!(!app.browser.tab(t1).expect("tab 1").frame_allocating);
+        assert_eq!(
+            app.browser
+                .tab(t1)
+                .and_then(|t| t.pending_frame.as_ref())
+                .map(|p| p.0.clone()),
+            Some(vec![7, 8])
+        );
+    }
+
+    #[test]
+    fn ai_drawer_auto_scroll_tracks_user_scroll_and_resets_on_send_and_open() {
+        let mut app = test_app();
+        assert!(app.ai_panel.auto_scroll);
+
+        let _ = app.update(Message::AiTimelineScrolled(0.45));
+        assert!(!app.ai_panel.auto_scroll);
+
+        let _ = app.update(Message::AiTimelineScrolled(0.97));
+        assert!(app.ai_panel.auto_scroll);
+
+        let _ = app.update(Message::AiTimelineScrolled(0.20));
+        assert!(!app.ai_panel.auto_scroll);
+
+        app.ai_panel.open = false;
+        let _ = app.update(Message::ToggleAiPanel);
+        assert!(app.ai_panel.open);
+        assert!(app.ai_panel.auto_scroll);
+
+        let _ = app.update(Message::AiTimelineScrolled(0.10));
+        assert!(!app.ai_panel.auto_scroll);
+        app.ai_panel.input = "check disk space".into();
+        let _ = app.update(Message::AiSendPrompt);
+        assert!(app.ai_panel.auto_scroll);
+    }
+
+    #[test]
+    fn browser_context_menu_builds_contextual_items_and_focus_hygiene() {
+        let mut app = test_app();
+        let _ = app.update(Message::BrowserOpenIncognito);
+        let tab_id = app.active_browser_tab_id().expect("browser tab");
+        if let Some(tab) = app.browser.tab_mut(tab_id) {
+            tab.current_url = "https://example.com/page".to_string();
+            tab.focused = true;
+        }
+
+        // URL bar input and AI composer must blur active browser keyboard capture
+        let _ = app.update(Message::BrowserUrlChanged(
+            "https://example.com/next".into(),
+        ));
+        assert!(!app.browser.tab(tab_id).expect("tab").focused);
+
+        let _ = app.update(Message::BrowserSurface(BrowserSurfaceMsg::Press {
+            x: 100.0,
+            y: 120.0,
+            button: BrowserMouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        }));
+        assert!(app.browser.tab(tab_id).expect("tab").focused);
+
+        let _ = app.update(Message::AiComposerAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('a'),
+        )));
+        assert!(!app.browser.tab(tab_id).expect("tab").focused);
+
+        // BrowserEvent::ContextMenu populates contextual actions
+        let _ = app.handle_bridge_event(BridgeEvent::Browser {
+            tab_id,
+            event: BrowserEvent::ContextMenu(BrowserContextHit {
+                x: 200,
+                y: 300,
+                selected_text: "selected snippet".to_string(),
+                link_url: Some("https://example.com/target".to_string()),
+                image_url: Some("https://cdn.example.com/pic.png".to_string()),
+                is_editable: true,
+                page_url: "https://example.com/page".to_string(),
+            }),
+        });
+        let menu = app.context_menu.as_ref().expect("context menu open");
+        let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+        for expected in [
+            "Copy",
+            "Cut",
+            "Paste",
+            "Select All",
+            "Ask AI about Selection",
+            "Open Link in New Tab",
+            "Copy Link Address",
+            "Open Image in New Tab",
+            "Copy Image Address",
+            "Reload",
+            "Copy Page URL",
+            "Toggle Inspector",
+        ] {
+            assert!(
+                labels.contains(&expected),
+                "missing '{expected}' in {labels:?}"
+            );
+        }
     }
 }

@@ -15,8 +15,8 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 use crate::icons;
 use crate::os_badge;
 use crate::state::{
-    ContextMenuItem, GemaApp, GroupDraft, HostDraft, IdentityDraft, KeyDraft, KeyDraftMode,
-    Message, PfWizardStep, PortForwardDraft, SerialDraft, SnippetDraft,
+    BrowserProfileDraft, ContextMenuItem, GemaApp, GroupDraft, HostDraft, IdentityDraft, KeyDraft,
+    KeyDraftMode, Message, PfWizardStep, PortForwardDraft, SerialDraft, SnippetDraft,
 };
 use crate::theme::Palette;
 use crate::views::{
@@ -3169,6 +3169,193 @@ pub fn view_serial_drawer<'a>(palette: Palette, draft: &'a SerialDraft) -> Eleme
         "Serial connection",
         None,
         Some(header_actions.into()),
+        DRAWER_WIDTH,
+        palette,
+        body.into(),
+        footer,
+    )
+}
+
+pub fn view_browser_profile_drawer<'a>(
+    palette: Palette,
+    draft: &'a BrowserProfileDraft,
+) -> Element<'a, Message> {
+    let title = if draft.editing_id.is_some() {
+        "Browser Profile"
+    } else if draft.attach_tab_id.is_some() {
+        "Save Session as Browser Profile"
+    } else {
+        "New Browser Profile"
+    };
+
+    let general_card = container(
+        column![
+            card_title("General", palette),
+            column![
+                text("Profile Name")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                modern_input_with_icon(
+                    icons::GLOBE,
+                    "Facebook — Akun Kerja",
+                    &draft.label,
+                    palette,
+                    false,
+                    Message::BrowserProfileLabelChanged,
+                ),
+            ]
+            .spacing(5),
+            column![
+                text("Start URL (optional)")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                modern_input_with_icon(
+                    icons::LINK,
+                    "https://facebook.com or http://127.0.0.1:8080",
+                    &draft.url,
+                    palette,
+                    false,
+                    Message::BrowserProfileUrlChanged,
+                ),
+            ]
+            .spacing(5),
+            column![
+                text("Tags (comma separated)")
+                    .size(12.0)
+                    .font(FONT_MEDIUM)
+                    .color(palette.fg_muted),
+                modern_input_with_icon(
+                    icons::TAG,
+                    "social, admin, prod",
+                    &draft.tags_input,
+                    palette,
+                    false,
+                    Message::BrowserProfileTagsChanged,
+                ),
+            ]
+            .spacing(5),
+        ]
+        .spacing(12),
+    )
+    .padding([14, 16])
+    .width(Length::Fill)
+    .style(field_card_style(palette));
+
+    let security_card = container(
+        column![
+            card_title("Session & Security", palette),
+            toggle_row(
+                palette,
+                "Ignore Self-Signed TLS Errors",
+                Some("Accept self-signed certificates for homelab or local panels."),
+                draft.ignore_tls_errors,
+                Message::BrowserProfileIgnoreTlsChanged,
+            ),
+            row![
+                icons::icon(icons::SHIELD_CHECK, 14.0, palette.ok),
+                text("Cookies, cache & logins stay saved on disk separately from other browser profiles.")
+                    .size(11.5)
+                    .color(palette.fg_muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10),
+    )
+    .padding([14, 16])
+    .width(Length::Fill)
+    .style(field_card_style(palette));
+
+    let mut body = Column::new()
+        .spacing(12)
+        .padding([12, 16])
+        .push(general_card)
+        .push(security_card);
+    if let Some(err) = error_banner(draft.error.as_deref(), palette) {
+        body = body.push(err);
+    }
+
+    let header_actions = draft.editing_id.as_ref().map(|id| {
+        let items = vec![
+            ContextMenuItem {
+                label: "Open in Browser Tab".to_string(),
+                icon: Some(icons::GLOBE),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::OpenBrowserProfile(id.clone())),
+            },
+            ContextMenuItem {
+                label: "Clear Cookies & Cache".to_string(),
+                icon: Some(icons::REFRESH),
+                danger: true,
+                divider_before: true,
+                action: Box::new(Message::ClearBrowserProfileData(id.clone())),
+            },
+            ContextMenuItem {
+                label: "Delete Profile".to_string(),
+                icon: Some(icons::TRASH),
+                danger: true,
+                divider_before: false,
+                action: Box::new(Message::DeleteBrowserProfile(id.clone())),
+            },
+        ];
+        toolbar_icon_btn(
+            icons::MORE_HORIZONTAL,
+            false,
+            palette,
+            Message::OpenContextMenu(items),
+        )
+    });
+
+    let save_only_btn = button(
+        container(
+            text("Save")
+                .size(13.5)
+                .font(FONT_SEMIBOLD)
+                .color(palette.fg),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(40.0))
+        .center_x(Length::Fill)
+        .center_y(Length::Fixed(40.0)),
+    )
+    .width(Length::Fill)
+    .padding(0)
+    .on_press(Message::SaveBrowserProfile { open_after: false })
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                palette.hover
+            } else {
+                palette.bg_input
+            },
+        )),
+        border: Border {
+            width: 1.0,
+            color: palette.border,
+            radius: 10.0.into(),
+        },
+        ..button::Style::default()
+    });
+
+    let footer = column![
+        primary_action_btn(
+            "Save & Open",
+            palette,
+            Message::SaveBrowserProfile { open_after: true },
+        ),
+        save_only_btn,
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into();
+
+    drawer_shell_ex(
+        title,
+        None,
+        header_actions,
         DRAWER_WIDTH,
         palette,
         body.into(),

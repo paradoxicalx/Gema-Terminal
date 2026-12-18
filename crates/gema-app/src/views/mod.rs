@@ -2,6 +2,7 @@
 //! styles, and modal/toast overlays matching Lintas Terminal.
 
 pub mod ai_panel;
+pub mod browser;
 pub mod code_highlight;
 pub mod command_palette;
 pub mod drawers;
@@ -28,8 +29,8 @@ use iced::{
 
 use crate::icons;
 use crate::state::{
-    ActiveTab, ContextMenuState, DrawerState, GemaApp, Message, NewTeamVaultModal, Toast,
-    ToastTone, VaultSection, VaultSwitcherAnchor,
+    ActiveTab, BrowserState, ContextMenuState, DrawerState, GemaApp, Message, NewTeamVaultModal,
+    Toast, ToastTone, VaultSection, VaultSwitcherAnchor,
 };
 use crate::theme::{Palette, ThemeMode};
 
@@ -218,6 +219,7 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         ActiveTab::Sftp => sftp::view_sftp_screen(app, palette),
         ActiveTab::Settings => settings::view_settings_screen(app, palette),
         ActiveTab::Session(tab_id) => terminal::view_session_tab(app, palette, tab_id),
+        ActiveTab::Browser(tab_id) => browser::view_browser_tab(app, palette, tab_id),
         ActiveTab::Log(tab_id) => logs::view_log_viewer_tab(app, tab_id, palette),
     };
 
@@ -603,6 +605,108 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         tabs_row = tabs_row.push(chip);
     }
 
+    for btab in &app.browser.tabs {
+        let is_active = app.active_tab == ActiveTab::Browser(btab.id);
+        let status_color = if btab.error.is_some() {
+            palette.danger
+        } else if btab.loading {
+            palette.warn
+        } else {
+            palette.ok
+        };
+        let dot = container(space::horizontal().width(Length::Fixed(7.0)))
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(7.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(status_color)),
+                border: Border {
+                    radius: 3.5.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            });
+
+        let kind_icon = icons::icon(icons::GLOBE, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.78));
+
+        let close_chip = button(centered_icon(
+            icons::CLOSE,
+            13.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.82),
+        ))
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(Message::BrowserCloseTab(btab.id))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+        let short_title = truncate_ellipsis(&BrowserState::tab_display_title(btab), 20);
+        let tab_label = text(short_title)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(palette.titlebar_fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None);
+
+        let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
+
+        let chip = mouse_area(
+            button(
+                container(
+                    row![close_chip, tab_label, right_meta]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(185.0))
+            .height(Length::Fixed(30.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 6.0,
+            })
+            .on_press(Message::ActivateTab(ActiveTab::Browser(btab.id)))
+            .style(move |_, status| {
+                let bg = if is_active {
+                    palette.titlebar_tab_active
+                } else if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(0x28, 0x2d, 0x3b)
+                } else {
+                    palette.titlebar_tab
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: palette.titlebar_fg,
+                    border: Border {
+                        radius: 7.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            }),
+        )
+        .on_middle_press(Message::BrowserCloseTab(btab.id));
+
+        tabs_row = tabs_row.push(chip);
+    }
+
     let add_tab_btn = button(centered_icon(icons::PLUS, 18.0, palette.titlebar_fg))
         .width(Length::Fixed(32.0))
         .height(Length::Fixed(32.0))
@@ -862,6 +966,7 @@ fn view_vaults<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
         VaultSection::Snippets => snippets::view_snippets_screen(app, palette),
         VaultSection::Notes => notes::view_notes_screen(app, palette),
         VaultSection::Logs => logs::view_logs_screen(app, palette),
+        VaultSection::Browser => browser::view_browser_profiles_screen(app, palette),
         VaultSection::Hermes => hermes::view_hermes_screen(app, palette),
     };
 
@@ -878,6 +983,7 @@ fn view_vaults<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
             DrawerState::Snippet(d) => drawers::view_snippet_drawer(app, palette, d),
             DrawerState::PortForward(d) => drawers::view_port_forward_drawer(app, palette, d),
             DrawerState::Serial(d) => drawers::view_serial_drawer(palette, d),
+            DrawerState::BrowserProfile(d) => drawers::view_browser_profile_drawer(palette, d),
         };
         let drawer_overlay = container(drawer_el)
             .width(Length::Fill)

@@ -9,7 +9,11 @@ export CARGO_HOME="${CARGO_HOME:-/home/dhedhy/.cargo}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 PKG_NAME="gema-terminal"
-VERSION="0.1.0"
+VERSION="$(awk '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' "$ROOT_DIR/Cargo.toml")"
+if [ -z "$VERSION" ]; then
+    echo "Failed to read workspace version from Cargo.toml" >&2
+    exit 1
+fi
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 DEB_ROOT="$ROOT_DIR/dist/deb-root"
 DEB_OUT="$ROOT_DIR/dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
@@ -24,6 +28,7 @@ if [ ! -x "$BIN_SRC" ]; then
 fi
 
 rm -rf "$DEB_ROOT"
+rm -f "$ROOT_DIR"/dist/${PKG_NAME}_*_${ARCH}.deb
 mkdir -p \
     "$DEB_ROOT/DEBIAN" \
     "$DEB_ROOT/usr/bin" \
@@ -36,11 +41,13 @@ cat > "$DEB_ROOT/usr/share/applications/${PKG_NAME}.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Gema Terminal
-Comment=Native Rust SSH, SFTP, Mosh, Telnet, and Serial terminal client
+Comment=Native Rust SSH, SFTP, Mosh, Telnet, Serial, Browser, and AI terminal client
 Exec=/usr/bin/gema-terminal
 Icon=gema-terminal
 Terminal=false
+StartupNotify=true
 Categories=System;TerminalEmulator;Network;
+Keywords=ssh;sftp;terminal;mosh;telnet;serial;browser;ai;
 StartupWMClass=gema-app
 EOF
 chmod 0644 "$DEB_ROOT/usr/share/applications/${PKG_NAME}.desktop"
@@ -65,8 +72,9 @@ Installed-Size: $INSTALLED_KB
 Depends: libc6, libgcc-s1, libx11-6, libwayland-client0, libvulkan1 | libgl1, libdbus-1-3
 Maintainer: Gema Terminal Maintainers <ops@gema-terminal.local>
 Description: Native Rust SSH and multi-protocol terminal client
- Native desktop SSH, SFTP, Mosh, Telnet, Serial, and Zero-Knowledge E2EE
- Team Sync terminal client built with Iced and wgpu.
+ Native desktop SSH, SFTP, Mosh, Telnet, Serial, built-in Chromium browser,
+ AI assistant, live terminal sharing, and Zero-Knowledge E2EE Team Sync
+ terminal client built with Iced and wgpu.
 EOF
 chmod 0644 "$DEB_ROOT/DEBIAN/control"
 

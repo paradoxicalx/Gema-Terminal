@@ -10,10 +10,11 @@ use gema_core::credentials::{
     resolve_host_connection, resolve_jump_chain, ResolvedConnection, ResolvedSecrets,
 };
 use gema_core::domain::{
-    BackspaceMode, Group, GroupInput, Host, HostInput, Id, Identity, IdentityInput, KeyType,
-    KnownHost, KnownHostEntry, Note, NoteInput, PortForward, PortForwardInput, PortForwardType,
-    ProxyType, SecretUpdate, SessionLog, SessionLogInput, SessionLogPruneResult, SessionLogType,
-    Settings, Snippet, SnippetInput, SshKey, SshKeyInput, SyncTombstone, TeamConfig, TeamVault,
+    BackspaceMode, BrowserProfile, BrowserProfileInput, Group, GroupInput, Host, HostInput, Id,
+    Identity, IdentityInput, KeyType, KnownHost, KnownHostEntry, Note, NoteInput, PortForward,
+    PortForwardInput, PortForwardType, ProxyType, SecretUpdate, SessionLog, SessionLogInput,
+    SessionLogPruneResult, SessionLogType, Settings, Snippet, SnippetInput, SshKey, SshKeyInput,
+    SyncTombstone, TeamConfig, TeamVault,
 };
 use gema_core::host_key::{check_host_key, HostKeyCheck};
 use gema_core::quick_connect::normalize_host_address;
@@ -1300,6 +1301,113 @@ impl VaultStore {
     }
 
     // ------------------------------------------------------------------
+    // Persistent Browser Profiles (v5)
+    // ------------------------------------------------------------------
+
+    pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfile>, GemaError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM browser_profiles ORDER BY label COLLATE NOCASE ASC")
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], row_to_browser_profile)
+            .map_err(map_sql_err)?;
+        collect_rows(rows)
+    }
+
+    pub fn create_browser_profile(
+        &self,
+        input: BrowserProfileInput,
+    ) -> Result<BrowserProfile, GemaError> {
+        let label = input.label.trim().to_string();
+        if label.is_empty() {
+            return Err(GemaError::Validation(
+                "Browser profile label is required".to_string(),
+            ));
+        }
+        let url = input.url.trim().to_string();
+        let tags_json = serde_json::to_string(&normalize_tags(input.tags))
+            .map_err(|err| GemaError::Storage(format!("failed to serialize tags: {err}")))?;
+        let id = new_id();
+        let timestamp = now_iso();
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO browser_profiles (
+                id, label, url, ignore_tls_errors, tags_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                label,
+                url,
+                bool_to_i64(input.ignore_tls_errors),
+                tags_json,
+                timestamp,
+                timestamp,
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        conn.query_row(
+            "SELECT * FROM browser_profiles WHERE id = ?1",
+            [&id],
+            row_to_browser_profile,
+        )
+        .map_err(map_sql_err)
+    }
+
+    pub fn update_browser_profile(
+        &self,
+        id: &str,
+        input: BrowserProfileInput,
+    ) -> Result<BrowserProfile, GemaError> {
+        let label = input.label.trim().to_string();
+        if label.is_empty() {
+            return Err(GemaError::Validation(
+                "Browser profile label is required".to_string(),
+            ));
+        }
+        let url = input.url.trim().to_string();
+        let tags_json = serde_json::to_string(&normalize_tags(input.tags))
+            .map_err(|err| GemaError::Storage(format!("failed to serialize tags: {err}")))?;
+        let timestamp = now_iso();
+
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE browser_profiles
+                 SET label = ?2, url = ?3, ignore_tls_errors = ?4, tags_json = ?5, updated_at = ?6
+                 WHERE id = ?1",
+                params![
+                    id,
+                    label,
+                    url,
+                    bool_to_i64(input.ignore_tls_errors),
+                    tags_json,
+                    timestamp,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if changed == 0 {
+            return Err(GemaError::NotFound(format!("browser profile '{id}'")));
+        }
+
+        conn.query_row(
+            "SELECT * FROM browser_profiles WHERE id = ?1",
+            [id],
+            row_to_browser_profile,
+        )
+        .map_err(map_sql_err)
+    }
+
+    pub fn delete_browser_profile(&self, id: &str) -> Result<(), GemaError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM browser_profiles WHERE id = ?1", [id])
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
     // Session Logs Metadata & Retention (v3)
     // ------------------------------------------------------------------
 
@@ -2138,6 +2246,20 @@ fn row_to_team_vault(row: &Row<'_>) -> rusqlite::Result<TeamVault> {
         rotation_required: row.get::<_, i64>("rotation_required")? == 1,
         last_version: row.get("last_version")?,
         last_sync_at: row.get("last_sync_at")?,
+    })
+}
+
+fn row_to_browser_profile(row: &Row<'_>) -> rusqlite::Result<BrowserProfile> {
+    let tags_raw: String = row.get("tags_json")?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    Ok(BrowserProfile {
+        id: row.get("id")?,
+        label: row.get("label")?,
+        url: row.get("url")?,
+        ignore_tls_errors: row.get::<_, i64>("ignore_tls_errors")? == 1,
+        tags,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
     })
 }
 

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 gema-ai.workspace = true
+gema-browser.workspace = true
 gema-core.workspace = true
 gema-crypto.workspace = true
 gema-protocols.workspace = true
