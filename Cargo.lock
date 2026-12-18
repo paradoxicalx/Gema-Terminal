@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "gema-ai"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "gema-core",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "gema-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "gema-ai",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "gema-browser"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "gema-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "gema-crypto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "gema-protocols"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "gema-core",
  "gema-term",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "gema-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "gema-sftp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "gema-core",
  "gema-ssh",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "gema-spike-iced"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "gema-core",
  "gema-protocols",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "gema-ssh"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "gema-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "gema-sync"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "gema-term"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "alacritty_terminal",
  "gema-core",

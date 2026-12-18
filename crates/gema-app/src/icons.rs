@@ -197,3 +197,110 @@ pub const FILE_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 pub const FIDO2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="15" height="10" rx="3"/><path d="M17 10h4v4h-4"/><circle cx="7.5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/></svg>"#;
 
 pub const SHARE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>"#;
+
+pub const APP_ID: &str = "gema-terminal";
+
+fn blend_rgba(dst: &mut [u8], src: [u8; 4], coverage: f32) {
+    let sa = (src[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        dst.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    for i in 0..3 {
+        let sc = src[i] as f32 / 255.0;
+        let dc = dst[i] as f32 / 255.0;
+        let out_c = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+        dst[i] = (out_c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 0.0 {
+        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + t * vx);
+    let dy = py - (ay + t * vy);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Rasterizes Gema Terminal's 64×64 RGBA emblem matching `gema-terminal.svg`.
+pub fn app_window_icon() -> Option<iced::window::Icon> {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let bg = [0x13, 0x16, 0x22, 0xff];
+    let accent = [0x1b, 0x68, 0xff, 0xff];
+    let fg = [0xe2, 0xe8, 0xf0, 0xff];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let idx = (y * SIZE + x) * 4;
+            let px_slice = &mut rgba[idx..idx + 4];
+
+            // Rounded card background: x=[4..60], y=[6..58], rx=12, 3px border
+            let sd_card = sd_rounded_box(px, py, 32.0, 32.0, 28.0, 26.0, 12.0);
+            let card_cov = (0.75 - sd_card).clamp(0.0, 1.0);
+            blend_rgba(px_slice, bg, card_cov);
+
+            let stroke_dist = sd_card.abs() - 1.5;
+            let border_cov = (0.75 - stroke_dist).clamp(0.0, 1.0);
+            blend_rgba(px_slice, accent, border_cov);
+
+            // Chevron ">" prompt: (17,23) -> (29,32) -> (17,41), stroke-width 4.5
+            let d_top = dist_to_segment(px, py, 17.0, 23.0, 29.0, 32.0);
+            let d_bot = dist_to_segment(px, py, 29.0, 32.0, 17.0, 41.0);
+            let chevron_cov = (0.75 - (d_top.min(d_bot) - 2.25)).clamp(0.0, 1.0);
+            blend_rgba(px_slice, accent, chevron_cov);
+
+            // Cursor underscore "_": (33,41) -> (47,41), stroke-width 4.5
+            let d_bar = dist_to_segment(px, py, 33.0, 41.0, 47.0, 41.0);
+            let bar_cov = (0.75 - (d_bar - 2.25)).clamp(0.0, 1.0);
+            blend_rgba(px_slice, fg, bar_cov);
+        }
+    }
+
+    iced::window::icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_window_icon_renders_valid_64x64_emblem() {
+        let icon = app_window_icon().expect("64x64 window icon");
+        let (rgba, size) = icon.into_raw();
+        assert_eq!((size.width, size.height), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        // Outer corner outside rounded rect must be transparent
+        assert_eq!(rgba[3], 0);
+        // Center background pixel should be opaque dark navy
+        let center = (32 * 64 + 32) * 4;
+        assert_eq!(rgba[center + 3], 255);
+        // Accent chevron pixel at (29, 32) should match #1b68ff
+        let tip = (32 * 64 + 29) * 4;
+        assert_eq!(&rgba[tip..tip + 4], &[0x1b, 0x68, 0xff, 0xff]);
+    }
+}

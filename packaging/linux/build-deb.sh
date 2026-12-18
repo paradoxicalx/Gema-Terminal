@@ -48,7 +48,7 @@ Terminal=false
 StartupNotify=true
 Categories=System;TerminalEmulator;Network;
 Keywords=ssh;sftp;terminal;mosh;telnet;serial;browser;ai;
-StartupWMClass=gema-app
+StartupWMClass=gema-terminal
 EOF
 chmod 0644 "$DEB_ROOT/usr/share/applications/${PKG_NAME}.desktop"
 
@@ -60,6 +60,33 @@ cat > "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg" <<'EOF'
 </svg>
 EOF
 chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg"
+
+if ! command -v rsvg-convert >/dev/null 2>&1; then
+    echo "rsvg-convert is required to render multi-resolution hicolor PNG icons" >&2
+    exit 1
+fi
+for sz in 48 64 128 256 512; do
+    ICON_DIR="$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps"
+    mkdir -p "$ICON_DIR"
+    rsvg-convert -w "$sz" -h "$sz" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg" -o "$ICON_DIR/${PKG_NAME}.png"
+    chmod 0644 "$ICON_DIR/${PKG_NAME}.png"
+done
+
+cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
+
+cp "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/postrm"
+chmod 0755 "$DEB_ROOT/DEBIAN/postrm"
 
 INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF

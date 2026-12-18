@@ -1,6 +1,10 @@
 /target
 /dist
+/data
 **/*.rs.bk
 *.log
+*.db
+*.db-wal
+*.db-shm
 .DS_Store
 .env

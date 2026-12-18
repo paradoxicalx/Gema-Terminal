@@ -3234,6 +3234,20 @@ fn cleanup_stale_browser_profiles() {
     }
 }
 
+fn gema_window_platform_specific() -> window::settings::PlatformSpecific {
+    #[cfg(target_os = "linux")]
+    {
+        window::settings::PlatformSpecific {
+            application_id: crate::icons::APP_ID.to_string(),
+            ..window::settings::PlatformSpecific::default()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        window::settings::PlatformSpecific::default()
+    }
+}
+
 fn unfocus_all_inputs() -> Task<Message> {
     operation::focus(WidgetId::new("__gema_terminal_focus_sink__"))
 }
@@ -3269,6 +3283,8 @@ impl GemaApp {
             size: Size::new(1280.0, 820.0),
             min_size: Some(Size::new(760.0, 480.0)),
             decorations: cfg!(target_os = "macos"),
+            icon: crate::icons::app_window_icon(),
+            platform_specific: gema_window_platform_specific(),
             ..window::Settings::default()
         });
         self.main_window_id = Some(id);
@@ -15449,6 +15465,8 @@ impl GemaApp {
             min_size: Some(Size::new(560.0, 380.0)),
             decorations: true,
             resizable: true,
+            icon: crate::icons::app_window_icon(),
+            platform_specific: gema_window_platform_specific(),
             ..window::Settings::default()
         });
         let mut doc = SftpEditorDoc {

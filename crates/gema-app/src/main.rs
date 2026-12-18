@@ -19,6 +19,7 @@ fn main() -> iced::Result {
         .subscription(GemaApp::subscription)
         .theme(GemaApp::theme_for_window)
         .settings(iced::Settings {
+            id: Some(icons::APP_ID.to_string()),
             default_text_size: iced::Pixels(14.0),
             ..iced::Settings::default()
         })
