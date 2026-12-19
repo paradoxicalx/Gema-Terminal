@@ -603,6 +603,7 @@ fn view_pane_body<'a>(
                     pane,
                     is_focused: term_kbd_focused,
                     autocomplete_open: show_autocomplete,
+                    autocomplete_navigating: show_autocomplete && session.autocomplete.navigating,
                     font_size: f32::from(app.settings.terminal_font_size),
                     line_height: app.settings.terminal_line_height,
                     cursor_style: app.settings.cursor_style,
@@ -2269,6 +2270,7 @@ fn view_autocomplete_popup<'a>(
     session: &'a PaneSession,
 ) -> Element<'a, Message> {
     let suggestions = &session.autocomplete.suggestions;
+    let is_navigating = session.autocomplete.navigating;
     let active_idx = session
         .autocomplete
         .selected_index
@@ -2342,7 +2344,7 @@ fn view_autocomplete_popup<'a>(
             .width(Length::Fixed(3.0))
             .height(Length::Fixed(18.0))
             .style(move |_| container::Style {
-                background: Some(Background::Color(if is_selected {
+                background: Some(Background::Color(if is_selected && is_navigating {
                     palette.primary_blue
                 } else {
                     Color::TRANSPARENT
@@ -2350,8 +2352,10 @@ fn view_autocomplete_popup<'a>(
                 ..container::Style::default()
             });
 
-        let row_bg = if is_selected {
+        let row_bg = if is_selected && is_navigating {
             palette.selected
+        } else if is_selected {
+            palette.hover
         } else {
             Color::TRANSPARENT
         };
@@ -2392,18 +2396,36 @@ fn view_autocomplete_popup<'a>(
         rows_col = rows_col.push(btn);
     }
 
-    let footer = container(
-        text("↑↓ Navigate · Tab / Enter Accept · Esc Dismiss")
+    let footer_content: Element<'a, Message> = if is_navigating {
+        row![
+            text("● History Active")
+                .size(10.5)
+                .font(FONT_SEMIBOLD)
+                .color(palette.accent),
+            space::horizontal(),
+            text("↑↓ Navigate · Enter Select · Esc Dismiss")
+                .size(10.5)
+                .font(FONT_MEDIUM)
+                .color(palette.fg_muted),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    } else {
+        text("Shift+Tab History · Tab Shell complete · Esc Dismiss")
             .size(10.5)
             .font(FONT_MEDIUM)
-            .color(palette.fg_muted),
-    )
-    .width(Length::Fill)
-    .padding([6, 10])
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.22))),
-        ..container::Style::default()
-    });
+            .color(palette.fg_muted)
+            .into()
+    };
+
+    let footer = container(footer_content)
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.22))),
+            ..container::Style::default()
+        });
 
     let card = container(
         column![
@@ -2417,8 +2439,12 @@ fn view_autocomplete_popup<'a>(
     .style(move |_| container::Style {
         background: Some(Background::Color(palette.bg_elev)),
         border: Border {
-            width: 1.0,
-            color: palette.primary_blue,
+            width: if is_navigating { 1.5 } else { 1.0 },
+            color: if is_navigating {
+                palette.primary_blue
+            } else {
+                palette.border
+            },
             radius: 10.0.into(),
         },
         shadow: Shadow {

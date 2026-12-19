@@ -1802,6 +1802,7 @@ pub struct PaneAutocompleteState {
     pub line_buffer: String,
     pub suggestions: Vec<AutocompleteSuggestion>,
     pub selected_index: usize,
+    pub navigating: bool,
     pub dismissed: bool,
 }
 
@@ -7552,16 +7553,36 @@ impl GemaApp {
                 self.dispatch_terminal_bytes(tab_id, pane, &bytes);
                 return Task::none();
             }
+            TerminalMessage::AutocompleteShiftTab(pane) => {
+                self.update_grid_pane(tab_id, pane, |session| {
+                    let len = session.autocomplete.suggestions.len();
+                    if len == 0 {
+                        session.autocomplete.selected_index = 0;
+                        session.autocomplete.navigating = false;
+                        return;
+                    }
+                    if session.autocomplete.navigating {
+                        let cur = session.autocomplete.selected_index.min(len - 1);
+                        session.autocomplete.selected_index = (cur + 1) % len;
+                    } else {
+                        session.autocomplete.selected_index %= len;
+                        session.autocomplete.navigating = true;
+                    }
+                });
+                return Task::none();
+            }
             TerminalMessage::AutocompleteMove(pane, delta) => {
                 self.update_grid_pane(tab_id, pane, |session| {
                     let len = session.autocomplete.suggestions.len();
                     if len == 0 {
                         session.autocomplete.selected_index = 0;
+                        session.autocomplete.navigating = false;
                         return;
                     }
                     let cur = session.autocomplete.selected_index.min(len - 1) as isize;
                     let next = (cur + delta as isize).rem_euclid(len as isize) as usize;
                     session.autocomplete.selected_index = next;
+                    session.autocomplete.navigating = true;
                 });
                 return Task::none();
             }
@@ -7573,6 +7594,7 @@ impl GemaApp {
                 self.update_grid_pane(tab_id, pane, |session| {
                     session.autocomplete.suggestions.clear();
                     session.autocomplete.selected_index = 0;
+                    session.autocomplete.navigating = false;
                     session.autocomplete.dismissed = true;
                 });
                 return Task::none();
@@ -7586,6 +7608,7 @@ impl GemaApp {
 
         match msg {
             TerminalMessage::Input(_, _)
+            | TerminalMessage::AutocompleteShiftTab(_)
             | TerminalMessage::AutocompleteMove(_, _)
             | TerminalMessage::AutocompleteAccept(_)
             | TerminalMessage::AutocompleteDismiss(_) => {}
@@ -7809,6 +7832,7 @@ impl GemaApp {
                         pane.autocomplete.line_buffer.clear();
                         pane.autocomplete.suggestions.clear();
                         pane.autocomplete.selected_index = 0;
+                        pane.autocomplete.navigating = false;
                         pane.autocomplete.dismissed = false;
                     }
                     if pane.find.open && !pane.find.query.is_empty() {
@@ -10581,6 +10605,7 @@ impl GemaApp {
                 session.autocomplete.line_buffer.clear();
                 session.autocomplete.suggestions.clear();
                 session.autocomplete.selected_index = 0;
+                session.autocomplete.navigating = false;
                 session.autocomplete.dismissed = false;
             });
             return;
@@ -10599,6 +10624,9 @@ impl GemaApp {
         {
             line_buffer.clear();
             dismissed = false;
+        } else if bytes.contains(&b'\t') {
+            // Plain Tab runs default shell completion and dismisses the suggestion popup.
+            dismissed = true;
         } else if bytes == b"\x7f" || bytes == b"\x08" {
             line_buffer.pop();
             dismissed = false;
@@ -10640,6 +10668,7 @@ impl GemaApp {
             session.autocomplete.line_buffer = line_buffer;
             session.autocomplete.suggestions = suggestions;
             session.autocomplete.selected_index = 0;
+            session.autocomplete.navigating = false;
             session.autocomplete.dismissed = dismissed;
         });
     }
@@ -10687,6 +10716,7 @@ impl GemaApp {
                 .push_str(&suggestion.insert_text);
             session.autocomplete.suggestions.clear();
             session.autocomplete.selected_index = 0;
+            session.autocomplete.navigating = false;
             session.autocomplete.dismissed = false;
         });
     }
@@ -18164,6 +18194,193 @@ mod tests {
             TerminalMessage::Input(pane_handle, b"\r".to_vec()),
         ));
         assert_eq!(app.settings.command_history, vec!["docker ps"]);
+    }
+
+    #[test]
+    fn terminal_autocomplete_requires_shift_tab_and_plain_tab_dismisses_popup() {
+        let mut app = test_app();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pane = PaneSession::new(
+            8,
+            "local".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        pane.cmd_tx = Some(tx);
+        let (panes, pane_handle) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 8,
+            title: "local".into(),
+            panes,
+            focused_pane: pane_handle,
+        });
+
+        // Typing "doc" opens suggestions in passive mode (navigating == false)
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::Input(pane_handle, b"doc".to_vec()),
+        ));
+        let _ = rx.try_recv();
+        let count = {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(!ac.suggestions.is_empty());
+            assert!(!ac.navigating);
+            assert_eq!(ac.selected_index, 0);
+            ac.suggestions.len()
+        };
+        assert!(count >= 2);
+
+        // Plain Tab forwards "\t" to shell and dismisses suggestions
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::Input(pane_handle, b"\t".to_vec()),
+        ));
+        let tab_bytes = match rx.try_recv().expect("tab forwarded") {
+            SessionCommand::Write(b) => b,
+            _ => panic!("expected write"),
+        };
+        assert_eq!(tab_bytes, b"\t");
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.suggestions.is_empty());
+            assert!(ac.dismissed);
+            assert!(!ac.navigating);
+        }
+
+        // Continue typing re-opens suggestions in passive mode
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::Input(pane_handle, b"k".to_vec()),
+        ));
+        let _ = rx.try_recv();
+        let count = {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.suggestions.len() >= 2);
+            assert!(!ac.dismissed);
+            assert!(!ac.navigating);
+            ac.suggestions.len()
+        };
+
+        // First Shift+Tab enters navigation mode at index 0
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteShiftTab(pane_handle),
+        ));
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.navigating);
+            assert_eq!(ac.selected_index, 0);
+        }
+
+        // Second Shift+Tab cycles forward to index 1
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteShiftTab(pane_handle),
+        ));
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.navigating);
+            assert_eq!(ac.selected_index, 1);
+        }
+
+        // Moving with arrows keeps navigation mode active and wraps around
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteMove(pane_handle, -2),
+        ));
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.navigating);
+            assert_eq!(ac.selected_index, count - 1);
+        }
+
+        // Typing another character exits navigation mode back to passive suggestions
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::Input(pane_handle, b"e".to_vec()),
+        ));
+        let _ = rx.try_recv();
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(!ac.suggestions.is_empty());
+            assert!(!ac.navigating);
+            assert_eq!(ac.selected_index, 0);
+        }
+
+        // Re-enter navigation mode and accept with AutocompleteAccept (resets navigating)
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteShiftTab(pane_handle),
+        ));
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteAccept(pane_handle),
+        ));
+        let _ = rx.try_recv();
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.suggestions.is_empty());
+            assert!(!ac.navigating);
+            assert_eq!(ac.selected_index, 0);
+        }
+
+        // Re-open, enter navigation mode, and dismiss (clears navigating & sets dismissed)
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::Input(pane_handle, b"p".to_vec()),
+        ));
+        let _ = rx.try_recv();
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteShiftTab(pane_handle),
+        ));
+        let _ = app.update(Message::Terminal(
+            8,
+            TerminalMessage::AutocompleteDismiss(pane_handle),
+        ));
+        {
+            let ac = &app.sessions[0]
+                .panes
+                .get(pane_handle)
+                .expect("pane")
+                .autocomplete;
+            assert!(ac.suggestions.is_empty());
+            assert!(!ac.navigating);
+            assert!(ac.dismissed);
+        }
     }
 
     #[test]

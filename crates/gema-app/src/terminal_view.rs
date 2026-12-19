@@ -34,6 +34,7 @@ pub enum TerminalMessage {
     Copy(pane_grid::Pane),
     Paste(pane_grid::Pane),
     Find(pane_grid::Pane),
+    AutocompleteShiftTab(pane_grid::Pane),
     AutocompleteMove(pane_grid::Pane, i32),
     AutocompleteAccept(pane_grid::Pane),
     AutocompleteDismiss(pane_grid::Pane),
@@ -43,6 +44,79 @@ pub enum TerminalMessage {
     Scroll(pane_grid::Pane, i32),
     Resize(pane_grid::Pane, TermSize),
     ContextMenu(pane_grid::Pane),
+}
+
+/// Autocomplete action published when a key event is consumed by the popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutocompleteKeyAction {
+    ShiftTab,
+    Move(i32),
+    Accept,
+    Dismiss,
+}
+
+/// Resolution result for a keyboard press while terminal autocomplete is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutocompleteKeyOutcome {
+    PublishAndCapture(AutocompleteKeyAction),
+    CaptureOnly,
+    PassToTerminal,
+}
+
+/// Resolves keyboard handling for the terminal autocomplete popup to match Lintas Terminal:
+/// - `Shift+Tab` enters navigation mode (and cycles forward on subsequent presses).
+/// - Plain `Tab` passes through to the terminal for default shell completion.
+/// - `ArrowUp`/`ArrowDown` and `Enter` are consumed only while navigating.
+/// - `Escape` dismisses the popup in both passive and navigating modes.
+pub fn resolve_autocomplete_key(
+    autocomplete_open: bool,
+    autocomplete_navigating: bool,
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+) -> AutocompleteKeyOutcome {
+    if !autocomplete_open || modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return AutocompleteKeyOutcome::PassToTerminal;
+    }
+
+    let is_tab = matches!(
+        key.as_ref(),
+        keyboard::Key::Named(keyboard::key::Named::Tab)
+    ) || matches!(
+        physical_key,
+        keyboard::key::Physical::Code(keyboard::key::Code::Tab)
+    );
+    if is_tab {
+        if modifiers.shift() {
+            return if repeat {
+                AutocompleteKeyOutcome::CaptureOnly
+            } else {
+                AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::ShiftTab)
+            };
+        }
+        return AutocompleteKeyOutcome::PassToTerminal;
+    }
+
+    if modifiers.shift() {
+        return AutocompleteKeyOutcome::PassToTerminal;
+    }
+
+    match key.as_ref() {
+        keyboard::Key::Named(keyboard::key::Named::Escape) => {
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Dismiss)
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown) if autocomplete_navigating => {
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Move(1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowUp) if autocomplete_navigating => {
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Move(-1))
+        }
+        keyboard::Key::Named(keyboard::key::Named::Enter) if autocomplete_navigating => {
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Accept)
+        }
+        _ => AutocompleteKeyOutcome::PassToTerminal,
+    }
 }
 
 /// Internal per-canvas interaction state tracked by Iced across frames.
@@ -57,6 +131,7 @@ pub struct TerminalCanvas<'a> {
     pub pane: pane_grid::Pane,
     pub is_focused: bool,
     pub autocomplete_open: bool,
+    pub autocomplete_navigating: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub cursor_style: CursorStylePref,
@@ -160,50 +235,50 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
             },
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
+                physical_key,
                 modifiers,
                 text,
+                repeat,
                 ..
             }) if self.is_focused => {
-                if self.autocomplete_open
-                    && !modifiers.control()
-                    && !modifiers.alt()
-                    && !modifiers.logo()
-                {
-                    if let keyboard::Key::Named(named) = key.as_ref() {
-                        match named {
-                            keyboard::key::Named::Tab => {
-                                return Some(
-                                    Action::publish(TerminalMessage::AutocompleteAccept(self.pane))
-                                        .and_capture(),
-                                );
-                            }
-                            keyboard::key::Named::Escape => {
-                                return Some(
-                                    Action::publish(TerminalMessage::AutocompleteDismiss(
-                                        self.pane,
-                                    ))
-                                    .and_capture(),
-                                );
-                            }
-                            keyboard::key::Named::ArrowDown => {
-                                return Some(
-                                    Action::publish(TerminalMessage::AutocompleteMove(
-                                        self.pane, 1,
-                                    ))
-                                    .and_capture(),
-                                );
-                            }
-                            keyboard::key::Named::ArrowUp => {
-                                return Some(
-                                    Action::publish(TerminalMessage::AutocompleteMove(
-                                        self.pane, -1,
-                                    ))
-                                    .and_capture(),
-                                );
-                            }
-                            _ => {}
-                        }
+                match resolve_autocomplete_key(
+                    self.autocomplete_open,
+                    self.autocomplete_navigating,
+                    key,
+                    *physical_key,
+                    *modifiers,
+                    *repeat,
+                ) {
+                    AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::ShiftTab) => {
+                        return Some(
+                            Action::publish(TerminalMessage::AutocompleteShiftTab(self.pane))
+                                .and_capture(),
+                        );
                     }
+                    AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Move(
+                        delta,
+                    )) => {
+                        return Some(
+                            Action::publish(TerminalMessage::AutocompleteMove(self.pane, delta))
+                                .and_capture(),
+                        );
+                    }
+                    AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Accept) => {
+                        return Some(
+                            Action::publish(TerminalMessage::AutocompleteAccept(self.pane))
+                                .and_capture(),
+                        );
+                    }
+                    AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Dismiss) => {
+                        return Some(
+                            Action::publish(TerminalMessage::AutocompleteDismiss(self.pane))
+                                .and_capture(),
+                        );
+                    }
+                    AutocompleteKeyOutcome::CaptureOnly => {
+                        return Some(Action::capture());
+                    }
+                    AutocompleteKeyOutcome::PassToTerminal => {}
                 }
 
                 match translate_key_event_with_backspace(
@@ -534,4 +609,210 @@ fn draw_scrollbar(
     color.a = 0.26;
     let path = Path::rounded_rectangle(Point::new(x, y), Size::new(thumb_w, thumb_h), 2.0.into());
     frame.fill(&path, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{
+        key::{Code, Named, Physical},
+        Key, Modifiers,
+    };
+
+    #[test]
+    fn autocomplete_key_resolution_passes_through_when_closed() {
+        assert_eq!(
+            resolve_autocomplete_key(
+                false,
+                false,
+                &Key::Named(Named::Tab),
+                Physical::Code(Code::Tab),
+                Modifiers::SHIFT,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                false,
+                true,
+                &Key::Named(Named::ArrowDown),
+                Physical::Code(Code::ArrowDown),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+    }
+
+    #[test]
+    fn autocomplete_passive_mode_passes_tab_arrows_and_enter_to_terminal() {
+        for (key, code) in [
+            (Key::Named(Named::Tab), Code::Tab),
+            (Key::Named(Named::ArrowDown), Code::ArrowDown),
+            (Key::Named(Named::ArrowUp), Code::ArrowUp),
+            (Key::Named(Named::Enter), Code::Enter),
+        ] {
+            assert_eq!(
+                resolve_autocomplete_key(
+                    true,
+                    false,
+                    &key,
+                    Physical::Code(code),
+                    Modifiers::NONE,
+                    false,
+                ),
+                AutocompleteKeyOutcome::PassToTerminal,
+                "expected {code:?} to pass through in passive mode"
+            );
+        }
+
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                false,
+                &Key::Named(Named::Escape),
+                Physical::Code(Code::Escape),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Dismiss)
+        );
+    }
+
+    #[test]
+    fn autocomplete_shift_tab_enters_and_cycles_navigation_and_captures_repeat() {
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                false,
+                &Key::Named(Named::Tab),
+                Physical::Code(Code::Tab),
+                Modifiers::SHIFT,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::ShiftTab)
+        );
+        // Physical Code::Tab fallback handles X11 ISO_Left_Tab where Named::Tab may not match.
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                false,
+                &Key::Unidentified,
+                Physical::Code(Code::Tab),
+                Modifiers::SHIFT,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::ShiftTab)
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::Tab),
+                Physical::Code(Code::Tab),
+                Modifiers::SHIFT,
+                true,
+            ),
+            AutocompleteKeyOutcome::CaptureOnly
+        );
+    }
+
+    #[test]
+    fn autocomplete_navigating_mode_consumes_arrows_enter_and_escape_but_passes_plain_tab() {
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::ArrowDown),
+                Physical::Code(Code::ArrowDown),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Move(1))
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::ArrowUp),
+                Physical::Code(Code::ArrowUp),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Move(-1))
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::Enter),
+                Physical::Code(Code::Enter),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Accept)
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::Escape),
+                Physical::Code(Code::Escape),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Dismiss)
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::Tab),
+                Physical::Code(Code::Tab),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Character("a".into()),
+                Physical::Code(Code::KeyA),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+    }
+
+    #[test]
+    fn autocomplete_ignores_modified_shortcuts_and_shift_arrows() {
+        for mods in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            assert_eq!(
+                resolve_autocomplete_key(
+                    true,
+                    true,
+                    &Key::Named(Named::Tab),
+                    Physical::Code(Code::Tab),
+                    mods | Modifiers::SHIFT,
+                    false,
+                ),
+                AutocompleteKeyOutcome::PassToTerminal
+            );
+        }
+        assert_eq!(
+            resolve_autocomplete_key(
+                true,
+                true,
+                &Key::Named(Named::ArrowDown),
+                Physical::Code(Code::ArrowDown),
+                Modifiers::SHIFT,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+    }
 }
