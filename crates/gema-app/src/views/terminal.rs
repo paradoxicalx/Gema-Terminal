@@ -2262,6 +2262,80 @@ fn view_broadcast_banner<'a>(
     .into()
 }
 
+const AUTOCOMPLETE_MIN_WIDTH: f32 = 380.0;
+const AUTOCOMPLETE_MAX_WIDTH: f32 = 680.0;
+const AUTOCOMPLETE_MAX_DESC_CHARS: usize = 32;
+const AUTOCOMPLETE_SCROLL_THRESHOLD: usize = 5;
+const AUTOCOMPLETE_SCROLL_GUTTER: f32 = 14.0;
+const AUTOCOMPLETE_ROW_CHROME_PX: f32 = 136.0;
+const AUTOCOMPLETE_CMD_CHAR_PX: f32 = 7.8;
+const AUTOCOMPLETE_DESC_CHAR_PX: f32 = 6.4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AutocompletePopupLayout {
+    pub width: f32,
+    pub scroll_gutter: f32,
+    pub pane_width: f32,
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn compute_autocomplete_popup_layout(
+    suggestions: &[gema_core::autocomplete::AutocompleteSuggestion],
+    cols: u16,
+    cell_w: f32,
+) -> AutocompletePopupLayout {
+    let pane_width = (f32::from(cols) * cell_w + TERMINAL_PADDING_X * 2.0).max(320.0);
+    let max_width = (pane_width - 16.0).clamp(320.0, AUTOCOMPLETE_MAX_WIDTH);
+    let min_width = AUTOCOMPLETE_MIN_WIDTH.min(max_width);
+    let scroll_gutter = if suggestions.len() > AUTOCOMPLETE_SCROLL_THRESHOLD {
+        AUTOCOMPLETE_SCROLL_GUTTER
+    } else {
+        0.0
+    };
+
+    let ideal_width = suggestions
+        .iter()
+        .map(|item| {
+            let cmd_chars = sanitize_single_line(&item.text).chars().count() as f32;
+            let desc_chars = sanitize_single_line(&item.description)
+                .chars()
+                .count()
+                .min(AUTOCOMPLETE_MAX_DESC_CHARS) as f32;
+            AUTOCOMPLETE_ROW_CHROME_PX
+                + scroll_gutter
+                + cmd_chars * AUTOCOMPLETE_CMD_CHAR_PX
+                + desc_chars * AUTOCOMPLETE_DESC_CHAR_PX
+        })
+        .fold(min_width, f32::max);
+
+    AutocompletePopupLayout {
+        width: ideal_width.clamp(min_width, max_width).ceil(),
+        scroll_gutter,
+        pane_width,
+    }
+}
+
+fn format_autocomplete_row_text(
+    item: &gema_core::autocomplete::AutocompleteSuggestion,
+    layout: AutocompletePopupLayout,
+) -> (String, String) {
+    let desc_single = sanitize_single_line(&item.description);
+    let desc_display = truncate_ellipsis(&desc_single, AUTOCOMPLETE_MAX_DESC_CHARS);
+    let desc_px = (desc_display.chars().count() as f32) * AUTOCOMPLETE_DESC_CHAR_PX;
+    let avail_cmd_px =
+        (layout.width - AUTOCOMPLETE_ROW_CHROME_PX - layout.scroll_gutter - desc_px).max(78.0);
+    let max_cmd_chars = ((avail_cmd_px / AUTOCOMPLETE_CMD_CHAR_PX).floor() as usize).max(10);
+    let cmd_single = sanitize_single_line(&item.text);
+    let cmd_display = truncate_ellipsis(&cmd_single, max_cmd_chars);
+    (cmd_display, desc_display)
+}
+
 fn view_autocomplete_popup<'a>(
     app: &'a GemaApp,
     palette: Palette,
@@ -2280,12 +2354,13 @@ fn view_autocomplete_popup<'a>(
         f32::from(app.settings.terminal_font_size),
         app.settings.terminal_line_height,
     );
-    let max_left = (f32::from(session.last_size.cols) * cell_w - 430.0).max(8.0);
+    let layout = compute_autocomplete_popup_layout(suggestions, session.last_size.cols, cell_w);
+    let max_left = (layout.pane_width - layout.width - 8.0).max(8.0);
     let total_rows = session.last_size.rows.max(1) as usize;
     let left =
         (TERMINAL_PADDING_X + session.snapshot.cursor.col as f32 * cell_w).clamp(8.0, max_left);
 
-    let est_height = ((suggestions.len().min(6) as f32) * 32.0 + 38.0).min(240.0);
+    let est_height = ((suggestions.len().min(6) as f32) * 30.0 + 44.0).min(240.0);
     let flip_above = session.snapshot.cursor.row + 7 >= total_rows;
     let top = if flip_above {
         (TERMINAL_PADDING_Y + (session.snapshot.cursor.row as f32) * cell_h - est_height - 4.0)
@@ -2325,7 +2400,11 @@ fn view_autocomplete_popup<'a>(
         let chip = container(
             row![
                 icons::icon(badge_ic, 11.0, badge_fg),
-                text(badge).size(10.0).font(FONT_SEMIBOLD).color(badge_fg),
+                text(badge)
+                    .size(10.0)
+                    .font(FONT_SEMIBOLD)
+                    .color(badge_fg)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -2360,18 +2439,27 @@ fn view_autocomplete_popup<'a>(
             Color::TRANSPARENT
         };
 
+        let (cmd_display, desc_display) = format_autocomplete_row_text(item, layout);
+
         let btn = button(
             row![
                 accent_bar,
                 chip,
-                text(&item.text)
-                    .font(Font::MONOSPACE)
-                    .size(12.5)
-                    .color(palette.fg),
-                space::horizontal(),
-                text(&item.description).size(11.0).color(palette.fg_muted),
+                container(
+                    text(cmd_display)
+                        .font(Font::MONOSPACE)
+                        .size(12.5)
+                        .color(palette.fg)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+                text(desc_display)
+                    .size(11.0)
+                    .color(palette.fg_muted)
+                    .wrapping(text::Wrapping::None),
             ]
-            .spacing(7)
+            .spacing(10)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
@@ -2396,17 +2484,26 @@ fn view_autocomplete_popup<'a>(
         rows_col = rows_col.push(btn);
     }
 
+    let list_body = container(rows_col).width(Length::Fill).padding(Padding {
+        top: 0.0,
+        right: layout.scroll_gutter,
+        bottom: 0.0,
+        left: 0.0,
+    });
+
     let footer_content: Element<'a, Message> = if is_navigating {
         row![
             text("● History Active")
                 .size(10.5)
                 .font(FONT_SEMIBOLD)
-                .color(palette.accent),
+                .color(palette.accent)
+                .wrapping(text::Wrapping::None),
             space::horizontal(),
             text("↑↓ Navigate · Enter Select · Esc Dismiss")
                 .size(10.5)
                 .font(FONT_MEDIUM)
-                .color(palette.fg_muted),
+                .color(palette.fg_muted)
+                .wrapping(text::Wrapping::None),
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -2416,6 +2513,7 @@ fn view_autocomplete_popup<'a>(
             .size(10.5)
             .font(FONT_MEDIUM)
             .color(palette.fg_muted)
+            .wrapping(text::Wrapping::None)
             .into()
     };
 
@@ -2429,12 +2527,12 @@ fn view_autocomplete_popup<'a>(
 
     let card = container(
         column![
-            container(modern_scrollable(rows_col, palette).height(Length::Shrink),).padding(6),
+            container(modern_scrollable(list_body, palette).height(Length::Shrink)).padding(6),
             footer,
         ]
         .spacing(0),
     )
-    .width(Length::Fixed(420.0))
+    .width(Length::Fixed(layout.width))
     .max_height(240.0)
     .style(move |_| container::Style {
         background: Some(Background::Color(palette.bg_elev)),
@@ -2856,4 +2954,89 @@ pub fn view_share_modal<'a>(modal: &'a ShareModalState, palette: Palette) -> Ele
             ..container::Style::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gema_core::autocomplete::{AutocompleteCategory, AutocompleteSuggestion};
+
+    fn make_suggestion(text: &str, description: &str) -> AutocompleteSuggestion {
+        AutocompleteSuggestion {
+            id: "id".to_string(),
+            text: text.to_string(),
+            insert_text: text.to_string(),
+            description: description.to_string(),
+            category: AutocompleteCategory::History,
+            replace_len: 0,
+        }
+    }
+
+    #[test]
+    fn short_suggestions_keep_min_width_without_scroll_gutter() {
+        let items = vec![
+            make_suggestion("agy", "Recent command"),
+            make_suggestion("apt install nmap", "Recent command"),
+        ];
+        let layout = compute_autocomplete_popup_layout(&items, 120, 8.4);
+        assert_eq!(layout.width, AUTOCOMPLETE_MIN_WIDTH);
+        assert_eq!(layout.scroll_gutter, 0.0);
+
+        let (cmd, desc) = format_autocomplete_row_text(&items[1], layout);
+        assert_eq!(cmd, "apt install nmap");
+        assert_eq!(desc, "Recent command");
+    }
+
+    #[test]
+    fn medium_long_suggestion_expands_auto_width_without_truncating_command_or_desc() {
+        let cmd = "accept-edits · Gemini 3.8 Flash · medium";
+        let items = vec![make_suggestion(cmd, "Recent command")];
+        let layout = compute_autocomplete_popup_layout(&items, 120, 8.4);
+        assert!(layout.width > 420.0);
+        assert!(layout.width <= AUTOCOMPLETE_MAX_WIDTH);
+
+        let (cmd_disp, desc_disp) = format_autocomplete_row_text(&items[0], layout);
+        assert_eq!(cmd_disp, cmd);
+        assert_eq!(desc_disp, "Recent command");
+    }
+
+    #[test]
+    fn very_long_suggestion_clamps_to_max_and_pane_width_and_keeps_desc_intact() {
+        let long_cmd = "a".repeat(120);
+        let items = vec![make_suggestion(&long_cmd, "Recent command")];
+
+        let wide = compute_autocomplete_popup_layout(&items, 140, 8.4);
+        assert_eq!(wide.width, AUTOCOMPLETE_MAX_WIDTH);
+        let (cmd_wide, desc_wide) = format_autocomplete_row_text(&items[0], wide);
+        assert!(cmd_wide.ends_with('…'));
+        assert!(cmd_wide.chars().count() < long_cmd.chars().count());
+        assert_eq!(desc_wide, "Recent command");
+
+        let narrow = compute_autocomplete_popup_layout(&items, 50, 8.4);
+        assert_eq!(narrow.width, (narrow.pane_width - 16.0).ceil());
+        assert!(narrow.width < AUTOCOMPLETE_MAX_WIDTH);
+        let (cmd_narrow, desc_narrow) = format_autocomplete_row_text(&items[0], narrow);
+        assert!(cmd_narrow.ends_with('…'));
+        assert_eq!(desc_narrow, "Recent command");
+    }
+
+    #[test]
+    fn more_than_five_suggestions_reserve_scroll_gutter() {
+        let items: Vec<_> = (0..6)
+            .map(|i| make_suggestion(&format!("cmd-{i}"), "Recent command"))
+            .collect();
+        let layout = compute_autocomplete_popup_layout(&items, 120, 8.4);
+        assert_eq!(layout.scroll_gutter, AUTOCOMPLETE_SCROLL_GUTTER);
+    }
+
+    #[test]
+    fn newlines_in_suggestion_are_flattened_to_single_line() {
+        let item = make_suggestion("echo line1\nline2\r\nline3", "Recent\ncommand");
+        let layout = compute_autocomplete_popup_layout(std::slice::from_ref(&item), 120, 8.4);
+        let (cmd, desc) = format_autocomplete_row_text(&item, layout);
+        assert!(!cmd.contains('\n') && !cmd.contains('\r'));
+        assert!(!desc.contains('\n') && !desc.contains('\r'));
+        assert_eq!(cmd, "echo line1 line2 line3");
+        assert_eq!(desc, "Recent command");
+    }
 }
