@@ -77,8 +77,31 @@ pub fn is_broadcast_shortcut(key: &Key, modifiers: Modifiers, is_macos: bool) ->
 
 /// Translates an Iced key press into PTY bytes or a clipboard action, honoring per-host
 /// backspace remapping (`Default` / `Ascii127` -> `0x7F`, `CtrlH` -> `0x08`).
+#[cfg(test)]
 pub fn translate_key_event_with_backspace(
     key: &Key,
+    modifiers: Modifiers,
+    text: Option<&str>,
+    is_macos: bool,
+    backspace: BackspaceMode,
+) -> KeyAction {
+    translate_key_event_full(
+        key,
+        key,
+        keyboard::Location::Standard,
+        modifiers,
+        text,
+        is_macos,
+        backspace,
+    )
+}
+
+/// Translates an Iced key press including `modified_key` and `location` so NumLock-enabled
+/// numpad keys emit digits/operators instead of raw navigation keysyms.
+pub fn translate_key_event_full(
+    key: &Key,
+    modified_key: &Key,
+    location: keyboard::Location,
     modifiers: Modifiers,
     text: Option<&str>,
     is_macos: bool,
@@ -125,7 +148,44 @@ pub fn translate_key_event_with_backspace(
         }
     }
 
-    if let Key::Named(named) = key {
+    // Handle NumLock-enabled numpad keys (and any modified character key) before checking
+    // unmodified `Key::Named`, since Linux XKB reports `NumLock` (`Mod2`) as a modifier and
+    // leaves `key_without_modifiers()` as `ArrowUp`/`Home`/etc.
+    if !modifiers.control() && !modifiers.logo() {
+        let non_control_text = text.filter(|s| !s.is_empty() && !s.chars().all(char::is_control));
+        let numpad_char_text = if location == keyboard::Location::Numpad {
+            non_control_text
+        } else {
+            None
+        };
+        if let Key::Character(ch) = modified_key.as_ref() {
+            let emit = non_control_text.unwrap_or(ch);
+            if !emit.is_empty() {
+                if modifiers.alt() {
+                    let mut bytes = Vec::with_capacity(1 + emit.len());
+                    bytes.push(0x1b);
+                    bytes.extend_from_slice(emit.as_bytes());
+                    return KeyAction::Bytes(bytes);
+                }
+                return KeyAction::Bytes(emit.as_bytes().to_vec());
+            }
+        } else if let Some(raw_text) = numpad_char_text {
+            if modifiers.alt() {
+                let mut bytes = Vec::with_capacity(1 + raw_text.len());
+                bytes.push(0x1b);
+                bytes.extend_from_slice(raw_text.as_bytes());
+                return KeyAction::Bytes(bytes);
+            }
+            return KeyAction::Bytes(raw_text.as_bytes().to_vec());
+        }
+    }
+
+    let effective_named_key = if matches!(modified_key, Key::Unidentified) {
+        key
+    } else {
+        modified_key
+    };
+    if let Key::Named(named) = effective_named_key {
         if *named == Named::Backspace {
             return match backspace {
                 BackspaceMode::CtrlH => KeyAction::Bytes(b"\x08".to_vec()),
@@ -158,7 +218,6 @@ pub fn translate_key_event_with_backspace(
         return KeyAction::Bytes(ch.as_bytes().to_vec());
     }
 
-    let _ = keyboard::Location::Standard;
     KeyAction::Ignore
 }
 
@@ -395,6 +454,65 @@ mod tests {
                 false
             ),
             KeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn numpad_with_numlock_on_emits_digits_instead_of_arrows() {
+        let cases = [
+            (Named::Insert, "0"),
+            (Named::End, "1"),
+            (Named::ArrowDown, "2"),
+            (Named::PageDown, "3"),
+            (Named::ArrowLeft, "4"),
+            (Named::Home, "7"),
+            (Named::ArrowUp, "8"),
+            (Named::PageUp, "9"),
+            (Named::ArrowRight, "6"),
+            (Named::Delete, "."),
+        ];
+        for (raw_named, digit) in cases {
+            assert_eq!(
+                translate_key_event_full(
+                    &Key::Named(raw_named),
+                    &Key::Character(digit.into()),
+                    keyboard::Location::Numpad,
+                    Modifiers::NONE,
+                    Some(digit),
+                    false,
+                    BackspaceMode::Default,
+                ),
+                KeyAction::Bytes(digit.as_bytes().to_vec()),
+                "expected numpad {raw_named:?} with NumLock ON to emit {digit:?}"
+            );
+        }
+        assert_eq!(
+            translate_key_event_full(
+                &Key::Named(Named::Clear),
+                &Key::Character("5".into()),
+                keyboard::Location::Numpad,
+                Modifiers::NONE,
+                Some("5"),
+                false,
+                BackspaceMode::Default,
+            ),
+            KeyAction::Bytes(b"5".to_vec())
+        );
+    }
+
+    #[test]
+    fn numpad_with_numlock_off_emits_navigation_sequences() {
+        assert_eq!(
+            translate_key_event_full(
+                &Key::Named(Named::ArrowUp),
+                &Key::Named(Named::ArrowUp),
+                keyboard::Location::Numpad,
+                Modifiers::NONE,
+                None,
+                false,
+                BackspaceMode::Default,
+            ),
+            KeyAction::Bytes(b"\x1b[A".to_vec())
         );
     }
 }

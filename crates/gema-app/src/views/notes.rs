@@ -1,10 +1,21 @@
 //! Vault Markdown Notes master-detail workspace matching Lintas Terminal (`NotesScreen.tsx`).
 
+use std::time::{Duration, Instant};
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{self, Tree, Widget};
+use iced::advanced::{Clipboard, Shell};
+use iced::mouse;
 use iced::widget::{
     button, column, container, markdown, mouse_area, row, scrollable, space, text, text_editor,
     text_input, Column, Row,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
+use iced::window;
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Point, Rectangle,
+    Size, Vector,
+};
 
 use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, NotesViewMode};
@@ -484,17 +495,29 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
             },
         ];
 
+        let editor_padding = Padding {
+            top: 16.0,
+            right: 20.0,
+            bottom: 16.0,
+            left: 20.0,
+        };
+        let raw_editor = text_editor(&app.notes_ui.editor)
+            .placeholder("Write Markdown notes here…")
+            .on_action(Message::NotesEditorAction)
+            .font(Font::MONOSPACE)
+            .size(13.5)
+            .padding(editor_padding)
+            .height(Length::Fill)
+            .style(notes_editor_style(palette));
         let editor_widget: Element<'a, Message> = mouse_area(
-            container(
-                text_editor(&app.notes_ui.editor)
-                    .placeholder("Write Markdown notes here…")
-                    .on_action(Message::NotesEditorAction)
-                    .font(Font::MONOSPACE)
-                    .size(13.5)
-                    .padding([16, 20])
-                    .height(Length::Fill)
-                    .style(notes_editor_style(palette)),
-            )
+            container(DragAutoScrollEditor {
+                child: raw_editor.into(),
+                padding: editor_padding,
+                on_autoscroll: |lines, drag_point| Message::NotesEditorDragAutoScroll {
+                    lines,
+                    drag_point,
+                },
+            })
             .width(Length::Fill)
             .height(Length::Fill),
         )
@@ -556,6 +579,236 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+const DRAG_AUTOSCROLL_EDGE_PX: f32 = 10.0;
+const DRAG_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(35);
+
+pub(crate) fn compute_drag_autoscroll(
+    bounds: Rectangle,
+    padding: Padding,
+    cursor_pos: Point,
+) -> Option<(i32, Point)> {
+    let text_w = (bounds.width - padding.left - padding.right).max(1.0);
+    let text_h = (bounds.height - padding.top - padding.bottom).max(4.0);
+    let local_x = (cursor_pos.x - (bounds.x + padding.left)).clamp(0.0, text_w);
+    let top_edge = bounds.y + padding.top + DRAG_AUTOSCROLL_EDGE_PX;
+    let bottom_edge = bounds.y + bounds.height - padding.bottom - DRAG_AUTOSCROLL_EDGE_PX;
+
+    if cursor_pos.y < top_edge {
+        let overshoot = top_edge - cursor_pos.y;
+        let lines = -((1 + (overshoot / 32.0).floor() as i32).clamp(1, 5));
+        Some((lines, Point::new(local_x, 2.0)))
+    } else if cursor_pos.y > bottom_edge {
+        let overshoot = cursor_pos.y - bottom_edge;
+        let lines = (1 + (overshoot / 32.0).floor() as i32).clamp(1, 5);
+        Some((lines, Point::new(local_x, (text_h - 2.0).max(2.0))))
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct DragScrollState {
+    dragging: bool,
+    last_scroll: Option<Instant>,
+}
+
+struct DragAutoScrollEditor<'a, Message> {
+    child: Element<'a, Message>,
+    padding: Padding,
+    on_autoscroll: fn(i32, Point) -> Message,
+}
+
+impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer>
+    for DragAutoScrollEditor<'a, Message>
+{
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<DragScrollState>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(DragScrollState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.child.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let state = tree.state.downcast_mut::<DragScrollState>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if cursor.is_over(bounds) {
+                    state.dragging = true;
+                    state.last_scroll = None;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Window(window::Event::Unfocused) => {
+                state.dragging = false;
+                state.last_scroll = None;
+            }
+            _ => {}
+        }
+
+        if !state.dragging {
+            return;
+        }
+        let Some(pos) = cursor.position() else {
+            return;
+        };
+
+        if let Some((lines, drag_point)) = compute_drag_autoscroll(bounds, self.padding, pos) {
+            match event {
+                Event::Window(window::Event::RedrawRequested(now)) => {
+                    let due = state.last_scroll.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= DRAG_AUTOSCROLL_INTERVAL
+                    });
+                    if due {
+                        shell.publish((self.on_autoscroll)(lines, drag_point));
+                        state.last_scroll = Some(*now);
+                    }
+                    shell.request_redraw_at(*now + DRAG_AUTOSCROLL_INTERVAL);
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) if state.last_scroll.is_none() => {
+                    shell.publish((self.on_autoscroll)(lines, drag_point));
+                    state.last_scroll = Some(Instant::now());
+                    shell.request_redraw();
+                }
+                _ => {}
+            }
+        } else if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
+            state.last_scroll = None;
+            if !cursor.is_over(bounds) {
+                let text_w = (bounds.width - self.padding.left - self.padding.right).max(1.0);
+                let text_h = (bounds.height - self.padding.top - self.padding.bottom).max(4.0);
+                let clamped = Point::new(
+                    (pos.x - (bounds.x + self.padding.left)).clamp(0.0, text_w),
+                    (pos.y - (bounds.y + self.padding.top)).clamp(0.0, text_h),
+                );
+                shell.publish((self.on_autoscroll)(0, clamped));
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<DragAutoScrollEditor<'a, Message>> for Element<'a, Message> {
+    fn from(widget: DragAutoScrollEditor<'a, Message>) -> Self {
+        Self::new(widget)
+    }
 }
 
 fn notes_editor_style(
@@ -710,5 +963,42 @@ mod tests {
                 assert_eq!(style.value, palette.fg);
             }
         }
+    }
+
+    #[test]
+    fn drag_autoscroll_computes_upward_and_downward_lines_and_clamped_point() {
+        let bounds = Rectangle::new(Point::new(100.0, 100.0), Size::new(500.0, 300.0));
+        let padding = Padding {
+            top: 16.0,
+            right: 20.0,
+            bottom: 16.0,
+            left: 20.0,
+        };
+
+        // Inside safe middle area -> no auto-scroll
+        assert_eq!(
+            compute_drag_autoscroll(bounds, padding, Point::new(250.0, 220.0)),
+            None
+        );
+
+        // Above top edge -> negative scroll lines and clamped top point
+        let (up_near, up_pt) =
+            compute_drag_autoscroll(bounds, padding, Point::new(80.0, 60.0)).expect("up scroll");
+        assert!(up_near < 0);
+        assert_eq!(up_pt, Point::new(0.0, 2.0));
+
+        // Farther above top edge -> faster negative scroll capped at -5
+        let (up_far, _) =
+            compute_drag_autoscroll(bounds, padding, Point::new(700.0, -80.0)).expect("fast up");
+        assert!(up_far < up_near);
+        assert_eq!(up_far, -5);
+
+        // Below bottom edge -> positive scroll lines and clamped bottom point
+        let (down_lines, down_pt) =
+            compute_drag_autoscroll(bounds, padding, Point::new(700.0, 450.0))
+                .expect("down scroll");
+        assert!(down_lines > 0 && down_lines <= 5);
+        assert_eq!(down_pt.x, 460.0);
+        assert_eq!(down_pt.y, 266.0);
     }
 }

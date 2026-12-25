@@ -7,7 +7,8 @@ pub mod fallback;
 pub mod url_policy;
 
 pub use cdp::{
-    run_cdp_browser_session, BrowserCommand, BrowserConsoleEntry, BrowserContextHit, BrowserEvent,
+    decode_jpeg_to_rgba, is_ignorable_cdp_event, run_cdp_browser_session, BrowserCommand,
+    BrowserConsoleEntry, BrowserContextHit, BrowserCursor, BrowserDecodedFrame, BrowserEvent,
     BrowserMouseButton, BrowserNetworkError, BrowserPageSnapshot,
 };
 pub use discovery::find_chromium_binary;

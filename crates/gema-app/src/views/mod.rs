@@ -29,8 +29,9 @@ use iced::{
 
 use crate::icons;
 use crate::state::{
-    ActiveTab, BrowserState, ContextMenuState, DrawerState, GemaApp, Message, NewTeamVaultModal,
-    Toast, ToastTone, VaultSection, VaultSwitcherAnchor,
+    ActiveTab, BrowserState, ContextMenuItem, ContextMenuState, DetachedTerminalWindow,
+    DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, Toast, ToastTone, VaultSection,
+    VaultSwitcherAnchor,
 };
 use crate::theme::{Palette, ThemeMode};
 
@@ -264,7 +265,15 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
     }
 
     if let Some(menu_state) = &app.context_menu {
-        layers.push(context_menu_overlay(app, palette, menu_state));
+        if menu_state.window_id.is_none() {
+            layers.push(context_menu_overlay(app, palette, menu_state));
+        }
+    }
+
+    if let Some(drag) = &app.tab_drag {
+        if drag.active && drag.cursor_outside_window && drag.source_window.is_none() {
+            layers.push(view_tab_detach_hint(palette));
+        }
     }
 
     if let Some(modal) = &app.active_snippet_run {
@@ -418,109 +427,9 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         tabs_row = tabs_row.push(settings_chip);
     }
 
-    for session in &app.sessions {
+    for session in app.sessions.iter().filter(|s| s.owner_window.is_none()) {
         let is_active = app.active_tab == ActiveTab::Session(session.id);
-        let status_color = session.status_color(palette);
-        let dot = container(space::horizontal().width(Length::Fixed(7.0)))
-            .width(Length::Fixed(7.0))
-            .height(Length::Fixed(7.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(status_color)),
-                border: Border {
-                    radius: 3.5.into(),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            });
-
-        let kind_icon = if session.is_split() {
-            icons::icon(icons::COLUMNS, 13.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
-        } else if session.is_local_only() {
-            icons::icon(
-                icons::TERMINAL_PROMPT,
-                14.0,
-                Color::from_rgba(1.0, 1.0, 1.0, 0.7),
-            )
-        } else {
-            icons::icon(icons::SERVER, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
-        };
-
-        let close_chip = button(centered_icon(
-            icons::CLOSE,
-            13.0,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.82),
-        ))
-        .width(Length::Fixed(20.0))
-        .height(Length::Fixed(20.0))
-        .padding(0)
-        .on_press(Message::CloseSessionTab(session.id))
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(
-                if matches!(status, button::Status::Hovered) {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )),
-            text_color: Color::WHITE,
-            border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
-            },
-            ..button::Style::default()
-        });
-
-        let short_title = truncate_ellipsis(&session.title, 20);
-        let tab_label = text(short_title)
-            .size(13.0)
-            .font(FONT_MEDIUM)
-            .color(palette.titlebar_fg)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::None);
-
-        let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
-
-        let chip = mouse_area(
-            button(
-                container(
-                    row![close_chip, tab_label, right_meta]
-                        .spacing(7)
-                        .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fixed(185.0))
-            .height(Length::Fixed(30.0))
-            .padding(Padding {
-                top: 0.0,
-                right: 8.0,
-                bottom: 0.0,
-                left: 6.0,
-            })
-            .on_press(Message::ActivateTab(ActiveTab::Session(session.id)))
-            .style(move |_, status| {
-                let bg = if is_active {
-                    palette.titlebar_tab_active
-                } else if matches!(status, button::Status::Hovered) {
-                    Color::from_rgb8(0x28, 0x2d, 0x3b)
-                } else {
-                    palette.titlebar_tab
-                };
-                button::Style {
-                    background: Some(Background::Color(bg)),
-                    text_color: palette.titlebar_fg,
-                    border: Border {
-                        radius: 7.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                }
-            }),
-        )
-        .on_middle_press(Message::CloseSessionTab(session.id));
-
+        let chip = view_session_tab_chip(app, session, is_active, None, palette);
         tabs_row = tabs_row.push(chip);
     }
 
@@ -561,6 +470,12 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
 
         let kind_icon = icons::icon(icons::FILE_TEXT, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7));
 
+        let log_ctx = build_common_tab_context_menu(
+            app,
+            ActiveTab::Log(log_tab.id),
+            None,
+            Message::CloseLogTab(log_tab.id),
+        );
         let chip = mouse_area(
             button(
                 container(
@@ -600,7 +515,8 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 }
             }),
         )
-        .on_middle_press(Message::CloseLogTab(log_tab.id));
+        .on_middle_press(Message::CloseLogTab(log_tab.id))
+        .on_right_press(Message::OpenContextMenuFor(None, log_ctx));
 
         tabs_row = tabs_row.push(chip);
     }
@@ -663,6 +579,12 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
 
         let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
 
+        let browser_ctx = build_common_tab_context_menu(
+            app,
+            ActiveTab::Browser(btab.id),
+            None,
+            Message::BrowserCloseTab(btab.id),
+        );
         let chip = mouse_area(
             button(
                 container(
@@ -702,7 +624,8 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 }
             }),
         )
-        .on_middle_press(Message::BrowserCloseTab(btab.id));
+        .on_middle_press(Message::BrowserCloseTab(btab.id))
+        .on_right_press(Message::OpenContextMenuFor(None, browser_ctx));
 
         tabs_row = tabs_row.push(chip);
     }
@@ -1498,8 +1421,546 @@ fn view_sidebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         .into()
 }
 
+fn build_common_tab_context_menu(
+    app: &GemaApp,
+    target: ActiveTab,
+    owner_win: Option<iced::window::Id>,
+    close_msg: Message,
+) -> Vec<ContextMenuItem> {
+    let all_tabs: Vec<ActiveTab> = if owner_win.is_some() {
+        app.sessions
+            .iter()
+            .filter(|t| t.owner_window == owner_win)
+            .map(|t| ActiveTab::Session(t.id))
+            .collect()
+    } else {
+        let mut list: Vec<ActiveTab> = app
+            .sessions
+            .iter()
+            .filter(|t| t.owner_window.is_none())
+            .map(|t| ActiveTab::Session(t.id))
+            .collect();
+        list.extend(app.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
+        list.extend(app.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
+        list
+    };
+    let has_others = all_tabs.iter().any(|t| *t != target);
+    let has_right = all_tabs
+        .iter()
+        .position(|t| *t == target)
+        .is_some_and(|i| i + 1 < all_tabs.len());
+
+    let mut items = vec![ContextMenuItem {
+        label: "Close".to_string(),
+        icon: Some(icons::CLOSE),
+        danger: false,
+        divider_before: true,
+        action: Box::new(close_msg),
+    }];
+    if has_others {
+        items.push(ContextMenuItem {
+            label: "Close other tabs".to_string(),
+            icon: None,
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::CloseOtherTabs(target, owner_win)),
+        });
+    }
+    if has_right {
+        items.push(ContextMenuItem {
+            label: "Close tabs to the right".to_string(),
+            icon: None,
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::CloseTabsToRight(target, owner_win)),
+        });
+    }
+    items
+}
+
+fn view_session_tab_chip<'a>(
+    app: &'a GemaApp,
+    session: &'a SessionTab,
+    is_active: bool,
+    owner_win: Option<iced::window::Id>,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let tab_id = session.id;
+    let status_color = session.status_color(palette);
+    let dot = container(space::horizontal().width(Length::Fixed(7.0)))
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(7.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(status_color)),
+            border: Border {
+                radius: 3.5.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+
+    let kind_icon = if session.is_split() {
+        icons::icon(icons::COLUMNS, 13.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
+    } else if session.is_local_only() {
+        icons::icon(
+            icons::TERMINAL_PROMPT,
+            14.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.7),
+        )
+    } else {
+        icons::icon(icons::SERVER, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
+    };
+
+    let close_chip = button(centered_icon(
+        icons::CLOSE,
+        13.0,
+        Color::from_rgba(1.0, 1.0, 1.0, 0.82),
+    ))
+    .width(Length::Fixed(20.0))
+    .height(Length::Fixed(20.0))
+    .padding(0)
+    .on_press(Message::CloseSessionTab(tab_id))
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    });
+
+    let is_renaming = app
+        .renaming_tab
+        .as_ref()
+        .is_some_and(|(id, _)| *id == tab_id);
+    let is_drag_source = app
+        .tab_drag
+        .as_ref()
+        .is_some_and(|d| d.active && d.source_tab_id == tab_id);
+    let is_drop_target = app
+        .tab_drag
+        .as_ref()
+        .is_some_and(|d| d.active && d.hovered_tab_id == Some(tab_id));
+
+    let same_win_count = app
+        .sessions
+        .iter()
+        .filter(|s| s.owner_window == owner_win)
+        .count();
+
+    let mut ctx_items = vec![
+        ContextMenuItem {
+            label: "Rename".to_string(),
+            icon: Some(icons::PENCIL),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::StartRenameSessionTab(tab_id)),
+        },
+        ContextMenuItem {
+            label: "Duplicate".to_string(),
+            icon: Some(icons::COPY),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::DuplicateSessionTab(tab_id)),
+        },
+        ContextMenuItem {
+            label: "Reconnect".to_string(),
+            icon: Some(icons::REFRESH),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::ReconnectSessionTab(tab_id)),
+        },
+    ];
+    if owner_win.is_none() || same_win_count > 1 {
+        ctx_items.push(ContextMenuItem {
+            label: "Move to New Window".to_string(),
+            icon: Some(icons::EXTERNAL_LINK),
+            danger: false,
+            divider_before: true,
+            action: Box::new(Message::DetachSessionTabToNewWindow(tab_id)),
+        });
+    }
+    if owner_win.is_some() {
+        ctx_items.push(ContextMenuItem {
+            label: "Move to Main Window".to_string(),
+            icon: Some(icons::ARROW_LEFT),
+            danger: false,
+            divider_before: same_win_count <= 1,
+            action: Box::new(Message::MoveSessionTabToWindow {
+                tab_id,
+                target_window: None,
+            }),
+        });
+    }
+    for (idx, dw) in app.detached_windows.iter().enumerate() {
+        if owner_win != Some(dw.window_id) {
+            ctx_items.push(ContextMenuItem {
+                label: format!("Move to Window #{}", idx + 1),
+                icon: Some(icons::EXTERNAL_LINK),
+                danger: false,
+                divider_before: false,
+                action: Box::new(Message::MoveSessionTabToWindow {
+                    tab_id,
+                    target_window: Some(dw.window_id),
+                }),
+            });
+        }
+    }
+    ctx_items.extend(build_common_tab_context_menu(
+        app,
+        ActiveTab::Session(tab_id),
+        owner_win,
+        Message::CloseSessionTab(tab_id),
+    ));
+
+    let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
+
+    let bg = if is_active {
+        palette.titlebar_tab_active
+    } else {
+        palette.titlebar_tab
+    };
+    let effective_bg = if is_drag_source {
+        Color { a: 0.45, ..bg }
+    } else {
+        bg
+    };
+    let border = if is_drop_target {
+        Border {
+            width: 2.0,
+            color: palette.accent,
+            radius: 7.0.into(),
+        }
+    } else {
+        Border {
+            width: 0.0,
+            color: Color::TRANSPARENT,
+            radius: 7.0.into(),
+        }
+    };
+
+    if is_renaming {
+        let draft = app
+            .renaming_tab
+            .as_ref()
+            .map(|(_, d)| d.as_str())
+            .unwrap_or("");
+        let input = text_input("Tab name", draft)
+            .on_input(Message::RenameSessionTabChanged)
+            .on_submit(Message::CommitRenameSessionTab)
+            .size(12.5)
+            .padding([2, 6])
+            .width(Length::Fill)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28)),
+                border: Border {
+                    width: 1.0,
+                    color: palette.accent,
+                    radius: 4.0.into(),
+                },
+                icon: palette.titlebar_fg,
+                placeholder: Color::from_rgba(1.0, 1.0, 1.0, 0.5),
+                value: palette.titlebar_fg,
+                selection: palette.selection_bg,
+            });
+        return container(
+            row![close_chip, input, right_meta]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(185.0))
+        .height(Length::Fixed(30.0))
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 6.0,
+        })
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.titlebar_tab_active)),
+            border,
+            ..container::Style::default()
+        })
+        .into();
+    }
+
+    let short_title = truncate_ellipsis(&session.title, 20);
+    let label_area = mouse_area(
+        container(
+            row![
+                text(short_title)
+                    .size(13.0)
+                    .font(FONT_MEDIUM)
+                    .color(if is_drag_source {
+                        Color {
+                            a: 0.55,
+                            ..palette.titlebar_fg
+                        }
+                    } else {
+                        palette.titlebar_fg
+                    })
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
+                right_meta,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::TabDragStart {
+        tab_id,
+        window_id: owner_win,
+    })
+    .on_release(Message::ActivateTabInWindow(owner_win, tab_id))
+    .on_double_click(Message::StartRenameSessionTab(tab_id))
+    .on_middle_press(Message::CloseSessionTab(tab_id))
+    .on_right_press(Message::OpenContextMenuFor(owner_win, ctx_items))
+    .on_enter(Message::TabDragHoverTab(tab_id))
+    .on_exit(Message::TabDragLeaveTab(tab_id));
+
+    container(
+        row![close_chip, label_area]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(185.0))
+    .height(Length::Fixed(30.0))
+    .padding(Padding {
+        top: 0.0,
+        right: 8.0,
+        bottom: 0.0,
+        left: 6.0,
+    })
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(effective_bg)),
+        border,
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn view_tab_detach_hint<'a>(palette: Palette) -> Element<'a, Message> {
+    container(
+        container(
+            row![
+                icons::icon(icons::EXTERNAL_LINK, 13.0, Color::WHITE),
+                text("Release to open in new window")
+                    .size(12.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(Color::WHITE),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 14])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.accent)),
+            border: Border {
+                radius: 8.0.into(),
+                ..Border::default()
+            },
+            shadow: palette.shadow_popover(),
+            ..container::Style::default()
+        }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Start)
+    .padding(Padding {
+        top: TITLEBAR_HEIGHT + 14.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    })
+    .into()
+}
+
+pub fn view_detached_terminal_window<'a>(
+    app: &'a GemaApp,
+    palette: Palette,
+    win: &'a DetachedTerminalWindow,
+) -> Element<'a, Message> {
+    let win_id = win.window_id;
+    let is_macos = cfg!(target_os = "macos");
+
+    let mut tabs_row = Row::new().spacing(6).align_y(Alignment::Center);
+    for session in app
+        .sessions
+        .iter()
+        .filter(|s| s.owner_window == Some(win_id))
+    {
+        let is_active = win.active_session_id == session.id;
+        tabs_row = tabs_row.push(view_session_tab_chip(
+            app,
+            session,
+            is_active,
+            Some(win_id),
+            palette,
+        ));
+    }
+
+    let add_tab_btn = button(centered_icon(icons::PLUS, 18.0, palette.titlebar_fg))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(Message::OpenNewLocalTabInWindow(Some(win_id)))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: palette.titlebar_fg,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+    let drag_region = mouse_area(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(TITLEBAR_HEIGHT)),
+    )
+    .on_press(Message::DragWindowFor(win_id))
+    .on_double_click(Message::MaximizeWindowFor(win_id));
+
+    let tab_strip = scrollable(
+        row![tabs_row, add_tab_btn]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::hidden(),
+    ))
+    .width(Length::Shrink);
+
+    let tabs_and_drag = container(
+        row![tab_strip, drag_region]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let mut bar = Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(tabs_and_drag);
+
+    if !is_macos {
+        let win_min = icon_btn(
+            icons::MINUS,
+            16.0,
+            palette.titlebar_fg,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+            Message::MinimizeWindowFor(win_id),
+        );
+        let win_max = icon_btn(
+            icons::SQUARE,
+            13.0,
+            palette.titlebar_fg,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+            Message::MaximizeWindowFor(win_id),
+        );
+        let win_close = button(centered_icon(icons::CLOSE, 16.0, Color::WHITE))
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(32.0))
+            .padding(0)
+            .on_press(Message::CloseWindowFor(win_id))
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(
+                    if matches!(status, button::Status::Hovered) {
+                        Color::from_rgb8(0xe5, 0x48, 0x4d)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+        bar = bar.push(
+            row![win_min, win_max, win_close]
+                .spacing(2)
+                .align_y(Alignment::Center),
+        );
+    }
+
+    let padding = if is_macos {
+        Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 78.0,
+        }
+    } else {
+        Padding::from([0.0, 8.0])
+    };
+
+    let titlebar = container(bar)
+        .width(Length::Fill)
+        .height(Length::Fixed(TITLEBAR_HEIGHT))
+        .padding(padding)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.titlebar_bg)),
+            text_color: Some(palette.titlebar_fg),
+            ..container::Style::default()
+        });
+
+    let body = terminal::view_session_tab(app, palette, win.active_session_id);
+    let base = container(
+        column![titlebar, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.bg)),
+        text_color: Some(palette.fg),
+        ..container::Style::default()
+    });
+
+    let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+    if let Some(menu_state) = &app.context_menu {
+        if menu_state.window_id == Some(win_id) {
+            layers.push(context_menu_overlay(app, palette, menu_state));
+        }
+    }
+    if let Some(drag) = &app.tab_drag {
+        if drag.active && drag.cursor_outside_window && drag.source_window == Some(win_id) {
+            layers.push(view_tab_detach_hint(palette));
+        }
+    }
+    stack(layers)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
 fn view_toast_overlay<'a>(palette: Palette, toasts: &'a [Toast]) -> Element<'a, Message> {
-    let mut stack_col = Column::new().spacing(8).align_x(Alignment::End);
+    let mut stack_col = Column::new().spacing(6).align_x(Alignment::End);
     for toast in toasts {
         let accent = match toast.tone {
             ToastTone::Success => palette.ok,
@@ -1512,27 +1973,37 @@ fn view_toast_overlay<'a>(palette: Palette, toasts: &'a [Toast]) -> Element<'a, 
         let banner = mouse_area(
             container(
                 row![
-                    container(space::horizontal().width(Length::Fixed(4.0)))
-                        .width(Length::Fixed(4.0))
+                    container(space::horizontal().width(Length::Fixed(3.0)))
+                        .width(Length::Fixed(3.0))
                         .height(Length::Fill)
                         .style(move |_| container::Style {
                             background: Some(Background::Color(accent)),
                             ..container::Style::default()
                         }),
-                    container(text(&toast.text).size(14.0).color(palette.fg))
-                        .padding([12, 16])
-                        .width(Length::Fill),
+                    container(
+                        row![
+                            text(&toast.text)
+                                .size(12.5)
+                                .color(palette.fg)
+                                .width(Length::Shrink),
+                            icons::icon(icons::CLOSE, 12.0, palette.fg_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12]),
                 ]
                 .align_y(Alignment::Center)
                 .height(Length::Shrink),
             )
-            .max_width(420.0)
+            .max_width(340.0)
             .clip(true)
             .style(move |_| container::Style {
                 background: Some(Background::Color(card_bg)),
                 border: Border {
-                    radius: 8.0.into(),
-                    ..Border::default()
+                    width: 1.0,
+                    color: palette.border,
+                    radius: 7.0.into(),
                 },
                 shadow: palette.shadow_popover(),
                 ..container::Style::default()

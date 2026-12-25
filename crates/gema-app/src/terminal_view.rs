@@ -11,7 +11,7 @@ use iced::widget::pane_grid;
 use iced::window;
 use iced::{font, Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::input::{translate_key_event_with_backspace, KeyAction};
+use crate::input::{translate_key_event_full, KeyAction};
 use crate::theme::{resolve_cell_color_with_theme, TerminalThemeDef};
 
 pub const TERMINAL_PADDING_X: f32 = 6.0;
@@ -68,10 +68,11 @@ pub enum AutocompleteKeyOutcome {
 /// - Plain `Tab` passes through to the terminal for default shell completion.
 /// - `ArrowUp`/`ArrowDown` and `Enter` are consumed only while navigating.
 /// - `Escape` dismisses the popup in both passive and navigating modes.
-pub fn resolve_autocomplete_key(
+pub fn resolve_autocomplete_key_with_modified(
     autocomplete_open: bool,
     autocomplete_navigating: bool,
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
     repeat: bool,
@@ -102,7 +103,12 @@ pub fn resolve_autocomplete_key(
         return AutocompleteKeyOutcome::PassToTerminal;
     }
 
-    match key.as_ref() {
+    let nav_key = if matches!(modified_key, keyboard::Key::Unidentified) {
+        key
+    } else {
+        modified_key
+    };
+    match nav_key.as_ref() {
         keyboard::Key::Named(keyboard::key::Named::Escape) => {
             AutocompleteKeyOutcome::PublishAndCapture(AutocompleteKeyAction::Dismiss)
         }
@@ -117,6 +123,26 @@ pub fn resolve_autocomplete_key(
         }
         _ => AutocompleteKeyOutcome::PassToTerminal,
     }
+}
+
+#[cfg(test)]
+pub fn resolve_autocomplete_key(
+    autocomplete_open: bool,
+    autocomplete_navigating: bool,
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+) -> AutocompleteKeyOutcome {
+    resolve_autocomplete_key_with_modified(
+        autocomplete_open,
+        autocomplete_navigating,
+        key,
+        key,
+        physical_key,
+        modifiers,
+        repeat,
+    )
 }
 
 /// Internal per-canvas interaction state tracked by Iced across frames.
@@ -235,16 +261,18 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
             },
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
+                modified_key,
                 physical_key,
                 modifiers,
+                location,
                 text,
                 repeat,
-                ..
             }) if self.is_focused => {
-                match resolve_autocomplete_key(
+                match resolve_autocomplete_key_with_modified(
                     self.autocomplete_open,
                     self.autocomplete_navigating,
                     key,
+                    modified_key,
                     *physical_key,
                     *modifiers,
                     *repeat,
@@ -281,8 +309,10 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                     AutocompleteKeyOutcome::PassToTerminal => {}
                 }
 
-                match translate_key_event_with_backspace(
+                match translate_key_event_full(
                     key,
+                    modified_key,
+                    *location,
                     *modifiers,
                     text.as_deref(),
                     cfg!(target_os = "macos"),
@@ -810,6 +840,34 @@ mod tests {
                 &Key::Named(Named::ArrowDown),
                 Physical::Code(Code::ArrowDown),
                 Modifiers::SHIFT,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+    }
+
+    #[test]
+    fn autocomplete_ignores_numpad_digits_when_numlock_on() {
+        assert_eq!(
+            resolve_autocomplete_key_with_modified(
+                true,
+                true,
+                &Key::Named(Named::ArrowUp),
+                &Key::Character("8".into()),
+                Physical::Code(Code::Numpad8),
+                Modifiers::NONE,
+                false,
+            ),
+            AutocompleteKeyOutcome::PassToTerminal
+        );
+        assert_eq!(
+            resolve_autocomplete_key_with_modified(
+                true,
+                true,
+                &Key::Named(Named::ArrowDown),
+                &Key::Character("2".into()),
+                Physical::Code(Code::Numpad2),
+                Modifiers::NONE,
                 false,
             ),
             AutocompleteKeyOutcome::PassToTerminal

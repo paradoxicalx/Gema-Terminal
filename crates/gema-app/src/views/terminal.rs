@@ -14,7 +14,7 @@ use crate::icons;
 use crate::session_bridge::PromptKind;
 use crate::state::{
     ActiveShareState, BroadcastScope, GemaApp, Message, PaneSession, PaneStatus, PromptModalState,
-    SessionTab, SessionTarget, ShareModalState, TerminalDrawerTab,
+    SessionTab, SessionTarget, ShareModalState, SplitDropZone, TerminalDrawerTab,
 };
 use crate::terminal_view::{
     terminal_cell_metrics, TerminalCanvas, TERMINAL_PADDING_X, TERMINAL_PADDING_Y,
@@ -121,6 +121,10 @@ pub fn view_session_tab<'a>(
             .align_y(Alignment::Center);
 
             let controls = row![
+                button(icons::icon(icons::EXTERNAL_LINK, 12.0, palette.fg_muted))
+                    .padding([3, 5])
+                    .on_press(Message::DetachPaneToNewTab(tab.id, pane))
+                    .style(transparent_btn(palette)),
                 button(icons::icon(icons::COLUMNS, 13.0, palette.fg_muted))
                     .padding([3, 5])
                     .on_press(Message::OpenSplitTargetMenu(tab.id, pane, Axis::Vertical))
@@ -336,6 +340,115 @@ fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+pub(crate) fn compute_split_drop_zone(
+    bounds: iced::Rectangle,
+    cursor_pos: iced::Point,
+) -> SplitDropZone {
+    let w = bounds.width.max(1.0);
+    let h = bounds.height.max(1.0);
+    let x_ratio = ((cursor_pos.x - bounds.x) / w).clamp(0.0, 1.0);
+    let y_ratio = ((cursor_pos.y - bounds.y) / h).clamp(0.0, 1.0);
+    let dist_left = x_ratio;
+    let dist_right = 1.0 - x_ratio;
+    let dist_top = y_ratio;
+    let dist_bottom = 1.0 - y_ratio;
+    let min_dist = dist_left.min(dist_right).min(dist_top).min(dist_bottom);
+    if min_dist == dist_left {
+        SplitDropZone::Left
+    } else if min_dist == dist_right {
+        SplitDropZone::Right
+    } else if min_dist == dist_top {
+        SplitDropZone::Top
+    } else {
+        SplitDropZone::Bottom
+    }
+}
+
+struct SplitDropOverlayCanvas {
+    tab_id: u64,
+    pane: pane_grid::Pane,
+    hovered_zone: Option<SplitDropZone>,
+    accent: Color,
+}
+
+impl canvas::Program<Message> for SplitDropOverlayCanvas {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if let canvas::Event::Mouse(iced::mouse::Event::CursorMoved { .. }) = event {
+            if let Some(pos) = cursor.position_in(bounds) {
+                let abs_pos = iced::Point::new(bounds.x + pos.x, bounds.y + pos.y);
+                let zone = compute_split_drop_zone(bounds, abs_pos);
+                if self.hovered_zone != Some(zone) {
+                    return Some(canvas::Action::publish(Message::TabDragHoverPane {
+                        tab_id: self.tab_id,
+                        pane: self.pane,
+                        zone,
+                    }));
+                }
+            } else if self.hovered_zone.is_some() {
+                return Some(canvas::Action::publish(Message::TabDragLeavePane(
+                    self.tab_id,
+                    self.pane,
+                )));
+            }
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let Some(zone) = self.hovered_zone else {
+            return vec![frame.into_geometry()];
+        };
+        let (rx, ry, rw, rh) = match zone {
+            SplitDropZone::Left => (0.0, 0.0, bounds.width * 0.5, bounds.height),
+            SplitDropZone::Right => (bounds.width * 0.5, 0.0, bounds.width * 0.5, bounds.height),
+            SplitDropZone::Top => (0.0, 0.0, bounds.width, bounds.height * 0.5),
+            SplitDropZone::Bottom => (0.0, bounds.height * 0.5, bounds.width, bounds.height * 0.5),
+        };
+        let fill = Color {
+            a: 0.22,
+            ..self.accent
+        };
+        frame.fill_rectangle(iced::Point::new(rx, ry), iced::Size::new(rw, rh), fill);
+        let stroke = canvas::Stroke::default()
+            .with_color(self.accent)
+            .with_width(2.0);
+        frame.stroke(
+            &canvas::Path::rectangle(
+                iced::Point::new(rx + 1.0, ry + 1.0),
+                iced::Size::new((rw - 2.0).max(1.0), (rh - 2.0).max(1.0)),
+            ),
+            stroke,
+        );
+        frame.fill_text(canvas::Text {
+            content: zone.label().to_string(),
+            position: iced::Point::new(rx + rw * 0.5, ry + rh * 0.5),
+            color: Color::WHITE,
+            size: iced::Pixels(13.5),
+            font: FONT_SEMIBOLD,
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        vec![frame.into_geometry()]
+    }
 }
 
 fn view_connection_logs_box<'a>(
@@ -633,6 +746,25 @@ fn view_pane_body<'a>(
                     .align_x(Alignment::End)
                     .align_y(Alignment::Start);
                 layers.push(find_overlay.into());
+            }
+            if let Some(drag) = &app.tab_drag {
+                if drag.active && drag.source_tab_id != tab_id {
+                    let hovered_zone = match drag.hovered_pane {
+                        Some((t, p, z)) if t == tab_id && p == pane => Some(z),
+                        _ => None,
+                    };
+                    layers.push(
+                        canvas(SplitDropOverlayCanvas {
+                            tab_id,
+                            pane,
+                            hovered_zone,
+                            accent: palette.accent,
+                        })
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into(),
+                    );
+                }
             }
 
             let term_layer: Element<'a, Message> = if layers.len() == 1 {
@@ -3038,5 +3170,27 @@ mod tests {
         assert!(!desc.contains('\n') && !desc.contains('\r'));
         assert_eq!(cmd, "echo line1 line2 line3");
         assert_eq!(desc, "Recent command");
+    }
+
+    #[test]
+    fn split_drop_zone_resolves_nearest_edge_matching_lintas() {
+        let bounds =
+            iced::Rectangle::new(iced::Point::new(0.0, 0.0), iced::Size::new(400.0, 200.0));
+        assert_eq!(
+            compute_split_drop_zone(bounds, iced::Point::new(20.0, 100.0)),
+            SplitDropZone::Left
+        );
+        assert_eq!(
+            compute_split_drop_zone(bounds, iced::Point::new(380.0, 100.0)),
+            SplitDropZone::Right
+        );
+        assert_eq!(
+            compute_split_drop_zone(bounds, iced::Point::new(200.0, 10.0)),
+            SplitDropZone::Top
+        );
+        assert_eq!(
+            compute_split_drop_zone(bounds, iced::Point::new(200.0, 190.0)),
+            SplitDropZone::Bottom
+        );
     }
 }

@@ -2,24 +2,24 @@
 //! 1. `view_browser_profiles_screen`: Host-like Workspace catalog of persistent Browser Profiles.
 //! 2. `view_browser_tab`: Top-level zero-flicker GPU-allocated CDP viewport + HTTP Reader + AI Inspector.
 
-use gema_browser::BrowserMouseButton;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gema_browser::{BrowserCursor, BrowserMouseButton};
 use gema_core::domain::{BrowserProfile, HostsViewPref, PortForwardType};
 use iced::keyboard;
 use iced::mouse;
-use iced::widget::canvas::{self, Action, Event, Geometry, Program};
+use iced::wgpu;
+use iced::widget::shader::{Action, Pipeline, Primitive, Program, Viewport};
 use iced::widget::{
-    button, column, container, image, mouse_area, row, space, stack, text, text_input, Canvas,
-    Column, Row,
+    button, column, container, mouse_area, row, space, text, text_input, Column, Row, Shader,
 };
-use iced::{
-    Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Rectangle, Renderer,
-    Theme,
-};
+use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Rectangle};
 
 use crate::icons;
 use crate::state::{
-    BrowserEngineMode, BrowserInspectorTab, BrowserState, BrowserSurfaceMsg, BrowserTabState,
-    ContextMenuItem, GemaApp, Message,
+    BrowserEngineMode, BrowserFrameData, BrowserInspectorTab, BrowserState, BrowserSurfaceMsg,
+    BrowserTabState, ContextMenuItem, GemaApp, Message,
 };
 use crate::theme::Palette;
 use crate::views::{
@@ -28,36 +28,431 @@ use crate::views::{
     SIDEBAR_WIDTH,
 };
 
+const MOUSE_MOVE_INTERVAL_HOVER: Duration = Duration::from_millis(16);
+const MOUSE_MOVE_INTERVAL_DRAG: Duration = Duration::from_millis(12);
+const MAX_CACHED_BROWSER_TEXTURES: usize = 16;
+
+pub(crate) fn browser_cursor_to_interaction(cursor: BrowserCursor) -> mouse::Interaction {
+    match cursor {
+        BrowserCursor::Default => mouse::Interaction::Idle,
+        BrowserCursor::Pointer => mouse::Interaction::Pointer,
+        BrowserCursor::Text => mouse::Interaction::Text,
+        BrowserCursor::Crosshair => mouse::Interaction::Crosshair,
+        BrowserCursor::Move => mouse::Interaction::Move,
+        BrowserCursor::Grab => mouse::Interaction::Grab,
+        BrowserCursor::Grabbing => mouse::Interaction::Grabbing,
+        BrowserCursor::NotAllowed => mouse::Interaction::NotAllowed,
+        BrowserCursor::Progress => mouse::Interaction::Progress,
+        BrowserCursor::ResizeHorizontal => mouse::Interaction::ResizingHorizontally,
+        BrowserCursor::ResizeVertical => mouse::Interaction::ResizingVertically,
+        BrowserCursor::ResizeNesw => mouse::Interaction::ResizingDiagonallyUp,
+        BrowserCursor::ResizeNwse => mouse::Interaction::ResizingDiagonallyDown,
+        BrowserCursor::ZoomIn => mouse::Interaction::ZoomIn,
+        BrowserCursor::ZoomOut => mouse::Interaction::ZoomOut,
+    }
+}
+
+pub(crate) fn should_emit_mouse_move(
+    last_pos: Option<(f32, f32)>,
+    last_sent: Option<Instant>,
+    now: Instant,
+    pos: (f32, f32),
+    is_dragging: bool,
+) -> bool {
+    let min_delta = if is_dragging { 1.0 } else { 2.0 };
+    if let Some((lx, ly)) = last_pos {
+        if (pos.0 - lx).abs() < min_delta && (pos.1 - ly).abs() < min_delta {
+            return false;
+        }
+    }
+    let min_interval = if is_dragging {
+        MOUSE_MOVE_INTERVAL_DRAG
+    } else {
+        MOUSE_MOVE_INTERVAL_HOVER
+    };
+    last_sent.is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+}
+
+fn contain_fit_rect(
+    bounds_w: f32,
+    bounds_h: f32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (f32, f32, f32, f32) {
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+    let scale = (bounds_w / fw).min(bounds_h / fh).max(0.001);
+    let render_w = fw * scale;
+    let render_h = fh * scale;
+    let offset_x = (bounds_w - render_w) * 0.5;
+    let offset_y = (bounds_h - render_h) * 0.5;
+    (offset_x, offset_y, render_w, render_h)
+}
+
+const BROWSER_VIEWPORT_WGSL: &str = r#"
+struct Uniforms {
+    scale: vec2<f32>,
+    _pad: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(1) @binding(0) var frame_tex: texture_2d<f32>;
+@group(1) @binding(1) var frame_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+    );
+    var out: VsOut;
+    let p = positions[idx];
+    out.pos = vec4<f32>(p.x * uniforms.scale.x, p.y * uniforms.scale.y, 0.0, 1.0);
+    out.uv = uvs[idx];
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(frame_tex, frame_sampler, in.uv);
+}
+"#;
+
+struct TabTextureEntry {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    last_seq: u64,
+    last_used: u64,
+}
+
+pub struct BrowserViewportPipeline {
+    render_pipeline: wgpu::RenderPipeline,
+    uniform_bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    texture_format: wgpu::TextureFormat,
+    textures: HashMap<u64, TabTextureEntry>,
+    use_counter: u64,
+    active_tab_id: u64,
+}
+
+impl Pipeline for BrowserViewportPipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let texture_format = if format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gema browser viewport uniform layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gema browser viewport texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gema browser viewport uniforms"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gema browser viewport uniform bg"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gema browser viewport sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gema browser viewport shader"),
+            source: wgpu::ShaderSource::Wgsl(BROWSER_VIEWPORT_WGSL.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gema browser viewport pipeline layout"),
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gema browser viewport pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        Self {
+            render_pipeline,
+            uniform_bind_group,
+            uniform_buffer,
+            texture_layout,
+            sampler,
+            texture_format,
+            textures: HashMap::new(),
+            use_counter: 0,
+            active_tab_id: 0,
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.textures.len() > MAX_CACHED_BROWSER_TEXTURES {
+            if let Some((&oldest_id, _)) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.textures.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BrowserViewportPrimitive {
+    tab_id: u64,
+    frame: Option<BrowserFrameData>,
+}
+
+impl Primitive for BrowserViewportPrimitive {
+    type Pipeline = BrowserViewportPipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        pipeline.active_tab_id = self.tab_id;
+        let Some(ref frame) = self.frame else {
+            return;
+        };
+        let expected_len = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        if frame.width == 0 || frame.height == 0 || frame.rgba.len() < expected_len {
+            return;
+        }
+
+        let (_, _, render_w, render_h) = contain_fit_rect(
+            bounds.width.max(1.0),
+            bounds.height.max(1.0),
+            frame.width,
+            frame.height,
+        );
+        let sx = (render_w / bounds.width.max(1.0)).clamp(0.001, 1.0);
+        let sy = (render_h / bounds.height.max(1.0)).clamp(0.001, 1.0);
+        let uniform_bytes: [u8; 16] = {
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&sx.to_ne_bytes());
+            b[4..8].copy_from_slice(&sy.to_ne_bytes());
+            b
+        };
+        queue.write_buffer(&pipeline.uniform_buffer, 0, &uniform_bytes);
+
+        pipeline.use_counter = pipeline.use_counter.wrapping_add(1);
+        let use_counter = pipeline.use_counter;
+
+        let needs_recreate = pipeline
+            .textures
+            .get(&self.tab_id)
+            .is_none_or(|e| e.width != frame.width || e.height != frame.height);
+
+        if needs_recreate {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gema browser tab frame texture"),
+                size: wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: pipeline.texture_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gema browser tab frame bg"),
+                layout: &pipeline.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+                    },
+                ],
+            });
+            pipeline.textures.insert(
+                self.tab_id,
+                TabTextureEntry {
+                    texture,
+                    bind_group,
+                    width: frame.width,
+                    height: frame.height,
+                    last_seq: u64::MAX,
+                    last_used: use_counter,
+                },
+            );
+        }
+
+        if let Some(entry) = pipeline.textures.get_mut(&self.tab_id) {
+            entry.last_used = use_counter;
+            if entry.last_seq != frame.seq {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.rgba[..expected_len],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(frame.width * 4),
+                        rows_per_image: Some(frame.height),
+                    },
+                    wgpu::Extent3d {
+                        width: frame.width,
+                        height: frame.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                entry.last_seq = frame.seq;
+            }
+        }
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Some(entry) = pipeline.textures.get(&self.tab_id) else {
+            return true;
+        };
+        render_pass.set_pipeline(&pipeline.render_pipeline);
+        render_pass.set_bind_group(0, &pipeline.uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, &entry.bind_group, &[]);
+        render_pass.draw(0..6, 0..1);
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 struct BrowserSurfaceState {
     last_tab_id: Option<u64>,
     last_size: Option<(u32, u32)>,
     last_mouse_pos: Option<(f32, f32)>,
+    last_mouse_sent: Option<Instant>,
     pressed_buttons: u32,
     modifiers: keyboard::Modifiers,
-    last_click_time: Option<std::time::Instant>,
+    last_click_time: Option<Instant>,
     last_click_pos: Option<(f32, f32)>,
     last_click_button: Option<BrowserMouseButton>,
     click_count: u32,
 }
 
-struct BrowserInputSurface {
+struct BrowserViewportShader {
     tab_id: u64,
     frame_size: (u32, u32),
+    frame: Option<BrowserFrameData>,
+    cursor: BrowserCursor,
     focused: bool,
 }
 
-impl BrowserInputSurface {
+impl BrowserViewportShader {
     fn map_local_point(&self, bounds: Rectangle, local_x: f32, local_y: f32) -> (f32, f32) {
         let fw = self.frame_size.0.max(1) as f32;
         let fh = self.frame_size.1.max(1) as f32;
-        let scale = (bounds.width / fw).min(bounds.height / fh).max(0.001);
-        let render_w = fw * scale;
-        let render_h = fh * scale;
-        let offset_x = (bounds.width - render_w) * 0.5;
-        let offset_y = (bounds.height - render_h) * 0.5;
-        let x = ((local_x - offset_x) / scale).clamp(0.0, fw);
-        let y = ((local_y - offset_y) / scale).clamp(0.0, fh);
+        let (offset_x, offset_y, render_w, render_h) = contain_fit_rect(
+            bounds.width,
+            bounds.height,
+            self.frame_size.0,
+            self.frame_size.1,
+        );
+        let scale_x = (render_w / fw).max(0.001);
+        let scale_y = (render_h / fh).max(0.001);
+        let x = ((local_x - offset_x) / scale_x).clamp(0.0, fw);
+        let y = ((local_y - offset_y) / scale_y).clamp(0.0, fh);
         (x, y)
     }
 
@@ -123,8 +518,9 @@ pub(crate) fn normalize_wheel_delta(delta: mouse::ScrollDelta, shift: bool) -> (
     (dx, dy)
 }
 
-impl Program<Message> for BrowserInputSurface {
+impl Program<Message> for BrowserViewportShader {
     type State = BrowserSurfaceState;
+    type Primitive = BrowserViewportPrimitive;
 
     fn update(
         &self,
@@ -137,6 +533,7 @@ impl Program<Message> for BrowserInputSurface {
             state.last_tab_id = Some(self.tab_id);
             state.last_size = None;
             state.last_mouse_pos = None;
+            state.last_mouse_sent = None;
             state.pressed_buttons = 0;
             state.last_click_time = None;
             state.last_click_pos = None;
@@ -146,8 +543,8 @@ impl Program<Message> for BrowserInputSurface {
 
         if bounds.width > 10.0 && bounds.height > 10.0 {
             let size = (
-                bounds.width.round().max(360.0) as u32,
-                bounds.height.round().max(240.0) as u32,
+                bounds.width.round().clamp(360.0, 1920.0) as u32,
+                bounds.height.round().clamp(240.0, 1200.0) as u32,
             );
             if state
                 .last_size
@@ -173,13 +570,18 @@ impl Program<Message> for BrowserInputSurface {
                     } else {
                         self.map_point(bounds, cursor)?
                     };
-                    let min_delta = if is_dragging { 1.0 } else { 2.0 };
-                    if let Some((lx, ly)) = state.last_mouse_pos {
-                        if (x - lx).abs() < min_delta && (y - ly).abs() < min_delta {
-                            return None;
-                        }
+                    let now = Instant::now();
+                    if !should_emit_mouse_move(
+                        state.last_mouse_pos,
+                        state.last_mouse_sent,
+                        now,
+                        (x, y),
+                        is_dragging,
+                    ) {
+                        return None;
                     }
                     state.last_mouse_pos = Some((x, y));
+                    state.last_mouse_sent = Some(now);
                     Some(Action::publish(Message::BrowserSurface(
                         BrowserSurfaceMsg::Move {
                             x,
@@ -194,7 +596,7 @@ impl Program<Message> for BrowserInputSurface {
                     let mapped = map_mouse_button(*btn);
                     state.pressed_buttons |= mapped.as_cdp_bit();
 
-                    let now = std::time::Instant::now();
+                    let now = Instant::now();
                     let same_spot = state
                         .last_click_pos
                         .is_some_and(|(lx, ly)| (x - lx).abs() <= 6.0 && (y - ly).abs() <= 6.0);
@@ -210,6 +612,7 @@ impl Program<Message> for BrowserInputSurface {
                     state.last_click_pos = Some((x, y));
                     state.last_click_button = Some(mapped);
                     state.last_mouse_pos = Some((x, y));
+                    state.last_mouse_sent = Some(now);
 
                     Some(
                         Action::publish(Message::BrowserSurface(BrowserSurfaceMsg::Press {
@@ -232,6 +635,8 @@ impl Program<Message> for BrowserInputSurface {
                     } else {
                         self.map_point(bounds, cursor)?
                     };
+                    state.last_mouse_pos = Some((x, y));
+                    state.last_mouse_sent = Some(Instant::now());
                     Some(
                         Action::publish(Message::BrowserSurface(BrowserSurfaceMsg::Release {
                             x,
@@ -262,7 +667,9 @@ impl Program<Message> for BrowserInputSurface {
             },
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
+                modified_key,
                 modifiers,
+                location,
                 text,
                 ..
             }) if self.focused => {
@@ -310,8 +717,13 @@ impl Program<Message> for BrowserInputSurface {
                             None
                         };
                         if let Some(edit_cmd) = cmd {
-                            let (key_str, code_str, vk, _) =
-                                map_keyboard_to_cdp(key, None, *modifiers);
+                            let (key_str, code_str, vk, _) = map_keyboard_to_cdp_full(
+                                key,
+                                modified_key,
+                                *location,
+                                None,
+                                *modifiers,
+                            );
                             return Some(
                                 Action::publish(Message::BrowserSurface(BrowserSurfaceMsg::Key {
                                     key: key_str,
@@ -331,7 +743,12 @@ impl Program<Message> for BrowserInputSurface {
                     return Some(Action::publish(Message::BrowserReload).and_capture());
                 }
                 if modifiers.alt() && !modifiers.control() && !modifiers.logo() {
-                    match key.as_ref() {
+                    let nav_key = if matches!(modified_key, keyboard::Key::Unidentified) {
+                        key
+                    } else {
+                        modified_key
+                    };
+                    match nav_key.as_ref() {
                         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
                             return Some(Action::publish(Message::BrowserBack).and_capture());
                         }
@@ -342,8 +759,13 @@ impl Program<Message> for BrowserInputSurface {
                     }
                 }
 
-                let (key_str, code_str, vk, printable) =
-                    map_keyboard_to_cdp(key, text.as_deref(), *modifiers);
+                let (key_str, code_str, vk, printable) = map_keyboard_to_cdp_full(
+                    key,
+                    modified_key,
+                    *location,
+                    text.as_deref(),
+                    *modifiers,
+                );
                 if key_str.is_empty() && printable.is_none() {
                     return None;
                 }
@@ -366,22 +788,26 @@ impl Program<Message> for BrowserInputSurface {
     fn draw(
         &self,
         _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let frame = canvas::Frame::new(renderer, bounds.size());
-        vec![frame.into_geometry()]
+        _bounds: Rectangle,
+    ) -> Self::Primitive {
+        BrowserViewportPrimitive {
+            tab_id: self.tab_id,
+            frame: self.frame.clone(),
+        }
     }
 
     fn mouse_interaction(
         &self,
         _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        mouse::Interaction::Idle
+        if cursor.is_over(bounds) {
+            browser_cursor_to_interaction(self.cursor)
+        } else {
+            mouse::Interaction::Idle
+        }
     }
 }
 
@@ -393,19 +819,65 @@ fn map_mouse_button(btn: mouse::Button) -> BrowserMouseButton {
     }
 }
 
-pub(crate) fn map_keyboard_to_cdp(
+pub(crate) fn map_keyboard_to_cdp_full(
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
+    location: keyboard::Location,
     text: Option<&str>,
     modifiers: keyboard::Modifiers,
 ) -> (String, String, u32, Option<String>) {
     let suppress_text = modifiers.control() || modifiers.logo() || modifiers.alt();
-    match key.as_ref() {
+    let is_numpad = location == keyboard::Location::Numpad;
+    let non_control_text = text.filter(|t| !t.is_empty() && !t.chars().all(char::is_control));
+
+    if !suppress_text {
+        let char_opt = match modified_key.as_ref() {
+            keyboard::Key::Character(ch) => Some(ch.to_string()),
+            _ if is_numpad => non_control_text.map(ToString::to_string),
+            _ => None,
+        };
+        if let Some(s) = char_opt {
+            let printable = non_control_text
+                .map(ToString::to_string)
+                .or_else(|| (!s.chars().all(char::is_control)).then(|| s.clone()));
+            let first = s.chars().next();
+            let (code, vk) = if is_numpad {
+                match first {
+                    Some(c @ '0'..='9') => {
+                        let digit = c as u32 - '0' as u32;
+                        (format!("Numpad{c}"), 96 + digit)
+                    }
+                    Some('.') | Some(',') => ("NumpadDecimal".into(), 110),
+                    Some('+') => ("NumpadAdd".into(), 107),
+                    Some('-') => ("NumpadSubtract".into(), 109),
+                    Some('*') => ("NumpadMultiply".into(), 106),
+                    Some('/') => ("NumpadDivide".into(), 111),
+                    Some(c) => (String::new(), c.to_ascii_uppercase() as u32),
+                    None => (String::new(), 0),
+                }
+            } else {
+                map_standard_char_code(first)
+            };
+            return (s, code, vk, printable);
+        }
+    }
+
+    let effective_key = if matches!(modified_key, keyboard::Key::Unidentified) {
+        key
+    } else {
+        modified_key
+    };
+    match effective_key.as_ref() {
         keyboard::Key::Named(named) => {
             use keyboard::key::Named;
             match named {
                 Named::Enter => (
                     "Enter".into(),
-                    "Enter".into(),
+                    if is_numpad {
+                        "NumpadEnter".into()
+                    } else {
+                        "Enter".into()
+                    },
                     13,
                     (!suppress_text).then(|| "\r".into()),
                 ),
@@ -435,35 +907,47 @@ pub(crate) fn map_keyboard_to_cdp(
             let printable = if suppress_text {
                 None
             } else {
-                text.filter(|t| !t.is_empty() && !t.chars().all(char::is_control))
+                non_control_text
                     .map(ToString::to_string)
                     .or_else(|| (!s.chars().all(char::is_control)).then(|| s.clone()))
             };
-            let first = s.chars().next();
-            let (code, vk) = match first {
-                Some(c) if c.is_ascii_alphabetic() => {
-                    let up = c.to_ascii_uppercase();
-                    (format!("Key{up}"), up as u32)
-                }
-                Some(c) if c.is_ascii_digit() => (format!("Digit{c}"), c as u32),
-                Some('-') | Some('_') => ("Minus".into(), 189),
-                Some('=') | Some('+') => ("Equal".into(), 187),
-                Some('[') | Some('{') => ("BracketLeft".into(), 219),
-                Some(']') | Some('}') => ("BracketRight".into(), 221),
-                Some('\\') | Some('|') => ("Backslash".into(), 220),
-                Some(';') | Some(':') => ("Semicolon".into(), 186),
-                Some('\'') | Some('"') => ("Quote".into(), 222),
-                Some(',') | Some('<') => ("Comma".into(), 188),
-                Some('.') | Some('>') => ("Period".into(), 190),
-                Some('/') | Some('?') => ("Slash".into(), 191),
-                Some('`') | Some('~') => ("Backquote".into(), 192),
-                Some(c) => (String::new(), c.to_ascii_uppercase() as u32),
-                None => (String::new(), 0),
-            };
+            let (code, vk) = map_standard_char_code(s.chars().next());
             (s, code, vk, printable)
         }
         _ => (String::new(), String::new(), 0, None),
     }
+}
+
+fn map_standard_char_code(first: Option<char>) -> (String, u32) {
+    match first {
+        Some(c) if c.is_ascii_alphabetic() => {
+            let up = c.to_ascii_uppercase();
+            (format!("Key{up}"), up as u32)
+        }
+        Some(c) if c.is_ascii_digit() => (format!("Digit{c}"), c as u32),
+        Some('-') | Some('_') => ("Minus".into(), 189),
+        Some('=') | Some('+') => ("Equal".into(), 187),
+        Some('[') | Some('{') => ("BracketLeft".into(), 219),
+        Some(']') | Some('}') => ("BracketRight".into(), 221),
+        Some('\\') | Some('|') => ("Backslash".into(), 220),
+        Some(';') | Some(':') => ("Semicolon".into(), 186),
+        Some('\'') | Some('"') => ("Quote".into(), 222),
+        Some(',') | Some('<') => ("Comma".into(), 188),
+        Some('.') | Some('>') => ("Period".into(), 190),
+        Some('/') | Some('?') => ("Slash".into(), 191),
+        Some('`') | Some('~') => ("Backquote".into(), 192),
+        Some(c) => (String::new(), c.to_ascii_uppercase() as u32),
+        None => (String::new(), 0),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn map_keyboard_to_cdp(
+    key: &keyboard::Key,
+    text: Option<&str>,
+    modifiers: keyboard::Modifiers,
+) -> (String, String, u32, Option<String>) {
+    map_keyboard_to_cdp_full(key, key, keyboard::Location::Standard, text, modifiers)
 }
 
 /// Workspace catalog of Host-like persistent Browser Profiles (each keeping cookies/cache/logins on disk).
@@ -879,14 +1363,12 @@ pub fn view_browser_tab<'a>(
         })
     });
 
-    let viewport: Element<'a, Message> = if let Some(alloc) = &tab.frame_allocation {
-        let img = image(alloc.handle().clone())
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let overlay = Canvas::new(BrowserInputSurface {
+    let viewport: Element<'a, Message> = if let Some(frame) = &tab.latest_frame {
+        let surface = Shader::new(BrowserViewportShader {
             tab_id: tab.id,
             frame_size: tab.frame_size,
+            frame: Some(frame.clone()),
+            cursor: tab.cursor,
             focused: tab.focused
                 && !app.command_palette.open
                 && app.drawer.is_none()
@@ -894,7 +1376,7 @@ pub fn view_browser_tab<'a>(
         })
         .width(Length::Fill)
         .height(Length::Fill);
-        container(stack![img, overlay])
+        container(surface)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
@@ -1650,5 +2132,105 @@ mod tests {
         );
         assert_eq!(digit_code, "Digit7");
         assert_eq!(digit_vk, '7' as u32);
+    }
+
+    #[test]
+    fn cdp_maps_numpad_digits_when_numlock_on_and_arrows_when_off() {
+        let (k, code, vk, txt) = map_keyboard_to_cdp_full(
+            &keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            &keyboard::Key::Character("8".into()),
+            keyboard::Location::Numpad,
+            Some("8"),
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(k, "8");
+        assert_eq!(code, "Numpad8");
+        assert_eq!(vk, 104);
+        assert_eq!(txt.as_deref(), Some("8"));
+
+        let (k_off, code_off, vk_off, txt_off) = map_keyboard_to_cdp_full(
+            &keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            &keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            keyboard::Location::Numpad,
+            None,
+            keyboard::Modifiers::empty(),
+        );
+        assert_eq!(k_off, "ArrowUp");
+        assert_eq!(code_off, "ArrowUp");
+        assert_eq!(vk_off, 38);
+        assert_eq!(txt_off, None);
+    }
+
+    #[test]
+    fn maps_browser_cursor_to_iced_mouse_interaction() {
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::Default),
+            mouse::Interaction::Idle
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::Pointer),
+            mouse::Interaction::Pointer
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::Text),
+            mouse::Interaction::Text
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::Grab),
+            mouse::Interaction::Grab
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::NotAllowed),
+            mouse::Interaction::NotAllowed
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::ResizeHorizontal),
+            mouse::Interaction::ResizingHorizontally
+        );
+        assert_eq!(
+            browser_cursor_to_interaction(BrowserCursor::ResizeVertical),
+            mouse::Interaction::ResizingVertically
+        );
+    }
+
+    #[test]
+    fn throttles_mouse_move_within_interval_and_maps_contain_coordinates() {
+        let t0 = Instant::now();
+        assert!(should_emit_mouse_move(None, None, t0, (10.0, 10.0), false));
+        // Too soon & small delta -> suppressed
+        assert!(!should_emit_mouse_move(
+            Some((10.0, 10.0)),
+            Some(t0),
+            t0 + Duration::from_millis(5),
+            (30.0, 30.0),
+            false
+        ));
+        // Small delta even after interval -> suppressed
+        assert!(!should_emit_mouse_move(
+            Some((10.0, 10.0)),
+            Some(t0),
+            t0 + Duration::from_millis(30),
+            (11.0, 11.0),
+            false
+        ));
+        // Past interval & significant move -> allowed
+        assert!(should_emit_mouse_move(
+            Some((10.0, 10.0)),
+            Some(t0),
+            t0 + Duration::from_millis(20),
+            (30.0, 30.0),
+            false
+        ));
+        // Drag interval is tighter (12ms)
+        assert!(should_emit_mouse_move(
+            Some((10.0, 10.0)),
+            Some(t0),
+            t0 + Duration::from_millis(13),
+            (12.0, 10.0),
+            true
+        ));
+
+        let (ox, oy, rw, rh) = contain_fit_rect(800.0, 600.0, 1600, 800);
+        assert_eq!((ox, oy, rw, rh), (0.0, 100.0, 800.0, 400.0));
     }
 }

@@ -28,8 +28,8 @@ use gema_ai::tools::{
 };
 use gema_browser::{
     fetch_fallback_page, find_chromium_binary, normalize_browser_url, BrowserCommand,
-    BrowserConsoleEntry, BrowserContextHit, BrowserEvent, BrowserMouseButton, BrowserNetworkError,
-    FallbackPage,
+    BrowserConsoleEntry, BrowserContextHit, BrowserCursor, BrowserEvent, BrowserMouseButton,
+    BrowserNetworkError, FallbackPage,
 };
 use gema_core::ansi::strip_ansi_sequences;
 use gema_core::autocomplete::{
@@ -88,7 +88,6 @@ use gema_sync::share::{
 use gema_term::{CellColor, SearchMatch, SearchOptions, TerminalEngine, TerminalSnapshot};
 use iced::keyboard;
 use iced::widget::canvas::Cache;
-use iced::widget::image as browser_image;
 use iced::widget::markdown;
 use iced::widget::operation;
 use iced::widget::pane_grid::{self, Axis};
@@ -295,11 +294,23 @@ pub enum ToastTone {
     Danger,
 }
 
+impl ToastTone {
+    pub fn default_duration(self) -> Duration {
+        match self {
+            Self::Success | Self::Info => Duration::from_millis(3000),
+            Self::Warning => Duration::from_millis(4000),
+            Self::Danger => Duration::from_millis(5000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub id: u64,
     pub tone: ToastTone,
     pub text: String,
+    pub created_at: Instant,
+    pub duration: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -327,8 +338,49 @@ pub struct ContextMenuItem {
 
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
+    pub window_id: Option<window::Id>,
     pub position: Point,
     pub items: Vec<ContextMenuItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SplitDropZone {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Split Left",
+            Self::Right => "Split Right",
+            Self::Top => "Split Top",
+            Self::Bottom => "Split Bottom",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TabDragState {
+    pub source_tab_id: u64,
+    pub source_window: Option<window::Id>,
+    pub press_pos: Point,
+    pub current_pos: Point,
+    pub current_window: Option<window::Id>,
+    pub active: bool,
+    pub hovered_tab_id: Option<u64>,
+    pub hovered_pane: Option<(u64, pane_grid::Pane, SplitDropZone)>,
+    pub cursor_outside_window: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetachedTerminalWindow {
+    pub window_id: window::Id,
+    pub active_session_id: u64,
+    pub width: f32,
+    pub height: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2016,6 +2068,14 @@ pub enum BrowserSurfaceMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct BrowserFrameData {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BrowserTabState {
     pub id: u64,
     pub profile_id: Option<String>,
@@ -2032,10 +2092,11 @@ pub struct BrowserTabState {
     pub inspector_tab: BrowserInspectorTab,
     pub viewport_width: u32,
     pub viewport_height: u32,
-    pub frame_allocation: Option<browser_image::Allocation>,
+    pub latest_frame: Option<BrowserFrameData>,
+    pub next_frame_seq: u64,
     pub frame_size: (u32, u32),
-    pub frame_allocating: bool,
-    pub pending_frame: Option<(Vec<u8>, u32, u32)>,
+    pub cursor: BrowserCursor,
+    pub screencast_active: bool,
     pub fallback_page: Option<FallbackPage>,
     pub console_logs: Vec<BrowserConsoleEntry>,
     pub network_errors: Vec<BrowserNetworkError>,
@@ -2075,10 +2136,11 @@ impl BrowserTabState {
             inspector_tab: BrowserInspectorTab::Console,
             viewport_width: 1280,
             viewport_height: 800,
-            frame_allocation: None,
+            latest_frame: None,
+            next_frame_seq: 0,
             frame_size: (1280, 800),
-            frame_allocating: false,
-            pending_frame: None,
+            cursor: BrowserCursor::Default,
+            screencast_active: true,
             fallback_page: None,
             console_logs: Vec::new(),
             network_errors: Vec::new(),
@@ -2108,10 +2170,11 @@ impl BrowserTabState {
             inspector_tab: BrowserInspectorTab::Console,
             viewport_width: 1280,
             viewport_height: 800,
-            frame_allocation: None,
+            latest_frame: None,
+            next_frame_seq: 0,
             frame_size: (1280, 800),
-            frame_allocating: false,
-            pending_frame: None,
+            cursor: BrowserCursor::Default,
+            screencast_active: true,
             fallback_page: None,
             console_logs: Vec::new(),
             network_errors: Vec::new(),
@@ -2454,11 +2517,33 @@ impl PaneSession {
 pub struct SessionTab {
     pub id: u64,
     pub title: String,
+    pub custom_title: Option<String>,
+    pub owner_window: Option<window::Id>,
     pub panes: pane_grid::State<PaneSession>,
     pub focused_pane: pane_grid::Pane,
 }
 
 impl SessionTab {
+    pub fn sync_title(&mut self) {
+        if let Some(ref custom) = self.custom_title {
+            if !custom.is_empty() {
+                self.title = custom.clone();
+                return;
+            }
+        }
+        let titles: Vec<String> = self
+            .panes
+            .iter()
+            .map(|(_, p)| p.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        if titles.len() > 1 {
+            self.title = titles.join(" | ");
+        } else if let Some(first) = titles.into_iter().next() {
+            self.title = first;
+        }
+    }
+
     pub fn status_color(&self, palette: crate::theme::Palette) -> iced::Color {
         if let Some(pane) = self.panes.get(self.focused_pane) {
             return match pane.status {
@@ -2497,13 +2582,59 @@ pub enum Message {
     CloseWindow,
     DismissToast,
     DismissToastAt(u64),
+    ToastTick,
     OpenContextMenu(Vec<ContextMenuItem>),
+    OpenContextMenuFor(Option<window::Id>, Vec<ContextMenuItem>),
     CloseContextMenu,
     RunContextMenuItem(Box<Message>),
     ActivateTab(ActiveTab),
+    ActivateTabInWindow(Option<window::Id>, u64),
     OpenNewLocalTab,
+    OpenNewLocalTabInWindow(Option<window::Id>),
     OpenHostTerminal(String),
     CloseSessionTab(u64),
+    StartRenameSessionTab(u64),
+    RenameSessionTabChanged(String),
+    CommitRenameSessionTab,
+    CancelRenameSessionTab,
+    DuplicateSessionTab(u64),
+    ReconnectSessionTab(u64),
+    CloseOtherTabs(ActiveTab, Option<window::Id>),
+    CloseTabsToRight(ActiveTab, Option<window::Id>),
+    DetachPaneToNewTab(u64, pane_grid::Pane),
+    TabDragStart {
+        tab_id: u64,
+        window_id: Option<window::Id>,
+    },
+    TabDragHoverTab(u64),
+    TabDragLeaveTab(u64),
+    TabDragHoverPane {
+        tab_id: u64,
+        pane: pane_grid::Pane,
+        zone: SplitDropZone,
+    },
+    TabDragLeavePane(u64, pane_grid::Pane),
+    TabDragWindowLeft(window::Id),
+    TabDragWindowEntered(window::Id),
+    ReorderSessionTab {
+        source_id: u64,
+        target_id: u64,
+    },
+    MergeSessionTabIntoSplit {
+        source_tab_id: u64,
+        target_tab_id: u64,
+        target_pane: pane_grid::Pane,
+        zone: SplitDropZone,
+    },
+    DetachSessionTabToNewWindow(u64),
+    MoveSessionTabToWindow {
+        tab_id: u64,
+        target_window: Option<window::Id>,
+    },
+    DragWindowFor(window::Id),
+    MinimizeWindowFor(window::Id),
+    MaximizeWindowFor(window::Id),
+    CloseWindowFor(window::Id),
     SelectSection(VaultSection),
     SelectSettingsSection(SettingsSection),
     ToggleTheme,
@@ -2760,6 +2891,10 @@ pub enum Message {
     NotesTagsChanged(String),
     NotesViewModeChanged(NotesViewMode),
     NotesEditorAction(text_editor::Action),
+    NotesEditorDragAutoScroll {
+        lines: i32,
+        drag_point: Point,
+    },
     NotesSave,
     NotesArmDelete,
     NotesCancelDelete,
@@ -3092,12 +3227,6 @@ pub enum Message {
     BrowserAskAi(String),
     BrowserDebugErrorsWithAi,
     BrowserFallbackLoaded(u64, Result<FallbackPage, String>),
-    BrowserFrameAllocated {
-        tab_id: u64,
-        width: u32,
-        height: u32,
-        result: Result<browser_image::Allocation, String>,
-    },
     BrowserRestartEngine,
     BrowserSurface(BrowserSurfaceMsg),
     BrowserFocusSurface,
@@ -3124,6 +3253,7 @@ pub struct GemaApp {
     pub context_menu: Option<ContextMenuState>,
     pub main_window_id: Option<window::Id>,
     pub window_width: f32,
+    pub window_height: f32,
     pub cursor_pos: Point,
     pub team_config: Option<TeamConfig>,
     pub team_vaults: Vec<TeamVault>,
@@ -3205,6 +3335,9 @@ pub struct GemaApp {
     pub active_snippet_run: Option<SnippetRunModalState>,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
+    pub detached_windows: Vec<DetachedTerminalWindow>,
+    pub renaming_tab: Option<(u64, String)>,
+    pub tab_drag: Option<TabDragState>,
     pub browser_profiles: Vec<BrowserProfile>,
     pub browser_profile_search: String,
     pub hovered_browser_profile_id: Option<String>,
@@ -3317,6 +3450,7 @@ impl GemaApp {
             context_menu: None,
             main_window_id: None,
             window_width: 1280.0,
+            window_height: 820.0,
             cursor_pos: Point::ORIGIN,
             team_config: None,
             team_vaults: Vec::new(),
@@ -3398,6 +3532,9 @@ impl GemaApp {
             active_snippet_run: None,
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
+            detached_windows: Vec::new(),
+            renaming_tab: None,
+            tab_drag: None,
             browser_profiles: Vec::new(),
             browser_profile_search: String::new(),
             hovered_browser_profile_id: None,
@@ -3478,6 +3615,12 @@ impl GemaApp {
             let dot = if ed.dirty { "● " } else { "" };
             return format!("{dot}{} — Gema Editor", ed.filename);
         }
+        if let Some(dw) = self.detached_windows.iter().find(|w| w.window_id == win) {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == dw.active_session_id) {
+                return format!("Gema Terminal — {}", tab.title);
+            }
+            return "Gema Terminal".to_string();
+        }
         self.title()
     }
 
@@ -3486,6 +3629,13 @@ impl GemaApp {
             return views::sftp::view_sftp_editor_window(
                 ed,
                 crate::theme::Palette::for_mode(self.theme_mode),
+            );
+        }
+        if let Some(dw) = self.detached_windows.iter().find(|w| w.window_id == win) {
+            return views::view_detached_terminal_window(
+                self,
+                crate::theme::Palette::for_mode(self.theme_mode),
+                dw,
             );
         }
         self.view()
@@ -3497,7 +3647,12 @@ impl GemaApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = event::listen_with(|ev, _status, win_id| match ev {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                modifiers,
+                ..
+            }) => {
                 let is_macos = cfg!(target_os = "macos");
                 let primary_mod = if is_macos {
                     modifiers.logo()
@@ -3511,8 +3666,13 @@ impl GemaApp {
                         keyboard::Key::Character(c)
                             if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("f")
                     );
+                let nav_key = if matches!(modified_key, keyboard::Key::Unidentified) {
+                    &key
+                } else {
+                    &modified_key
+                };
                 let handled_nav = matches!(
-                    key.as_ref(),
+                    nav_key.as_ref(),
                     keyboard::Key::Named(
                         keyboard::key::Named::Escape
                             | keyboard::key::Named::ArrowUp
@@ -3534,9 +3694,14 @@ impl GemaApp {
                     || is_sftp_hidden_shortcut
                     || is_command_palette_shortcut(&key, modifiers, is_macos)
                     || is_broadcast_shortcut(&key, modifiers, is_macos)
-                    || handled_nav
                 {
                     Some(Message::WindowKeyPressed(win_id, key, modifiers))
+                } else if handled_nav {
+                    Some(Message::WindowKeyPressed(
+                        win_id,
+                        nav_key.clone(),
+                        modifiers,
+                    ))
                 } else {
                     None
                 }
@@ -3562,15 +3727,24 @@ impl GemaApp {
             keys,
             ui_events,
         ];
-        if self.ai_panel_resizing {
+        if self.ai_panel_resizing || self.tab_drag.is_some() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::WindowCursorMoved(win_id, position))
                 }
+                iced::Event::Mouse(mouse::Event::CursorLeft) => {
+                    Some(Message::TabDragWindowLeft(win_id))
+                }
+                iced::Event::Mouse(mouse::Event::CursorEntered) => {
+                    Some(Message::TabDragWindowEntered(win_id))
+                }
                 _ => None,
             }));
         }
-        if self.settings.cursor_blink && matches!(self.active_tab, ActiveTab::Session(_)) {
+        if self.settings.cursor_blink
+            && (matches!(self.active_tab, ActiveTab::Session(_))
+                || !self.detached_windows.is_empty())
+        {
             subs.push(
                 iced::time::every(Duration::from_millis(530)).map(|_| Message::CursorBlinkTick),
             );
@@ -3593,6 +3767,9 @@ impl GemaApp {
                 iced::time::every(std::time::Duration::from_secs(1))
                     .map(|_| Message::AutopilotTick),
             );
+        }
+        if !self.toasts.is_empty() {
+            subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::ToastTick));
         }
         Subscription::batch(subs)
     }
@@ -3716,8 +3893,16 @@ impl GemaApp {
                     ed.window_width = width.max(560.0);
                     ed.window_height = height.max(380.0);
                     ed.clamp_scroll_top();
+                } else if let Some(dw) = self
+                    .detached_windows
+                    .iter_mut()
+                    .find(|w| w.window_id == win_id)
+                {
+                    dw.width = width.max(640.0);
+                    dw.height = height.max(420.0);
                 } else if self.main_window_id.is_none() || self.main_window_id == Some(win_id) {
                     self.window_width = width.max(480.0);
+                    self.window_height = height.max(360.0);
                 }
             }
             Message::CursorMoved(pos) => {
@@ -3735,11 +3920,61 @@ impl GemaApp {
                             .clamp(320.0, (self.window_width * 0.8).max(360.0));
                     }
                 }
+                if let Some(drag) = &mut self.tab_drag {
+                    let is_main =
+                        self.main_window_id.is_none() || self.main_window_id == Some(win_id);
+                    let owner = if is_main { None } else { Some(win_id) };
+                    drag.current_pos = pos;
+                    drag.current_window = owner;
+                    drag.cursor_outside_window = false;
+                    let dx = pos.x - drag.press_pos.x;
+                    let dy = pos.y - drag.press_pos.y;
+                    if dx * dx + dy * dy >= 64.0 {
+                        drag.active = true;
+                    }
+                    let (ww, wh) = if let Some(dw) =
+                        self.detached_windows.iter().find(|w| w.window_id == win_id)
+                    {
+                        (dw.width, dw.height)
+                    } else {
+                        (self.window_width, self.window_height)
+                    };
+                    if drag.active
+                        && (pos.y < -24.0
+                            || pos.y > wh + 24.0
+                            || pos.x < -24.0
+                            || pos.x > ww + 24.0)
+                    {
+                        drag.cursor_outside_window = true;
+                    }
+                }
             }
             Message::WindowClosed(closed_id) => {
                 if self.main_window_id == Some(closed_id) {
                     self.close_all_browser_sessions();
-                    return iced::exit();
+                    let detached_ids: Vec<window::Id> =
+                        self.detached_windows.iter().map(|w| w.window_id).collect();
+                    let mut tasks: Vec<Task<Message>> =
+                        detached_ids.into_iter().map(window::close).collect();
+                    tasks.push(iced::exit());
+                    return Task::batch(tasks);
+                }
+                if self
+                    .detached_windows
+                    .iter()
+                    .any(|w| w.window_id == closed_id)
+                {
+                    let owned_tab_ids: Vec<u64> = self
+                        .sessions
+                        .iter()
+                        .filter(|t| t.owner_window == Some(closed_id))
+                        .map(|t| t.id)
+                        .collect();
+                    self.detached_windows.retain(|w| w.window_id != closed_id);
+                    for tid in owned_tab_ids {
+                        let _ = self.close_session_tab(tid);
+                    }
+                    return Task::none();
                 }
                 self.sftp_editors.retain(|e| e.window_id != closed_id);
             }
@@ -3783,6 +4018,54 @@ impl GemaApp {
             }
             Message::GlobalMouseUp => {
                 self.ai_panel_resizing = false;
+                if let Some(drag) = self.tab_drag.take() {
+                    if drag.active {
+                        if let Some((target_tab_id, target_pane, zone)) = drag.hovered_pane {
+                            if target_tab_id != drag.source_tab_id {
+                                return self.merge_session_tab_into_split(
+                                    drag.source_tab_id,
+                                    target_tab_id,
+                                    target_pane,
+                                    zone,
+                                );
+                            }
+                        } else if let Some(target_id) = drag.hovered_tab_id {
+                            if target_id != drag.source_tab_id {
+                                let target_win = self
+                                    .sessions
+                                    .iter()
+                                    .find(|t| t.id == target_id)
+                                    .and_then(|t| t.owner_window);
+                                if target_win == drag.source_window {
+                                    self.reorder_session_tab(drag.source_tab_id, target_id);
+                                } else {
+                                    return self.move_session_tab_to_window(
+                                        drag.source_tab_id,
+                                        target_win,
+                                    );
+                                }
+                            }
+                        } else if drag.cursor_outside_window {
+                            let same_win_count = self
+                                .sessions
+                                .iter()
+                                .filter(|t| t.owner_window == drag.source_window)
+                                .count();
+                            if drag.source_window.is_none() || same_win_count > 1 {
+                                return self.detach_session_tab_to_new_window(drag.source_tab_id);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::DragWindowFor(win_id) => return window::drag(win_id),
+            Message::MinimizeWindowFor(win_id) => return window::minimize(win_id, true),
+            Message::MaximizeWindowFor(win_id) => return window::toggle_maximize(win_id),
+            Message::CloseWindowFor(win_id) => {
+                if self.main_window_id == Some(win_id) {
+                    self.close_all_browser_sessions();
+                }
+                return window::close(win_id);
             }
             Message::DragWindow => {
                 return if let Some(id) = self.main_window_id {
@@ -3821,6 +4104,9 @@ impl GemaApp {
             Message::DismissToastAt(id) => {
                 self.toasts.retain(|t| t.id != id);
             }
+            Message::ToastTick => {
+                self.prune_expired_toasts(Instant::now());
+            }
             Message::OpenContextMenu(items) => {
                 self.vault_switcher_open = false;
                 self.tag_popover_open = false;
@@ -3828,7 +4114,21 @@ impl GemaApp {
                 self.pf_new_menu_open = false;
                 self.pf_sort_menu_open = false;
                 self.context_menu = Some(ContextMenuState {
+                    window_id: None,
                     position: last_cursor_pos_for(self.main_window_id).unwrap_or(self.cursor_pos),
+                    items,
+                });
+            }
+            Message::OpenContextMenuFor(window_id, items) => {
+                self.vault_switcher_open = false;
+                self.tag_popover_open = false;
+                self.keychain_new_menu_open = false;
+                self.pf_new_menu_open = false;
+                self.pf_sort_menu_open = false;
+                let target_win = window_id.or(self.main_window_id);
+                self.context_menu = Some(ContextMenuState {
+                    window_id,
+                    position: last_cursor_pos_for(target_win).unwrap_or(self.cursor_pos),
                     items,
                 });
             }
@@ -3855,7 +4155,6 @@ impl GemaApp {
                     if let Some(btab) = self.browser.tab_mut(bid) {
                         btab.focused = true;
                     }
-                    return self.flush_active_browser_pending_frame();
                 }
                 if let ActiveTab::Log(tab_id) = tab {
                     if let Some(log_id) = self
@@ -4277,9 +4576,156 @@ impl GemaApp {
             Message::ArmDrawerDelete => self.drawer_confirm_delete = true,
             Message::CancelDrawerDelete => self.drawer_confirm_delete = false,
 
+            Message::ActivateTabInWindow(win_opt, tab_id) => {
+                if let Some(win_id) = win_opt {
+                    if let Some(dw) = self
+                        .detached_windows
+                        .iter_mut()
+                        .find(|w| w.window_id == win_id)
+                    {
+                        dw.active_session_id = tab_id;
+                    }
+                    self.terminal_keyboard_focused = true;
+                    return unfocus_all_inputs();
+                }
+                return self.update(Message::ActivateTab(ActiveTab::Session(tab_id)));
+            }
             Message::OpenNewLocalTab => self.open_local_tab(),
+            Message::OpenNewLocalTabInWindow(win_opt) => {
+                self.open_local_tab_in_window(win_opt);
+            }
             Message::OpenHostTerminal(host_id) => self.open_host_tab(&host_id),
-            Message::CloseSessionTab(tab_id) => self.close_session_tab(tab_id),
+            Message::CloseSessionTab(tab_id) => return self.close_session_tab(tab_id),
+            Message::StartRenameSessionTab(tab_id) => {
+                if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id) {
+                    let seed = tab
+                        .custom_title
+                        .clone()
+                        .unwrap_or_else(|| tab.title.clone());
+                    self.renaming_tab = Some((tab_id, seed));
+                }
+            }
+            Message::RenameSessionTabChanged(val) => {
+                if let Some((_, draft)) = &mut self.renaming_tab {
+                    *draft = val.chars().take(60).collect();
+                }
+            }
+            Message::CommitRenameSessionTab => {
+                if let Some((tab_id, draft)) = self.renaming_tab.take() {
+                    self.rename_session_tab(tab_id, &draft);
+                }
+            }
+            Message::CancelRenameSessionTab => {
+                self.renaming_tab = None;
+            }
+            Message::DuplicateSessionTab(tab_id) => {
+                self.duplicate_session_tab(tab_id);
+            }
+            Message::ReconnectSessionTab(tab_id) => {
+                self.reconnect_session_tab(tab_id);
+            }
+            Message::CloseOtherTabs(keep, owner_win) => {
+                return self.close_other_tabs(keep, owner_win);
+            }
+            Message::CloseTabsToRight(anchor, owner_win) => {
+                return self.close_tabs_to_right(anchor, owner_win);
+            }
+            Message::DetachPaneToNewTab(tab_id, pane) => {
+                self.detach_pane_to_new_tab(tab_id, pane);
+            }
+            Message::TabDragStart { tab_id, window_id } => {
+                let target_win = window_id.or(self.main_window_id);
+                let press_pos = last_cursor_pos_for(target_win).unwrap_or(self.cursor_pos);
+                self.tab_drag = Some(TabDragState {
+                    source_tab_id: tab_id,
+                    source_window: window_id,
+                    press_pos,
+                    current_pos: press_pos,
+                    current_window: window_id,
+                    active: false,
+                    hovered_tab_id: None,
+                    hovered_pane: None,
+                    cursor_outside_window: false,
+                });
+            }
+            Message::TabDragHoverTab(tab_id) => {
+                if let Some(drag) = &mut self.tab_drag {
+                    if drag.source_tab_id != tab_id {
+                        drag.hovered_tab_id = Some(tab_id);
+                        drag.hovered_pane = None;
+                    }
+                }
+            }
+            Message::TabDragLeaveTab(tab_id) => {
+                if let Some(drag) = &mut self.tab_drag {
+                    if drag.hovered_tab_id == Some(tab_id) {
+                        drag.hovered_tab_id = None;
+                    }
+                }
+            }
+            Message::TabDragHoverPane { tab_id, pane, zone } => {
+                if let Some(drag) = &mut self.tab_drag {
+                    if drag.source_tab_id != tab_id {
+                        drag.hovered_pane = Some((tab_id, pane, zone));
+                        drag.hovered_tab_id = None;
+                    }
+                }
+            }
+            Message::TabDragLeavePane(tab_id, pane) => {
+                if let Some(drag) = &mut self.tab_drag {
+                    if matches!(drag.hovered_pane, Some((t, p, _)) if t == tab_id && p == pane) {
+                        drag.hovered_pane = None;
+                    }
+                }
+            }
+            Message::TabDragWindowLeft(win_id) => {
+                if let Some(drag) = &mut self.tab_drag {
+                    let is_main =
+                        self.main_window_id.is_none() || self.main_window_id == Some(win_id);
+                    let owner = if is_main { None } else { Some(win_id) };
+                    if drag.active && drag.current_window == owner {
+                        drag.cursor_outside_window = true;
+                        drag.hovered_tab_id = None;
+                        drag.hovered_pane = None;
+                    }
+                }
+            }
+            Message::TabDragWindowEntered(win_id) => {
+                if let Some(drag) = &mut self.tab_drag {
+                    let is_main =
+                        self.main_window_id.is_none() || self.main_window_id == Some(win_id);
+                    drag.current_window = if is_main { None } else { Some(win_id) };
+                    drag.cursor_outside_window = false;
+                }
+            }
+            Message::ReorderSessionTab {
+                source_id,
+                target_id,
+            } => {
+                self.reorder_session_tab(source_id, target_id);
+            }
+            Message::MergeSessionTabIntoSplit {
+                source_tab_id,
+                target_tab_id,
+                target_pane,
+                zone,
+            } => {
+                return self.merge_session_tab_into_split(
+                    source_tab_id,
+                    target_tab_id,
+                    target_pane,
+                    zone,
+                );
+            }
+            Message::DetachSessionTabToNewWindow(tab_id) => {
+                return self.detach_session_tab_to_new_window(tab_id);
+            }
+            Message::MoveSessionTabToWindow {
+                tab_id,
+                target_window,
+            } => {
+                return self.move_session_tab_to_window(tab_id, target_window);
+            }
             Message::QuickConnectSubmit => self.handle_quick_connect(),
 
             Message::OpenNewHostDrawer
@@ -4485,6 +4931,7 @@ impl GemaApp {
             | Message::NotesTagsChanged(_)
             | Message::NotesViewModeChanged(_)
             | Message::NotesEditorAction(_)
+            | Message::NotesEditorDragAutoScroll { .. }
             | Message::NotesSave
             | Message::NotesArmDelete
             | Message::NotesCancelDelete
@@ -4789,7 +5236,6 @@ impl GemaApp {
             | Message::BrowserAskAi(_)
             | Message::BrowserDebugErrorsWithAi
             | Message::BrowserFallbackLoaded(_, _)
-            | Message::BrowserFrameAllocated { .. }
             | Message::BrowserRestartEngine
             | Message::BrowserSurface(_)
             | Message::BrowserFocusSurface
@@ -4898,17 +5344,34 @@ impl GemaApp {
     }
 
     pub fn set_toast(&mut self, tone: ToastTone, text: impl Into<String>) {
+        let now = Instant::now();
+        let text = text.into();
+        let duration = tone.default_duration();
+        if let Some(last) = self.toasts.last_mut() {
+            if last.tone == tone && last.text == text {
+                last.created_at = now;
+                last.duration = duration;
+                return;
+            }
+        }
         let id = self.next_toast_id;
         self.next_toast_id += 1;
         self.toasts.push(Toast {
             id,
             tone,
-            text: text.into(),
+            text,
+            created_at: now,
+            duration,
         });
-        if self.toasts.len() > 4 {
-            let overflow = self.toasts.len() - 4;
+        if self.toasts.len() > 3 {
+            let overflow = self.toasts.len() - 3;
             self.toasts.drain(0..overflow);
         }
+    }
+
+    pub fn prune_expired_toasts(&mut self, now: Instant) {
+        self.toasts
+            .retain(|t| now.saturating_duration_since(t.created_at) < t.duration);
     }
 
     fn apply_settings_update(&mut self, mutate: impl FnOnce(&mut Settings)) {
@@ -6097,6 +6560,10 @@ impl GemaApp {
     }
 
     fn open_local_tab(&mut self) {
+        self.open_local_tab_in_window(None);
+    }
+
+    fn open_local_tab_in_window(&mut self, owner_window: Option<window::Id>) {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let pane_id = self.next_pane_id;
@@ -6115,10 +6582,22 @@ impl GemaApp {
         self.sessions.push(SessionTab {
             id: tab_id,
             title: "Local terminal".to_string(),
+            custom_title: None,
+            owner_window,
             panes,
             focused_pane,
         });
-        self.active_tab = ActiveTab::Session(tab_id);
+        if let Some(win_id) = owner_window {
+            if let Some(dw) = self
+                .detached_windows
+                .iter_mut()
+                .find(|w| w.window_id == win_id)
+            {
+                dw.active_session_id = tab_id;
+            }
+        } else {
+            self.active_tab = ActiveTab::Session(tab_id);
+        }
         self.terminal_keyboard_focused = true;
         self.drawer = None;
     }
@@ -6161,6 +6640,8 @@ impl GemaApp {
             self.sessions.push(SessionTab {
                 id: tab_id,
                 title: host.label,
+                custom_title: None,
+                owner_window: None,
                 panes,
                 focused_pane,
             });
@@ -6239,6 +6720,8 @@ impl GemaApp {
         self.sessions.push(SessionTab {
             id: tab_id,
             title: host.label,
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -6349,6 +6832,8 @@ impl GemaApp {
         self.sessions.push(SessionTab {
             id: tab_id,
             title,
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -6383,6 +6868,8 @@ impl GemaApp {
         self.sessions.push(SessionTab {
             id: tab_id,
             title,
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -6554,6 +7041,8 @@ impl GemaApp {
         self.sessions.push(SessionTab {
             id: tab_id,
             title,
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -6607,9 +7096,11 @@ impl GemaApp {
         }
     }
 
-    fn close_session_tab(&mut self, tab_id: u64) {
+    fn close_session_tab(&mut self, tab_id: u64) -> Task<Message> {
+        let mut close_win_task = Task::none();
         if let Some(pos) = self.sessions.iter().position(|t| t.id == tab_id) {
             let mut tab = self.sessions.remove(pos);
+            let owner_window = tab.owner_window;
             for (_, pane) in tab.panes.iter_mut() {
                 if let Ok(mut mgr) = self.autopilot.lock() {
                     mgr.disable(pane.id);
@@ -6635,15 +7126,442 @@ impl GemaApp {
                 self.browser_profiles = profiles;
             }
             self.refresh_session_logs();
-            if self.active_tab == ActiveTab::Session(tab_id) {
+            if self
+                .renaming_tab
+                .as_ref()
+                .is_some_and(|(id, _)| *id == tab_id)
+            {
+                self.renaming_tab = None;
+            }
+            if let Some(win_id) = owner_window {
+                close_win_task = self.reconcile_detached_window_after_removal(win_id, Some(tab_id));
+            } else if self.active_tab == ActiveTab::Session(tab_id) {
                 self.active_tab = self
                     .sessions
-                    .last()
+                    .iter()
+                    .rev()
+                    .find(|t| t.owner_window.is_none())
                     .map(|t| ActiveTab::Session(t.id))
                     .unwrap_or(ActiveTab::Vaults);
             }
             self.sync_ai_chat_context();
         }
+        close_win_task
+    }
+
+    fn reconcile_detached_window_after_removal(
+        &mut self,
+        win_id: window::Id,
+        removed_tab_id: Option<u64>,
+    ) -> Task<Message> {
+        let next_tab_id = self
+            .sessions
+            .iter()
+            .rev()
+            .find(|t| t.owner_window == Some(win_id))
+            .map(|t| t.id);
+        match next_tab_id {
+            Some(next_id) => {
+                if let Some(dw) = self
+                    .detached_windows
+                    .iter_mut()
+                    .find(|w| w.window_id == win_id)
+                {
+                    if removed_tab_id.is_none() || Some(dw.active_session_id) == removed_tab_id {
+                        dw.active_session_id = next_id;
+                    }
+                }
+                Task::none()
+            }
+            None => {
+                self.detached_windows.retain(|w| w.window_id != win_id);
+                window::close(win_id)
+            }
+        }
+    }
+
+    pub fn rename_session_tab(&mut self, tab_id: u64, raw_title: &str) {
+        let trimmed: String = raw_title.trim().chars().take(60).collect();
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
+            tab.custom_title = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            tab.sync_title();
+        }
+    }
+
+    fn duplicate_session_tab(&mut self, tab_id: u64) {
+        let Some((target, owner_window)) =
+            self.sessions.iter().find(|t| t.id == tab_id).and_then(|t| {
+                t.panes
+                    .get(t.focused_pane)
+                    .map(|p| (p.target.clone(), t.owner_window))
+            })
+        else {
+            return;
+        };
+        let prev_len = self.sessions.len();
+        match target {
+            SessionTarget::SavedHost(host_id) => self.open_host_tab(&host_id),
+            SessionTarget::QuickSsh {
+                host,
+                port,
+                username,
+            } => self.open_quick_ssh_or_mosh_tab(host, port, username, false),
+            SessionTarget::QuickMosh {
+                host,
+                port,
+                username,
+            } => self.open_quick_ssh_or_mosh_tab(host, port, username, true),
+            SessionTarget::QuickTelnet {
+                host,
+                port,
+                username,
+            } => self.open_quick_telnet_tab(host, port, username),
+            SessionTarget::Serial(cfg) => {
+                self.open_serial_tab(cfg);
+            }
+            SessionTarget::Local => self.open_local_tab_in_window(owner_window),
+        }
+        if owner_window.is_some() && self.sessions.len() > prev_len {
+            if let Some(new_tab) = self.sessions.last_mut() {
+                new_tab.owner_window = owner_window;
+                let new_id = new_tab.id;
+                if let Some(win_id) = owner_window {
+                    if let Some(dw) = self
+                        .detached_windows
+                        .iter_mut()
+                        .find(|w| w.window_id == win_id)
+                    {
+                        dw.active_session_id = new_id;
+                    }
+                }
+            }
+            self.active_tab = self
+                .sessions
+                .iter()
+                .rev()
+                .find(|t| t.owner_window.is_none())
+                .map(|t| ActiveTab::Session(t.id))
+                .unwrap_or(ActiveTab::Vaults);
+        }
+    }
+
+    fn reconnect_session_tab(&mut self, tab_id: u64) {
+        let Some(pane_id) = self
+            .sessions
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.panes.get(t.focused_pane))
+            .map(|p| p.id)
+        else {
+            return;
+        };
+        self.reconnect_pane(tab_id, pane_id);
+    }
+
+    fn window_closable_tabs(&self, owner_win: Option<window::Id>) -> Vec<ActiveTab> {
+        if owner_win.is_some() {
+            return self
+                .sessions
+                .iter()
+                .filter(|t| t.owner_window == owner_win)
+                .map(|t| ActiveTab::Session(t.id))
+                .collect();
+        }
+        let mut tabs: Vec<ActiveTab> = self
+            .sessions
+            .iter()
+            .filter(|t| t.owner_window.is_none())
+            .map(|t| ActiveTab::Session(t.id))
+            .collect();
+        tabs.extend(self.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
+        tabs.extend(self.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
+        tabs
+    }
+
+    fn close_active_tab_entry(&mut self, tab: ActiveTab) -> Task<Message> {
+        match tab {
+            ActiveTab::Session(id) => self.close_session_tab(id),
+            ActiveTab::Log(id) => self.update(Message::CloseLogTab(id)),
+            ActiveTab::Browser(id) => self.handle_browser_message(Message::BrowserCloseTab(id)),
+            ActiveTab::Vaults | ActiveTab::Sftp | ActiveTab::Settings => Task::none(),
+        }
+    }
+
+    fn close_other_tabs(
+        &mut self,
+        keep: ActiveTab,
+        owner_win: Option<window::Id>,
+    ) -> Task<Message> {
+        let to_close: Vec<ActiveTab> = self
+            .window_closable_tabs(owner_win)
+            .into_iter()
+            .filter(|t| *t != keep)
+            .collect();
+        let mut tasks = Vec::new();
+        for t in to_close {
+            tasks.push(self.close_active_tab_entry(t));
+        }
+        Task::batch(tasks)
+    }
+
+    fn close_tabs_to_right(
+        &mut self,
+        anchor: ActiveTab,
+        owner_win: Option<window::Id>,
+    ) -> Task<Message> {
+        let tabs = self.window_closable_tabs(owner_win);
+        let Some(pos) = tabs.iter().position(|t| *t == anchor) else {
+            return Task::none();
+        };
+        let to_close: Vec<ActiveTab> = tabs.into_iter().skip(pos + 1).collect();
+        let mut tasks = Vec::new();
+        for t in to_close {
+            tasks.push(self.close_active_tab_entry(t));
+        }
+        Task::batch(tasks)
+    }
+
+    pub fn reorder_session_tab(&mut self, source_id: u64, target_id: u64) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(src_idx) = self.sessions.iter().position(|t| t.id == source_id) else {
+            return;
+        };
+        let Some(dst_idx) = self.sessions.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        if self.sessions[src_idx].owner_window != self.sessions[dst_idx].owner_window {
+            return;
+        }
+        let tab = self.sessions.remove(src_idx);
+        let insert_idx = dst_idx.min(self.sessions.len());
+        self.sessions.insert(insert_idx, tab);
+    }
+
+    pub fn merge_session_tab_into_split(
+        &mut self,
+        source_tab_id: u64,
+        target_tab_id: u64,
+        target_pane: pane_grid::Pane,
+        zone: SplitDropZone,
+    ) -> Task<Message> {
+        if source_tab_id == target_tab_id {
+            return Task::none();
+        }
+        let Some(src_idx) = self.sessions.iter().position(|t| t.id == source_tab_id) else {
+            return Task::none();
+        };
+        if !self.sessions.iter().any(|t| t.id == target_tab_id) {
+            return Task::none();
+        }
+        let source_tab = self.sessions.remove(src_idx);
+        let src_owner = source_tab.owner_window;
+        let source_panes: Vec<PaneSession> = source_tab.panes.panes.into_values().collect();
+        if source_panes.is_empty() {
+            return Task::none();
+        }
+        let axis = match zone {
+            SplitDropZone::Left | SplitDropZone::Right => Axis::Vertical,
+            SplitDropZone::Top | SplitDropZone::Bottom => Axis::Horizontal,
+        };
+        let swap_first = matches!(zone, SplitDropZone::Left | SplitDropZone::Top);
+        let target_owner = {
+            let Some(target_tab) = self.sessions.iter_mut().find(|t| t.id == target_tab_id) else {
+                return Task::none();
+            };
+            let mut anchor_pane = if target_tab.panes.get(target_pane).is_some() {
+                target_pane
+            } else {
+                target_tab.focused_pane
+            };
+            let mut last_new = anchor_pane;
+            for (idx, pane_session) in source_panes.into_iter().enumerate() {
+                let split_axis = if idx == 0 { axis } else { Axis::Vertical };
+                if let Some((new_pane, _)) =
+                    target_tab
+                        .panes
+                        .split(split_axis, anchor_pane, pane_session)
+                {
+                    if idx == 0 && swap_first {
+                        target_tab.panes.swap(anchor_pane, new_pane);
+                    }
+                    anchor_pane = new_pane;
+                    last_new = new_pane;
+                }
+            }
+            target_tab.focused_pane = last_new;
+            target_tab.sync_title();
+            target_tab.owner_window
+        };
+        if let Some(win_id) = target_owner {
+            if let Some(dw) = self
+                .detached_windows
+                .iter_mut()
+                .find(|w| w.window_id == win_id)
+            {
+                dw.active_session_id = target_tab_id;
+            }
+        } else {
+            self.active_tab = ActiveTab::Session(target_tab_id);
+        }
+        let close_task = if let Some(src_win) = src_owner {
+            self.reconcile_detached_window_after_removal(src_win, Some(source_tab_id))
+        } else {
+            Task::none()
+        };
+        self.sync_ai_chat_context();
+        close_task
+    }
+
+    pub fn detach_pane_to_new_tab(&mut self, tab_id: u64, pane: pane_grid::Pane) {
+        let Some(pos) = self.sessions.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if self.sessions[pos].panes.len() <= 1 {
+            return;
+        }
+        let (extracted, owner_window) = {
+            let tab = &mut self.sessions[pos];
+            let owner = tab.owner_window;
+            let Some((pane_session, sibling)) = tab.panes.close(pane) else {
+                return;
+            };
+            if tab.focused_pane == pane {
+                tab.focused_pane = sibling;
+            }
+            tab.sync_title();
+            (pane_session, owner)
+        };
+        let new_tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let title = extracted.title.clone();
+        let (panes, focused_pane) = pane_grid::State::new(extracted);
+        let insert_idx = (pos + 1).min(self.sessions.len());
+        self.sessions.insert(
+            insert_idx,
+            SessionTab {
+                id: new_tab_id,
+                title,
+                custom_title: None,
+                owner_window,
+                panes,
+                focused_pane,
+            },
+        );
+        if let Some(win_id) = owner_window {
+            if let Some(dw) = self
+                .detached_windows
+                .iter_mut()
+                .find(|w| w.window_id == win_id)
+            {
+                dw.active_session_id = new_tab_id;
+            }
+        } else {
+            self.active_tab = ActiveTab::Session(new_tab_id);
+        }
+        self.sync_ai_chat_context();
+    }
+
+    pub fn detach_session_tab_to_new_window(&mut self, tab_id: u64) -> Task<Message> {
+        if !self.sessions.iter().any(|t| t.id == tab_id) {
+            return Task::none();
+        }
+        let (window_id, open_task) = window::open(window::Settings {
+            size: Size::new(1120.0, 720.0),
+            min_size: Some(Size::new(640.0, 420.0)),
+            decorations: false,
+            resizable: true,
+            icon: crate::icons::app_window_icon(),
+            platform_specific: gema_window_platform_specific(),
+            ..window::Settings::default()
+        });
+        let origin_win = {
+            let tab = self
+                .sessions
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .expect("checked");
+            let origin = tab.owner_window;
+            tab.owner_window = Some(window_id);
+            origin
+        };
+        self.detached_windows.push(DetachedTerminalWindow {
+            window_id,
+            active_session_id: tab_id,
+            width: 1120.0,
+            height: 720.0,
+        });
+        let close_origin_task = if let Some(src_win) = origin_win {
+            self.reconcile_detached_window_after_removal(src_win, Some(tab_id))
+        } else {
+            if self.active_tab == ActiveTab::Session(tab_id) {
+                self.active_tab = self
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|t| t.owner_window.is_none())
+                    .map(|t| ActiveTab::Session(t.id))
+                    .unwrap_or(ActiveTab::Vaults);
+            }
+            Task::none()
+        };
+        self.sync_ai_chat_context();
+        Task::batch([open_task.discard(), close_origin_task])
+    }
+
+    pub fn move_session_tab_to_window(
+        &mut self,
+        tab_id: u64,
+        target_window: Option<window::Id>,
+    ) -> Task<Message> {
+        let Some(origin_win) = self.sessions.iter_mut().find(|t| t.id == tab_id).map(|t| {
+            let prev = t.owner_window;
+            t.owner_window = target_window;
+            prev
+        }) else {
+            return Task::none();
+        };
+        if origin_win == target_window {
+            return Task::none();
+        }
+        let close_origin_task = if let Some(src_win) = origin_win {
+            self.reconcile_detached_window_after_removal(src_win, Some(tab_id))
+        } else {
+            if self.active_tab == ActiveTab::Session(tab_id) {
+                self.active_tab = self
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|t| t.owner_window.is_none())
+                    .map(|t| ActiveTab::Session(t.id))
+                    .unwrap_or(ActiveTab::Vaults);
+            }
+            Task::none()
+        };
+        let focus_target = if let Some(dst_win) = target_window {
+            if let Some(dw) = self
+                .detached_windows
+                .iter_mut()
+                .find(|w| w.window_id == dst_win)
+            {
+                dw.active_session_id = tab_id;
+            }
+            window::gain_focus(dst_win)
+        } else {
+            self.active_tab = ActiveTab::Session(tab_id);
+            if let Some(main_id) = self.main_window_id {
+                window::gain_focus(main_id)
+            } else {
+                Task::none()
+            }
+        };
+        self.sync_ai_chat_context();
+        Task::batch([close_origin_task, focus_target])
     }
 
     fn handle_terminal_message(&mut self, message: Message) -> Task<Message> {
@@ -6837,11 +7755,12 @@ impl GemaApp {
                             }
                             if let Some((_, sibling)) = tab.panes.close(closing) {
                                 tab.focused_pane = sibling;
+                                tab.sync_title();
                             }
                         }
                     }
                     if remove_tab {
-                        self.close_session_tab(tab_id);
+                        return self.close_session_tab(tab_id);
                     } else if finalized_any {
                         if let Ok(profiles) = self.store.list_browser_profiles() {
                             self.browser_profiles = profiles;
@@ -8207,12 +9126,28 @@ impl GemaApp {
                         tab.error = None;
                     }
                 }
-                BrowserEvent::Frame {
-                    jpeg_bytes,
-                    width,
-                    height,
-                } => {
-                    return self.start_browser_frame_allocation(tab_id, jpeg_bytes, width, height);
+                BrowserEvent::Frame(frame) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        tab.next_frame_seq = tab.next_frame_seq.wrapping_add(1);
+                        tab.latest_frame = Some(BrowserFrameData {
+                            seq: tab.next_frame_seq,
+                            width: frame.width,
+                            height: frame.height,
+                            rgba: frame.rgba,
+                        });
+                        if frame.width > 0 && frame.height > 0 {
+                            tab.frame_size = (frame.width, frame.height);
+                        }
+                        tab.loading = false;
+                        if let Some(tx) = &tab.cmd_tx {
+                            let _ = tx.send(BrowserCommand::AckScreencastFrame(frame.session_id));
+                        }
+                    }
+                }
+                BrowserEvent::CursorChanged(cursor) => {
+                    if let Some(tab) = self.browser.tab_mut(tab_id) {
+                        tab.cursor = cursor;
+                    }
                 }
                 BrowserEvent::Navigated { url, title } => {
                     if let Some(tab) = self.browser.tab_mut(tab_id) {
@@ -8282,6 +9217,7 @@ impl GemaApp {
                                 self.pf_new_menu_open = false;
                                 self.pf_sort_menu_open = false;
                                 self.context_menu = Some(ContextMenuState {
+                                    window_id: None,
                                     position: pos,
                                     items,
                                 });
@@ -9891,6 +10827,16 @@ impl GemaApp {
                     self.notes_ui.dirty = true;
                 }
             }
+            Message::NotesEditorDragAutoScroll { lines, drag_point } => {
+                if lines != 0 {
+                    self.notes_ui
+                        .editor
+                        .perform(text_editor::Action::Scroll { lines });
+                }
+                self.notes_ui
+                    .editor
+                    .perform(text_editor::Action::Drag(drag_point));
+            }
             Message::NotesSave => {
                 let title = self.notes_ui.title.trim().to_string();
                 if title.is_empty() {
@@ -10344,6 +11290,15 @@ impl GemaApp {
         }
         if is_broadcast_shortcut(&key, modifiers, is_macos) {
             self.toggle_broadcast();
+            return Task::none();
+        }
+        if self.renaming_tab.is_some()
+            && matches!(
+                key.as_ref(),
+                keyboard::Key::Named(keyboard::key::Named::Escape)
+            )
+        {
+            self.renaming_tab = None;
             return Task::none();
         }
         if !self.command_palette.open
@@ -11140,6 +12095,7 @@ impl GemaApp {
     }
 
     pub fn sync_ai_chat_context(&mut self) {
+        self.sync_browser_screencast_states();
         if self.ai_panel.busy {
             return;
         }
@@ -11678,44 +12634,20 @@ impl GemaApp {
         }
     }
 
-    fn start_browser_frame_allocation(
-        &mut self,
-        tab_id: u64,
-        jpeg_bytes: Vec<u8>,
-        width: u32,
-        height: u32,
-    ) -> Task<Message> {
-        let is_active_visible = self.active_tab == ActiveTab::Browser(tab_id);
-        let Some(tab) = self.browser.tab_mut(tab_id) else {
-            return Task::none();
+    fn sync_browser_screencast_states(&mut self) {
+        let active_bid = match self.active_tab {
+            ActiveTab::Browser(id) => Some(id),
+            _ => None,
         };
-        if !is_active_visible || tab.frame_allocating {
-            tab.pending_frame = Some((jpeg_bytes, width, height));
-            return Task::none();
+        for tab in &mut self.browser.tabs {
+            let want_active = active_bid == Some(tab.id);
+            if tab.screencast_active != want_active {
+                tab.screencast_active = want_active;
+                if let Some(tx) = &tab.cmd_tx {
+                    let _ = tx.send(BrowserCommand::SetScreencastActive(want_active));
+                }
+            }
         }
-        tab.frame_allocating = true;
-        let handle = browser_image::Handle::from_bytes(jpeg_bytes);
-        browser_image::allocate(handle).map(move |res| Message::BrowserFrameAllocated {
-            tab_id,
-            width,
-            height,
-            result: res.map_err(|e| e.to_string()),
-        })
-    }
-
-    fn flush_active_browser_pending_frame(&mut self) -> Task<Message> {
-        let ActiveTab::Browser(active_id) = self.active_tab else {
-            return Task::none();
-        };
-        let pending = self
-            .browser
-            .tab_mut(active_id)
-            .filter(|t| !t.frame_allocating)
-            .and_then(|t| t.pending_frame.take());
-        if let Some((jpeg_bytes, w, h)) = pending {
-            return self.start_browser_frame_allocation(active_id, jpeg_bytes, w, h);
-        }
-        Task::none()
     }
 
     /// Starts the isolated Chrome/Chromium CDP process for `tab_id` if not yet running.
@@ -11801,6 +12733,7 @@ impl GemaApp {
             tab.current_url = normalized.clone();
             tab.loading = true;
             tab.error = None;
+            tab.cursor = BrowserCursor::Default;
         }
         self.push_browser_history_for(tab_id, &normalized);
 
@@ -12046,7 +12979,7 @@ impl GemaApp {
                 self.terminal_keyboard_focused = false;
                 self.sync_ai_chat_context();
                 if already_open.is_some() {
-                    return self.flush_active_browser_pending_frame();
+                    return Task::none();
                 }
                 if !profile.url.trim().is_empty() {
                     return self.browser_navigate_tab_to(tab_id, &profile.url);
@@ -12074,7 +13007,7 @@ impl GemaApp {
                             self.active_section = VaultSection::Browser;
                         }
                         self.sync_ai_chat_context();
-                        return self.flush_active_browser_pending_frame();
+                        return Task::none();
                     }
                 }
             }
@@ -12192,9 +13125,9 @@ impl GemaApp {
                     if let Some(tx) = tab.cmd_tx.take() {
                         let _ = tx.send(BrowserCommand::Close);
                     }
-                    tab.frame_allocation = None;
-                    tab.pending_frame = None;
-                    tab.frame_allocating = false;
+                    tab.latest_frame = None;
+                    tab.cursor = BrowserCursor::Default;
+                    tab.screencast_active = true;
                     if tab.current_url.is_empty() {
                         None
                     } else {
@@ -12307,35 +13240,6 @@ impl GemaApp {
                     }
                 }
             }
-            Message::BrowserFrameAllocated {
-                tab_id,
-                width,
-                height,
-                result,
-            } => {
-                let flush_active = self.active_tab == ActiveTab::Browser(tab_id);
-                let next_frame = {
-                    let Some(tab) = self.browser.tab_mut(tab_id) else {
-                        return Task::none();
-                    };
-                    tab.frame_allocating = false;
-                    if let Ok(alloc) = result {
-                        tab.frame_allocation = Some(alloc);
-                        if width > 0 && height > 0 {
-                            tab.frame_size = (width, height);
-                        }
-                        tab.loading = false;
-                    }
-                    if flush_active {
-                        tab.pending_frame.take()
-                    } else {
-                        None
-                    }
-                };
-                if let Some((jpeg_bytes, nw, nh)) = next_frame {
-                    return self.start_browser_frame_allocation(tab_id, jpeg_bytes, nw, nh);
-                }
-            }
             Message::BrowserRestartEngine => {
                 let Some(id) = active_id_opt else {
                     return Task::none();
@@ -12347,9 +13251,9 @@ impl GemaApp {
                     if let Some(tx) = tab.cmd_tx.take() {
                         let _ = tx.send(BrowserCommand::Close);
                     }
-                    tab.frame_allocation = None;
-                    tab.pending_frame = None;
-                    tab.frame_allocating = false;
+                    tab.latest_frame = None;
+                    tab.cursor = BrowserCursor::Default;
+                    tab.screencast_active = true;
                     tab.error = None;
                     tab.engine = BrowserEngineMode::Idle;
                     if tab.current_url.is_empty() {
@@ -12587,6 +13491,8 @@ impl GemaApp {
                 self.sessions.push(SessionTab {
                     id: tab_id,
                     title: title.clone(),
+                    custom_title: None,
+                    owner_window: None,
                     panes,
                     focused_pane,
                 });
@@ -17273,6 +18179,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "shell".to_string(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -17356,6 +18264,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "shell".to_string(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -17910,6 +18820,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: tab_id,
             title: "prod-web".to_string(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -18011,6 +18923,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "Tab 1".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes1,
             focused_pane: p1_handle,
         });
@@ -18024,6 +18938,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 2,
             title: "Tab 2".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes2,
             focused_pane: p3_handle,
         });
@@ -18134,6 +19050,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 7,
             title: "local".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -18212,6 +19130,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 8,
             title: "local".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -18434,6 +19354,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 9,
             title: "prod-box".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -18714,6 +19636,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 21,
             title: "prod-edge".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -18860,6 +19784,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 55,
             title: "prod-api".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -18907,6 +19833,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "dev".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane,
         });
@@ -19489,6 +20417,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "local".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -19574,6 +20504,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 101,
             title: "standalone-host".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes1,
             focused_pane: focused1,
         });
@@ -19611,6 +20543,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 102,
             title: "group-host".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes2,
             focused_pane: focused2,
         });
@@ -19737,6 +20671,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "local".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: pane_handle,
         });
@@ -20114,6 +21050,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 1,
             title: "ubuntu-web".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes1,
             focused_pane: focus1,
         });
@@ -20128,6 +21066,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 2,
             title: "mikrotik-core".into(),
+            custom_title: None,
+            owner_window: None,
             panes: panes2,
             focused_pane: focus2,
         });
@@ -20199,6 +21139,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 5,
             title: "prod-web".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: focus,
         });
@@ -20257,6 +21199,8 @@ mod tests {
         app.sessions.push(SessionTab {
             id: 9,
             title: "local".into(),
+            custom_title: None,
+            owner_window: None,
             panes,
             focused_pane: focus,
         });
@@ -20448,55 +21392,61 @@ mod tests {
     }
 
     #[test]
-    fn browser_frame_coalescing_buffers_background_and_inflight_frames() {
+    fn browser_tab_switch_toggles_screencast_active_and_acks_received_frames() {
         let mut app = test_app();
         let _ = app.update(Message::BrowserOpenIncognito);
         let t1 = app.active_browser_tab_id().expect("browser tab");
 
-        app.browser.tab_mut(t1).expect("tab 1").frame_allocating = true;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        app.browser.tab_mut(t1).expect("tab 1").cmd_tx = Some(cmd_tx);
+
+        // Receiving a decoded frame stores it with incrementing seq and sends ACK for backpressure
         let _ = app.handle_bridge_event(BridgeEvent::Browser {
             tab_id: t1,
-            event: BrowserEvent::Frame {
-                jpeg_bytes: vec![1, 2, 3],
+            event: BrowserEvent::Frame(gema_browser::BrowserDecodedFrame {
+                session_id: 7,
                 width: 800,
                 height: 600,
-            },
+                rgba: Arc::new(vec![255u8; 800 * 600 * 4]),
+            }),
         });
-        let _ = app.handle_bridge_event(BridgeEvent::Browser {
-            tab_id: t1,
-            event: BrowserEvent::Frame {
-                jpeg_bytes: vec![4, 5, 6],
-                width: 1024,
-                height: 768,
-            },
-        });
-        let pending = app
-            .browser
-            .tab(t1)
-            .and_then(|t| t.pending_frame.as_ref())
-            .expect("coalesced pending frame while allocating");
-        assert_eq!(pending.0, vec![4, 5, 6]);
-        assert_eq!((pending.1, pending.2), (1024, 768));
-
-        // Background tab frames are buffered cleanly without dropping allocation state.
-        app.active_tab = ActiveTab::Vaults;
-        app.browser.tab_mut(t1).expect("tab 1").frame_allocating = false;
-        let _ = app.handle_bridge_event(BridgeEvent::Browser {
-            tab_id: t1,
-            event: BrowserEvent::Frame {
-                jpeg_bytes: vec![7, 8],
-                width: 1280,
-                height: 800,
-            },
-        });
-        assert!(!app.browser.tab(t1).expect("tab 1").frame_allocating);
         assert_eq!(
             app.browser
                 .tab(t1)
-                .and_then(|t| t.pending_frame.as_ref())
-                .map(|p| p.0.clone()),
-            Some(vec![7, 8])
+                .unwrap()
+                .latest_frame
+                .as_ref()
+                .unwrap()
+                .seq,
+            1
         );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BrowserCommand::AckScreencastFrame(7))
+        ));
+
+        // CursorChanged updates tab cursor state
+        let _ = app.handle_bridge_event(BridgeEvent::Browser {
+            tab_id: t1,
+            event: BrowserEvent::CursorChanged(BrowserCursor::Pointer),
+        });
+        assert_eq!(app.browser.tab(t1).unwrap().cursor, BrowserCursor::Pointer);
+
+        // Switching away pauses background screencast
+        let _ = app.update(Message::ActivateTab(ActiveTab::Vaults));
+        assert!(!app.browser.tab(t1).unwrap().screencast_active);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BrowserCommand::SetScreencastActive(false))
+        ));
+
+        // Switching back resumes screencast
+        let _ = app.update(Message::ActivateTab(ActiveTab::Browser(t1)));
+        assert!(app.browser.tab(t1).unwrap().screencast_active);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BrowserCommand::SetScreencastActive(true))
+        ));
     }
 
     #[test]
@@ -20590,5 +21540,225 @@ mod tests {
                 "missing '{expected}' in {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn toast_auto_dismisses_after_tone_duration_and_deduplicates_identical_messages() {
+        let mut app = test_app();
+        app.set_toast(ToastTone::Success, "Saved");
+        let t0 = app.toasts[0].created_at;
+        assert_eq!(app.toasts.len(), 1);
+
+        // Deduplicating identical consecutive toast refreshes instead of stacking
+        app.set_toast(ToastTone::Success, "Saved");
+        assert_eq!(app.toasts.len(), 1);
+
+        // Success toast stays alive at 2.9s and expires at 3.1s
+        app.prune_expired_toasts(t0 + Duration::from_millis(2900));
+        assert_eq!(app.toasts.len(), 1);
+        app.prune_expired_toasts(t0 + Duration::from_millis(3100));
+        assert!(app.toasts.is_empty());
+
+        // Danger toast lasts 5s
+        app.set_toast(ToastTone::Danger, "Failed");
+        let td = app.toasts[0].created_at;
+        app.prune_expired_toasts(td + Duration::from_millis(4000));
+        assert_eq!(app.toasts.len(), 1);
+        app.prune_expired_toasts(td + Duration::from_millis(5100));
+        assert!(app.toasts.is_empty());
+
+        // Cap active toasts at 3
+        app.set_toast(ToastTone::Info, "1");
+        app.set_toast(ToastTone::Info, "2");
+        app.set_toast(ToastTone::Info, "3");
+        app.set_toast(ToastTone::Info, "4");
+        assert_eq!(app.toasts.len(), 3);
+        assert_eq!(app.toasts[0].text, "2");
+    }
+
+    #[test]
+    fn notes_drag_autoscroll_message_scrolls_and_extends_selection_upward() {
+        let mut app = test_app();
+        let long_text: String = (1..=60)
+            .map(|i| format!("Line {i:02} sample note content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.notes_ui.editor = text_editor::Content::with_text(&long_text);
+        app.notes_ui.is_editing = true;
+
+        // Place cursor near bottom of the document via DocumentEnd and drag upward with scroll
+        let _ = app.update(Message::NotesEditorAction(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        )));
+        let _ = app.update(Message::NotesEditorDragAutoScroll {
+            lines: -3,
+            drag_point: Point::new(0.0, 2.0),
+        });
+        let selection = app.notes_ui.editor.selection().unwrap_or_default();
+        assert!(
+            !selection.is_empty(),
+            "expected drag auto-scroll to select text across lines"
+        );
+    }
+
+    #[test]
+    fn session_tab_rename_duplicate_and_close_others_or_right() {
+        let mut app = test_app();
+        for (id, title) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+            let pane = PaneSession::new(
+                id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            });
+        }
+        app.active_tab = ActiveTab::Session(1);
+
+        // Rename & clear custom title
+        app.rename_session_tab(1, "  Prod API  ");
+        assert_eq!(app.sessions[0].custom_title.as_deref(), Some("Prod API"));
+        assert_eq!(app.sessions[0].title, "Prod API");
+        app.rename_session_tab(1, "   ");
+        assert_eq!(app.sessions[0].custom_title, None);
+        assert_eq!(app.sessions[0].title, "alpha");
+
+        // Close tabs to the right of tab 2 closes only tab 3
+        let _ = app.update(Message::CloseTabsToRight(ActiveTab::Session(2), None));
+        let ids: Vec<u64> = app.sessions.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Close other tabs keeping tab 2 closes tab 1
+        let _ = app.update(Message::CloseOtherTabs(ActiveTab::Session(2), None));
+        let ids: Vec<u64> = app.sessions.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2]);
+    }
+
+    #[test]
+    fn session_tab_reorder_and_merge_into_split_preserves_live_panes() {
+        let mut app = test_app();
+        for (id, title) in [(10, "web"), (20, "db"), (30, "cache")] {
+            let pane = PaneSession::new(
+                id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            });
+        }
+
+        app.reorder_session_tab(30, 10);
+        let ids: Vec<u64> = app.sessions.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![30, 10, 20]);
+
+        let target_pane = app.sessions[1].focused_pane;
+        let _ = app.merge_session_tab_into_split(30, 10, target_pane, SplitDropZone::Left);
+        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(app.sessions[0].id, 10);
+        assert_eq!(app.sessions[0].panes.len(), 2);
+        assert!(app.sessions[0].title.contains("web") && app.sessions[0].title.contains("cache"));
+    }
+
+    #[test]
+    fn detach_pane_to_new_tab_preserves_live_pane() {
+        let mut app = test_app();
+        let p1 = PaneSession::new(
+            1,
+            "left".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let p2 = PaneSession::new(
+            2,
+            "right".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (mut panes, h1) = pane_grid::State::new(p1);
+        let (h2, _) = panes.split(Axis::Vertical, h1, p2).expect("split");
+        app.sessions.push(SessionTab {
+            id: 50,
+            title: "left | right".into(),
+            custom_title: None,
+            owner_window: None,
+            panes,
+            focused_pane: h1,
+        });
+        app.active_tab = ActiveTab::Session(50);
+
+        app.detach_pane_to_new_tab(50, h2);
+        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(app.sessions[0].panes.len(), 1);
+        assert_eq!(app.sessions[1].panes.len(), 1);
+        assert_eq!(app.sessions[1].title, "right");
+    }
+
+    #[test]
+    fn session_tab_detach_move_and_closing_detached_window_keeps_main_alive() {
+        let mut app = test_app();
+        let main_win = window::Id::unique();
+        let ext_win = window::Id::unique();
+        app.main_window_id = Some(main_win);
+
+        for (id, title, owner) in [(1, "main-tab", None), (2, "ext-tab", Some(ext_win))] {
+            let pane = PaneSession::new(
+                id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: owner,
+                panes,
+                focused_pane,
+            });
+        }
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: ext_win,
+            active_session_id: 2,
+            width: 1120.0,
+            height: 720.0,
+        });
+        app.active_tab = ActiveTab::Session(1);
+
+        // Move tab 2 back to main window closes detached window entry cleanly
+        let _ = app.move_session_tab_to_window(2, None);
+        assert!(app.detached_windows.is_empty());
+        assert!(app.sessions.iter().all(|t| t.owner_window.is_none()));
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+
+        // Closing a detached window removes only its tabs and leaves main tab untouched
+        app.sessions[1].owner_window = Some(ext_win);
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: ext_win,
+            active_session_id: 2,
+            width: 1120.0,
+            height: 720.0,
+        });
+        app.active_tab = ActiveTab::Session(1);
+        let _ = app.update(Message::WindowClosed(ext_win));
+        assert!(app.detached_windows.is_empty());
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, 1);
     }
 }
