@@ -39,6 +39,7 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 | Release: push tag `vX.Y.Z` (GitHub Actions tests, builds and drafts it), then sign and publish the draft | `packaging/release/publish-release.sh X.Y.Z` |
 | Build and sign a release locally, without GitHub Actions (does not upload) | `packaging/release/prepare-release.sh NOTES.txt` |
 | Test the real keychain of this computer (CI does this on Windows and macOS) | `cargo test -p gema-storage --test os_keychain -- --ignored` |
+| Take pictures of every screen on Linux, Windows and macOS (`app-smoke.yml`, not a required check; judge fonts and layout by eye) | `gh workflow run app-smoke.yml --ref BRANCH` |
 | Run Phase 0 Iced spike | `cargo run -p gema-spike-iced` |
 
 ### Definition of Done

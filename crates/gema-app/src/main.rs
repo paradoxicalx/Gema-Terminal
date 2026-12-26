@@ -8,19 +8,24 @@ mod paths;
 mod remote;
 mod session_bridge;
 mod session_logger;
+#[cfg(feature = "smoke-test")]
+mod smoke;
 mod state;
 mod terminal_view;
 mod theme;
 mod updates;
 mod views;
 
-use crate::state::GemaApp;
+#[cfg(feature = "smoke-test")]
+use crate::smoke::Smoke as App;
+#[cfg(not(feature = "smoke-test"))]
+use crate::state::GemaApp as App;
 
 fn main() -> iced::Result {
-    iced::daemon(GemaApp::new, GemaApp::update, GemaApp::view_window)
-        .title(GemaApp::title_for_window)
-        .subscription(GemaApp::subscription)
-        .theme(GemaApp::theme_for_window)
+    iced::daemon(App::new, App::update, App::view_window)
+        .title(App::title_for_window)
+        .subscription(App::subscription)
+        .theme(App::theme_for_window)
         .settings(iced::Settings {
             id: Some(icons::APP_ID.to_string()),
             default_text_size: iced::Pixels(14.0),
