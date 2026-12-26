@@ -137,6 +137,9 @@ impl LocalPtySession {
         #[cfg(windows)]
         let (reply_to, mut cursor_query) = (Arc::clone(&writer), CursorQuery::default());
 
+        #[cfg(unix)]
+        let terminal = Arc::clone(&master);
+
         let (tx, rx) = mpsc::channel(capacity);
         let reader_thread = std::thread::Builder::new()
             .name("gema-pty-reader".to_string())
@@ -158,9 +161,16 @@ impl LocalPtySession {
                             let sent = tx.blocking_send(SessionEvent::Output(buf[..n].to_vec()));
                             // Closing a Windows console waits until its output is
                             // read, so keep reading there.
-                            if sent.is_err() && !cfg!(windows) {
+                            #[cfg(unix)]
+                            if sent.is_err() {
+                                // On macOS a program cannot end while its output is
+                                // unread, unless the terminal is closed.
+                                let terminal = terminal.lock().map(|mut guard| guard.take());
+                                drop((reader, terminal));
                                 break;
                             }
+                            #[cfg(windows)]
+                            drop(sent);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         #[cfg(unix)]
@@ -375,6 +385,29 @@ mod tests {
             "unexpected screen:\n{screen}"
         );
         assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn closing_during_heavy_output_does_not_hang() {
+        let script = if cfg!(windows) {
+            "for /L %i in (1,0,2) do @echo %i"
+        } else {
+            "while :; do echo flood; done"
+        };
+        let mut session = LocalPtySession::spawn(LocalPtyConfig {
+            channel_capacity: 1,
+            ..shell(Some(script))
+        })
+        .expect("spawn");
+        let events = session.events_rx.as_mut().expect("receiver");
+        assert!(events.blocking_recv().is_some());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            session.close();
+            let _ = tx.send(());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()));
     }
 
     #[test]
