@@ -4373,7 +4373,7 @@ mod tests {
     use std::sync::Arc;
 
     use gema_storage::{InMemorySecretStore, VaultStore};
-    use iced_test::{selector::Bounded, Simulator};
+    use iced_test::Simulator;
 
     use crate::theme::ThemeMode;
 

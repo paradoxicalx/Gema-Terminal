@@ -3766,13 +3766,13 @@ fn open_one_bar_window(size: Size, min_size: Size) -> (window::Id, Task<window::
 }
 
 fn one_bar_window(size: Size, min_size: Size) -> window::Settings {
+    #[cfg(not(target_os = "macos"))]
     let platform_specific = gema_window_platform_specific();
     #[cfg(target_os = "macos")]
     let platform_specific = window::settings::PlatformSpecific {
         title_hidden: true,
         titlebar_transparent: true,
         fullsize_content_view: true,
-        ..platform_specific
     };
     window::Settings {
         size,
