@@ -156,12 +156,18 @@ fn fold_mac_case(path: &str) -> String {
     for c in path.chars().flat_map(char::to_lowercase) {
         match c {
             'ſ' => out.push('s'),
+            'ß' => out.push_str("ss"),
             'ﬀ' => out.push_str("ff"),
             'ﬁ' => out.push_str("fi"),
             'ﬂ' => out.push_str("fl"),
             'ﬃ' => out.push_str("ffi"),
             'ﬄ' => out.push_str("ffl"),
             'ﬅ' | 'ﬆ' => out.push_str("st"),
+            // Older disks ignore these invisible characters.
+            '\u{200c}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{feff}' => {}
             _ => out.push(c),
         }
     }
@@ -610,6 +616,10 @@ mod tests {
             // The disk treats these as `.zshenv` and `.config/fish/x`.
             (MAC, "/Users/u/.z\u{17f}henv", read_only),
             (MAC, "/Users/u/.con\u{fb01}g/fish/x", read_only),
+            (MAC, "/Users/u/.\u{df}h/id_x", none),
+            (MAC, "/Users/u/.\u{1e9e}h/config", read_only),
+            // Older Mac disks ignore invisible characters.
+            (MAC, "/Users/u/.s\u{200c}sh/id_x", none),
             (MAC, "/Users/u/Library/Keychains/login.keychain-db", none),
             (MAC, "/Users/u/Documents/notes.txt", free),
             (MAC, "/System/Volumes/Data/Users/u/.aws/credentials", none),
