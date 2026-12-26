@@ -211,6 +211,15 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
     if !args.iter().all(|arg| argument_is_plain(arg)) {
         return unknown;
     }
+    // PowerShell fills parameters such as `-ComputerName` and `-Path` from the pipe, with
+    // values that nobody has checked.
+    let binds_input = ["get-", "test-", "resolve-"]
+        .iter()
+        .any(|verb| name.starts_with(verb))
+        || matches!(name, "dir" | "md" | "mkdir");
+    if binds_input && !first {
+        return unknown;
+    }
     let arg = |idx: usize| args.get(idx).map_or("", String::as_str);
     let read = match name {
         "arp" => args.is_empty() || (args.len() == 1 && matches!(arg(0), "-a" | "/a")),
@@ -269,6 +278,9 @@ fn argument_is_plain(arg: &str) -> bool {
     if slashes.contains("\\\\") || slashes.contains("\\??") || short_name {
         return false;
     }
+    if !components_are_plain(&slashes) {
+        return false;
+    }
     if let Some((before, after)) = arg.split_once(':') {
         let drive = before.len() == 1
             && before.as_bytes()[0].is_ascii_alphabetic()
@@ -284,6 +296,20 @@ fn argument_is_plain(arg: &str) -> bool {
     // which is also called `-Session`.
     let session = arg.len() > 1 && "-session".starts_with(arg);
     !session && (!arg.starts_with("-c") || matches!(arg, "-context" | "-count"))
+}
+
+/// Refuses `a\.\b`, `a\x\..\b` and `a.\b`, which are other spellings of `a\b`. Only a
+/// path that starts with `.` or `..` may contain them, and only there.
+fn components_are_plain(path: &str) -> bool {
+    let mut leading = true;
+    path.split('\\').enumerate().all(|(idx, part)| match part {
+        "." => idx == 0,
+        ".." => leading,
+        _ => {
+            leading = false;
+            !part.ends_with(['.', ' '])
+        }
+    })
 }
 
 fn git_is_read_only(args: &[String]) -> bool {
