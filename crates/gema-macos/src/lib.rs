@@ -9,7 +9,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSButton, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton,
-    NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification,
+    NSWindowDidUpdateNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
@@ -94,14 +95,23 @@ impl TitleBar {
 fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
     let weak = Weak::new(window);
     let busy = Cell::new(false);
+    let moved_meanwhile = Cell::new(false);
     let again = RcBlock::new(move |_: NonNull<NSNotification>| {
-        // Moving a view sends the same notification again.
+        // Moving one button sends this notification again, and macOS may then put
+        // another one back. The limit keeps the two from taking turns forever.
         if busy.replace(true) {
+            moved_meanwhile.set(true);
             return;
         }
         if let Some(window) = weak.load() {
-            if let Some(title_bar) = TitleBar::of(&window) {
-                title_bar.layout(&window, bar_height);
+            for _ in 0..4 {
+                moved_meanwhile.set(false);
+                if let Some(title_bar) = TitleBar::of(&window) {
+                    title_bar.layout(&window, bar_height);
+                }
+                if !moved_meanwhile.get() {
+                    break;
+                }
             }
         }
         busy.set(false);
@@ -114,6 +124,8 @@ fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
         for name in [
             NSWindowDidResizeNotification,
             NSWindowDidExitFullScreenNotification,
+            // Sent after every event: catches a move that sent nothing.
+            NSWindowDidUpdateNotification,
         ] {
             center.addObserverForName_object_queue_usingBlock(
                 Some(name),

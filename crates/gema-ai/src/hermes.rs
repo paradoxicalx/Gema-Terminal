@@ -301,8 +301,8 @@ fn windows_data_dir() -> Option<PathBuf> {
 }
 
 /// The launcher is a `.exe`, or a `.cmd` when the installer could not build one.
-fn windows_binary_candidates(data_dir: &PathBuf) -> impl Iterator<Item = PathBuf> {
-    let bin = data_dir.join("bin");
+fn windows_binary_candidates(data_dir: impl AsRef<Path>) -> impl Iterator<Item = PathBuf> {
+    let bin = data_dir.as_ref().join("bin");
     ["hermes.exe", "hermes.cmd"]
         .map(|name| bin.join(name))
         .into_iter()
