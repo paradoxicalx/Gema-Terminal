@@ -377,6 +377,19 @@ mod tests {
         assert_eq!(code, Some(0));
     }
 
+    #[test]
+    fn a_missing_program_is_an_error_and_not_a_hang() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let config = LocalPtyConfig {
+                program: Some("gema-no-such-program".to_string()),
+                ..LocalPtyConfig::default()
+            };
+            let _ = tx.send(LocalPtySession::spawn(config).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+
     #[tokio::test]
     async fn interactive_shell_roundtrip_and_resize() {
         let session = LocalPtySession::spawn(shell(None)).expect("spawn");
