@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use gema_core::GemaError;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::split_secret;
+
 const KEYRING_SERVICE: &str = "gema-terminal";
 
 /// Abstraction over OS-provided secure secret storage.
@@ -26,6 +29,7 @@ impl OsKeyringStore {
     }
 }
 
+#[cfg(not(windows))]
 impl SecretStore for OsKeyringStore {
     fn set_secret(&self, key: &str, value: &str) -> Result<(), GemaError> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, key).map_err(map_keyring_error)?;
@@ -44,6 +48,64 @@ impl SecretStore for OsKeyringStore {
     fn delete_secret(&self, key: &str) -> Result<(), GemaError> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, key).map_err(map_keyring_error)?;
         match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl SecretStore for OsKeyringStore {
+    fn set_secret(&self, key: &str, value: &str) -> Result<(), GemaError> {
+        split_secret::set_split(&CredentialManager::open()?, key, value)
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<String>>, GemaError> {
+        split_secret::get_split(&CredentialManager::open()?, key)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), GemaError> {
+        split_secret::delete_split(&CredentialManager::open()?, key)
+    }
+}
+
+/// Windows Credential Manager. Entries stay on this computer: by default they
+/// would follow a domain account to other computers.
+#[cfg(windows)]
+struct CredentialManager(std::sync::Arc<keyring_core::CredentialStore>);
+
+#[cfg(windows)]
+impl CredentialManager {
+    fn open() -> Result<Self, GemaError> {
+        let store = windows_native_keyring_store::Store::new().map_err(map_keyring_error)?;
+        Ok(Self(store))
+    }
+
+    fn entry(&self, name: &str) -> Result<keyring_core::Entry, GemaError> {
+        let local = HashMap::from([("persistence", "Local")]);
+        keyring_core::Entry::new_in_store_with_modifiers(&self.0, KEYRING_SERVICE, name, &local)
+            .map_err(map_keyring_error)
+    }
+}
+
+#[cfg(windows)]
+impl split_secret::RawEntries for CredentialManager {
+    fn set(&self, name: &str, value: &str) -> Result<(), GemaError> {
+        self.entry(name)?
+            .set_password(value)
+            .map_err(map_keyring_error)
+    }
+
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>, GemaError> {
+        match self.entry(name)?.get_password() {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn delete(&self, name: &str) -> Result<(), GemaError> {
+        match self.entry(name)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(map_keyring_error(err)),
         }

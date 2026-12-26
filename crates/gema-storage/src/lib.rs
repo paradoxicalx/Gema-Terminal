@@ -5,6 +5,8 @@ pub mod external_import;
 pub mod import_export;
 pub mod migrations;
 pub mod secrets;
+#[cfg(any(windows, test))]
+mod split_secret;
 pub mod vault;
 
 pub use cloud_import::{
