@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-export RUSTUP_HOME="${RUSTUP_HOME:-/home/dhedhy/.rustup}"
-export CARGO_HOME="${CARGO_HOME:-/home/dhedhy/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 PKG_NAME="gema-terminal"
@@ -19,7 +19,7 @@ DEB_ROOT="$ROOT_DIR/dist/deb-root"
 DEB_OUT="$ROOT_DIR/dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
 echo "==> Building release binary (gema-app)..."
-cargo build --release -p gema-app
+cargo build --release --locked -p gema-app
 
 BIN_SRC="$ROOT_DIR/target/release/gema-app"
 if [ ! -x "$BIN_SRC" ]; then

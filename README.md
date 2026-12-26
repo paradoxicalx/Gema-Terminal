@@ -264,7 +264,15 @@ GEMA_DATA_DIR=/tmp/gema-dev cargo run -p gema-app
 packaging/linux/build-deb.sh
 ```
 
-This writes the `.deb` to `dist/` and needs `dpkg-deb` and `rsvg-convert`. Maintainers build and sign a release with `packaging/release/prepare-release.sh NOTES.txt`. It uploads nothing; it prints the command that publishes the release.
+This writes the `.deb` to `dist/` and needs `dpkg-deb` and `rsvg-convert`.
+
+Releases are built by GitHub Actions, so maintainers do not compile them:
+
+1. Set the new version in `Cargo.toml`, describe it in `packaging/release/notes-X.Y.Z.txt`, and push to `main`.
+2. Push a tag with the same version: `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub runs all checks, builds the package and saves it as a draft release.
+3. Run `packaging/release/publish-release.sh X.Y.Z`. It downloads the draft, verifies that GitHub built it from that exact commit, signs it with the key on your computer, and publishes it after you confirm.
+
+The signing key is never stored on GitHub.
 
 ### Contributing
 

@@ -1,0 +1,53 @@
+# Pushing a tag such as v1.2.0 tests that commit, builds the package and leaves
+# it in a draft release. The draft is signed and published from the owner's
+# computer with packaging/release/publish-release.sh: the signing key is never
+# stored on GitHub.
+name: Release draft
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    needs: checks
+    # The oldest supported runner, so the app also starts on older systems.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: write # create the draft
+      id-token: write # prove where the package was built
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version, notes and update key
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+          [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG does not match version $version"; exit 1; }
+          [ -s "packaging/release/notes-$version.txt" ] || { echo "::error::packaging/release/notes-$version.txt is missing"; exit 1; }
+          grep -qv '^[[:space:]]*\(#\|$\)' crates/gema-update/update-key.pub || { echo "::error::The update key is missing"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - run: packaging/linux/build-deb.sh
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/gema-terminal_*.deb
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag \
+            --title "Gema Terminal $VERSION" \
+            --notes-file "packaging/release/notes-$VERSION.txt" \
+            dist/gema-terminal_*.deb

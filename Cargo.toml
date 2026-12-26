@@ -137,6 +137,13 @@ opt-level = 3
 [profile.release.package.ironrdp-session]
 opt-level = 3
 
+# Full debug data makes target/ grow to tens of gigabytes. Line numbers in
+# backtraces are enough here, and dependencies need no debug data at all.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # Decoding screen updates is unusably slow without optimisation, even in
 # development builds.
 [profile.dev.package.gema-remote]
