@@ -163,10 +163,15 @@ fn measure(
             && same_width(glyph.w / SIZE, advance)
     });
     let id = first.font_id;
-    if !fits || advance <= 0.0 {
+    if !fits || !is_plausible(advance) {
         return None;
     }
     Some((advance, system.get_font(id, attributes.weight)?))
+}
+
+/// A broken font could otherwise ask for a terminal with endless columns.
+fn is_plausible(advance: f32) -> bool {
+    (0.2..=2.0).contains(&advance)
 }
 
 fn same_width(a: f32, b: f32) -> bool {
@@ -286,6 +291,16 @@ pub(crate) mod tests {
         load_test_fonts();
         let measured = TerminalFont::installed(BUNDLED_FAMILY).unwrap();
         assert!((measured.advance - BUNDLED_ADVANCE).abs() < 0.0001);
+    }
+
+    #[test]
+    fn a_broken_letter_width_is_refused() {
+        for advance in [0.0, -0.6, 0.001, 50.0, f32::NAN, f32::INFINITY] {
+            assert!(!is_plausible(advance), "{advance}");
+        }
+        for advance in [0.4, BUNDLED_ADVANCE, 1.0] {
+            assert!(is_plausible(advance), "{advance}");
+        }
     }
 
     #[test]

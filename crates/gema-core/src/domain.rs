@@ -862,6 +862,15 @@ fn terminal_font_family<'de, D: serde::Deserializer<'de>>(value: D) -> Result<St
     })
 }
 
+/// The sizes that Settings offers.
+const TERMINAL_FONT_SIZES: std::ops::RangeInclusive<u16> = 10..=26;
+
+/// An imported file may hold any number, and a size of 0 would mean endless columns.
+fn terminal_font_size<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u16, D::Error> {
+    let size = u16::deserialize(value)?;
+    Ok(size.clamp(*TERMINAL_FONT_SIZES.start(), *TERMINAL_FONT_SIZES.end()))
+}
+
 /// Application preferences compatible with `Lintas-Terminal`'s `DEFAULT_SETTINGS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -870,6 +879,7 @@ pub struct Settings {
     pub terminal_theme: String,
     #[serde(deserialize_with = "terminal_font_family")]
     pub terminal_font_family: String,
+    #[serde(deserialize_with = "terminal_font_size")]
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
     pub cursor_style: CursorStylePref,
@@ -985,6 +995,16 @@ mod tests {
             family(&format!(r#"{{"terminalFontFamily":"{chosen}"}}"#)),
             chosen
         );
+    }
+
+    #[test]
+    fn a_stored_or_imported_font_size_stays_in_range() {
+        // A size of 0 would ask for a terminal with endless columns.
+        for (stored, expected) in [(0, 10), (9, 10), (16, 16), (27, 26), (65_535, 26)] {
+            let json = format!(r#"{{"terminalFontSize":{stored}}}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.terminal_font_size, expected, "{stored}");
+        }
     }
 
     #[test]
