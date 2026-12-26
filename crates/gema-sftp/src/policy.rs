@@ -90,23 +90,114 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-fn case_fold(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        raw.to_ascii_lowercase()
-    } else {
-        raw
+/// The system whose rules apply. A parameter, so that the rules of every system
+/// are tested on every system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Os {
+    Linux,
+    Mac,
+    Windows,
+}
+
+impl Os {
+    pub(crate) fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Mac
+        } else {
+            Self::Linux
+        }
     }
 }
 
-fn is_inside(dir: &Path, candidate: &Path) -> bool {
-    let d = case_fold(dir);
-    let c = case_fold(candidate);
-    if c == d {
+/// Removes the `\\?\` that Windows puts in front of resolved paths.
+pub(crate) fn plain_windows_path(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+}
+
+/// The form of a path that the rules compare: `/` between names, and one case
+/// where the system ignores it.
+pub(crate) fn rule_form(path: &str, os: Os) -> String {
+    match os {
+        Os::Linux => path.to_string(),
+        Os::Mac => {
+            let path = path.to_lowercase();
+            // `/etc` is a link to this directory.
+            match path.strip_prefix("/private/etc") {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("/etc{rest}"),
+                _ => path,
+            }
+        }
+        Os::Windows => plain_windows_path(path).replace('\\', "/").to_lowercase(),
+    }
+}
+
+/// Whether `path` is `dir` or in it. Both are in [`rule_form`].
+fn is_inside(dir: &str, path: &str) -> bool {
+    path.strip_prefix(dir.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+const NETWORK_PATH: &str = "Network and device paths are blocked for safety";
+const HIDDEN_TARGET: &str = "This path is not a plain file or folder name";
+
+/// Why a path typed on Windows must not be used at all. Looks only at the text:
+/// just opening a network path can send the user's login to that server.
+pub(crate) fn windows_refusal(raw: &str, home: &str) -> Option<&'static str> {
+    let path = raw.trim().replace('\\', "/");
+    if path.starts_with("//") || path.starts_with("/??/") {
+        let device = path.starts_with("//?/") || path.starts_with("//./");
+        let in_home = is_inside(
+            &rule_form(home, Os::Windows),
+            &rule_form(&path, Os::Windows),
+        );
+        if device || !in_home || path.split('/').any(|name| name == "..") {
+            return Some(NETWORK_PATH);
+        }
+    }
+    let bytes = path.as_bytes();
+    let names = if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() {
+        // `C:name` depends on the current folder of that drive.
+        if bytes.get(2) != Some(&b'/') {
+            return Some(HIDDEN_TARGET);
+        }
+        &path[3..]
+    } else {
+        &path
+    };
+    names
+        .split('/')
+        .any(|name| {
+            // Windows drops dots and spaces at the end, and `:` names a hidden stream.
+            !matches!(name, "." | "..")
+                && (name.contains(':') || name.ends_with(['.', ' ']) || is_device_name(name))
+        })
+        .then_some(HIDDEN_TARGET)
+}
+
+/// Names such as `NUL` and `COM1.txt`, which open a device in every folder.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
-    let prefix = if d.ends_with('/') { d } else { format!("{d}/") };
-    c.starts_with(&prefix)
+    let number = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    number.is_some_and(|n| {
+        let mut chars = n.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c))
+            && chars.next().is_none()
+    })
 }
 
 const CREDENTIAL_DIRS: &[&str] = &[
@@ -173,8 +264,34 @@ fn is_ssh_public_file(name: &str) -> bool {
     name.ends_with(".pub") || name.starts_with("known_hosts") || name == "config"
 }
 
-fn is_sensitive_system_read_path(folded_path: &str) -> bool {
-    if let Some(rest) = folded_path.strip_prefix("/etc/") {
+/// Folders in `AppData` where Windows and command line tools keep secrets.
+const APP_DATA_SECRETS: &[&str] = &[
+    "microsoft/credentials",
+    "microsoft/protect",
+    "microsoft/crypto",
+    "microsoft/vault",
+    "gcloud",
+    "github cli",
+];
+
+const WINDOWS_SYSTEM_DIRS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+];
+
+fn is_sensitive_system_read_path(path: &str, os: Os) -> bool {
+    if os == Os::Windows {
+        return without_drive(path).is_some_and(|p| is_inside("windows/system32/config", p))
+            || path.split_once("/appdata/").is_some_and(|(_, rest)| {
+                rest.split_once('/').is_some_and(|(kind, rest)| {
+                    matches!(kind, "roaming" | "local" | "locallow")
+                        && APP_DATA_SECRETS.iter().any(|dir| is_inside(dir, rest))
+                })
+            });
+    }
+    if let Some(rest) = path.strip_prefix("/etc/") {
         if rest == "shadow"
             || rest.starts_with("shadow-")
             || rest == "gshadow"
@@ -191,7 +308,7 @@ fn is_sensitive_system_read_path(folded_path: &str) -> bool {
             }
         }
     }
-    if let Some(rest) = folded_path.strip_prefix("/proc/") {
+    if let Some(rest) = path.strip_prefix("/proc/") {
         if let Some((_, tail)) = rest.split_once('/') {
             if matches!(tail, "environ" | "mem" | "maps") {
                 return true;
@@ -201,109 +318,134 @@ fn is_sensitive_system_read_path(folded_path: &str) -> bool {
     false
 }
 
-fn is_protected_system_write_dir(folded_path: &str) -> bool {
-    const ROOTS: &[&str] = &[
-        "/etc", "/boot", "/bin", "/sbin", "/usr", "/lib", "/lib64", "/System",
-    ];
-    for root in ROOTS {
-        let folded_root = if cfg!(any(target_os = "windows", target_os = "macos")) {
-            root.to_ascii_lowercase()
-        } else {
-            (*root).to_string()
-        };
-        if folded_path == folded_root || folded_path.starts_with(&format!("{folded_root}/")) {
-            return true;
-        }
-    }
-    folded_path
+/// What follows `c:/`, for any drive.
+fn without_drive(path: &str) -> Option<&str> {
+    let (drive, rest) = path.split_once(":/")?;
+    (drive.len() == 1).then_some(rest)
+}
+
+fn is_protected_system_write_path(path: &str, os: Os) -> bool {
+    if path
         .to_ascii_lowercase()
         .contains("/start menu/programs/startup/")
+    {
+        return true;
+    }
+    if os == Os::Windows {
+        let in_system_dir = without_drive(path)
+            .is_some_and(|p| WINDOWS_SYSTEM_DIRS.iter().any(|dir| is_inside(dir, p)));
+        // Runs whenever PowerShell starts. Its folder can be redirected.
+        let is_profile = path.ends_with("profile.ps1")
+            && path
+                .split('/')
+                .any(|dir| matches!(dir, "powershell" | "windowspowershell"));
+        return in_system_dir || is_profile;
+    }
+    let dirs: &[&str] = if os == Os::Mac {
+        &["/library/launchagents", "/library/launchdaemons", "/system"]
+    } else {
+        &["/System"]
+    };
+    ["/etc", "/boot", "/bin", "/sbin", "/usr", "/lib", "/lib64"]
+        .iter()
+        .chain(dirs)
+        .any(|dir| is_inside(dir, path))
+}
+
+/// The rules for one user, in the form of [`rule_form`].
+struct Rules {
+    home: String,
+    user_data: String,
+    os: Os,
+}
+
+impl Rules {
+    fn new(home: &str, user_data: &str, os: Os) -> Self {
+        Self {
+            home: rule_form(home, os).trim_end_matches('/').to_string(),
+            user_data: rule_form(user_data, os),
+            os,
+        }
+    }
+
+    fn in_home(&self, path: &str, names: &[&str]) -> bool {
+        names
+            .iter()
+            .any(|name| is_inside(&format!("{}/{}", self.home, rule_form(name, self.os)), path))
+    }
+
+    fn blocks_read(&self, path: &str) -> bool {
+        let path = &rule_form(path, self.os);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        is_inside(&self.user_data, path)
+            || is_private_key_name(name)
+            || self.in_home(path, CREDENTIAL_DIRS)
+            || self.in_home(path, CREDENTIAL_FILES)
+            || (self.in_home(path, &[".ssh"]) && !is_ssh_public_file(name))
+            || (self.os == Os::Mac && self.in_home(path, &["Library/Keychains"]))
+            || is_sensitive_system_read_path(path, self.os)
+    }
+
+    fn blocks_write(&self, path: &str) -> bool {
+        if self.blocks_read(path) {
+            return true;
+        }
+        let path = &rule_form(path, self.os);
+        self.in_home(path, &[".ssh"])
+            || self.in_home(path, SHELL_STARTUP_FILES)
+            || self.in_home(path, PERSISTENCE_DIRS)
+            || path.to_ascii_lowercase().ends_with(".desktop")
+            || is_protected_system_write_path(path, self.os)
+    }
 }
 
 fn blocked_error() -> GemaError {
     GemaError::Permission("Access to this path is blocked for safety".to_string())
 }
 
-fn canonical_home(ctx: &PathPolicyContext) -> PathBuf {
-    canonicalize_with_ancestor(&ctx.home)
+/// A path after links are followed.
+pub(crate) struct Resolved {
+    /// The path to use.
+    pub path: PathBuf,
+    /// Every name the file is known by. The rules must allow all of them.
+    names: Vec<String>,
 }
 
-fn canonical_user_data(ctx: &PathPolicyContext) -> PathBuf {
-    canonicalize_with_ancestor(&ctx.user_data)
+/// Resolves `path` against `home`. Refuses paths that must not be touched at all
+/// before the file system sees them.
+pub(crate) fn resolve_checked(path: &Path, home: &Path) -> Result<Resolved, GemaError> {
+    let raw = path.to_string_lossy();
+    if Os::current() == Os::Windows {
+        if let Some(reason) = windows_refusal(&raw, &home.to_string_lossy()) {
+            return Err(GemaError::Permission(reason.to_string()));
+        }
+    }
+    let typed = resolve_local_path(&raw, home);
+    let canon = canonicalize_with_ancestor(&typed);
+    if Os::current() != Os::Windows {
+        let names = vec![canon.to_string_lossy().into_owned()];
+        return Ok(Resolved { path: canon, names });
+    }
+    let plain = plain_windows_path(&canon.to_string_lossy());
+    let typed = normalize_lexically(&typed);
+    // A drive letter for a network folder resolves to `\\server\share`, which
+    // would be refused when it comes back from the interface.
+    if plain.starts_with(r"\\") && !typed.to_string_lossy().starts_with(r"\\") {
+        let names = vec![plain, typed.to_string_lossy().into_owned()];
+        return Ok(Resolved { path: typed, names });
+    }
+    Ok(Resolved {
+        path: PathBuf::from(&plain),
+        names: vec![plain],
+    })
 }
 
-fn is_blocked_for_read(canon: &Path, ctx: &PathPolicyContext) -> bool {
-    let home = canonical_home(ctx);
-    let user_data = canonical_user_data(ctx);
-    let name = canon
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-
-    if is_inside(&user_data, canon) {
-        return true;
-    }
-    if is_private_key_name(name) {
-        return true;
-    }
-    if CREDENTIAL_DIRS
-        .iter()
-        .any(|rel| is_inside(&home.join(rel), canon))
-    {
-        return true;
-    }
-    if CREDENTIAL_FILES
-        .iter()
-        .any(|f| case_fold(canon) == case_fold(&home.join(f)))
-    {
-        return true;
-    }
-    if is_inside(&home.join(".ssh"), canon) && !is_ssh_public_file(name) {
-        return true;
-    }
-    if is_sensitive_system_read_path(&case_fold(canon)) {
-        return true;
-    }
-    false
-}
-
-fn is_blocked_for_write(canon: &Path, ctx: &PathPolicyContext) -> bool {
-    if is_blocked_for_read(canon, ctx) {
-        return true;
-    }
-    let home = canonical_home(ctx);
-    let name = canon
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-
-    if is_inside(&home.join(".ssh"), canon) {
-        return true;
-    }
-    if canon
-        .parent()
-        .is_some_and(|p| case_fold(p) == case_fold(&home))
-        && SHELL_STARTUP_FILES.contains(&name)
-    {
-        return true;
-    }
-    if PERSISTENCE_DIRS
-        .iter()
-        .any(|rel| is_inside(&home.join(rel), canon))
-    {
-        return true;
-    }
-    if canon
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
-    {
-        return true;
-    }
-    if is_protected_system_write_dir(&case_fold(canon)) {
-        return true;
-    }
-    false
+fn rules(ctx: &PathPolicyContext) -> Rules {
+    Rules::new(
+        &canonicalize_with_ancestor(&ctx.home).to_string_lossy(),
+        &canonicalize_with_ancestor(&ctx.user_data).to_string_lossy(),
+        Os::current(),
+    )
 }
 
 /// Validates that `path` may be read/uploaded locally, returning its canonical path.
@@ -311,12 +453,12 @@ pub fn assert_local_read_allowed(
     path: &Path,
     ctx: &PathPolicyContext,
 ) -> Result<PathBuf, GemaError> {
-    let resolved = resolve_local_path(&path.to_string_lossy(), &ctx.home);
-    let canon = canonicalize_with_ancestor(&resolved);
-    if is_blocked_for_read(&canon, ctx) {
+    let resolved = resolve_checked(path, &ctx.home)?;
+    let rules = rules(ctx);
+    if resolved.names.iter().any(|name| rules.blocks_read(name)) {
         return Err(blocked_error());
     }
-    Ok(canon)
+    Ok(resolved.path)
 }
 
 /// Validates that `path` may be written/downloaded/modified locally, returning its canonical path.
@@ -324,12 +466,12 @@ pub fn assert_local_write_allowed(
     path: &Path,
     ctx: &PathPolicyContext,
 ) -> Result<PathBuf, GemaError> {
-    let resolved = resolve_local_path(&path.to_string_lossy(), &ctx.home);
-    let canon = canonicalize_with_ancestor(&resolved);
-    if is_blocked_for_write(&canon, ctx) {
+    let resolved = resolve_checked(path, &ctx.home)?;
+    let rules = rules(ctx);
+    if resolved.names.iter().any(|name| rules.blocks_write(name)) {
         return Err(blocked_error());
     }
-    Ok(canon)
+    Ok(resolved.path)
 }
 
 /// Validates that `path` may be opened/previewed safely, returning its canonical path.
@@ -337,29 +479,150 @@ pub fn assert_local_open_allowed(
     path: &Path,
     ctx: &PathPolicyContext,
 ) -> Result<PathBuf, GemaError> {
-    let resolved = resolve_local_path(&path.to_string_lossy(), &ctx.home);
-    let canon = canonicalize_with_ancestor(&resolved);
-    let user_data = canonical_user_data(ctx);
-    if is_inside(&user_data, &canon) {
-        return Err(blocked_error());
-    }
-    if canon
+    let path = assert_local_read_allowed(path, ctx)?;
+    if path
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| LAUNCHER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
     {
         return Err(blocked_error());
     }
-    if is_blocked_for_read(&canon, ctx) {
-        return Err(blocked_error());
-    }
-    Ok(canon)
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    const MAC: Os = Os::Mac;
+    const WIN: Os = Os::Windows;
+
+    fn blocked(path: &str, os: Os) -> (bool, bool) {
+        let (home, user_data) = match os {
+            Os::Windows => (r"\\?\C:\Users\u", r"\\?\D:\gema-data"),
+            Os::Mac => (
+                "/Users/u",
+                "/Users/u/Library/Application Support/gema-terminal",
+            ),
+            Os::Linux => ("/home/u", "/home/u/.local/share/gema-terminal"),
+        };
+        let rules = Rules::new(home, user_data, os);
+        (rules.blocks_read(path), rules.blocks_write(path))
+    }
+
+    #[test]
+    fn system_and_credential_paths_are_protected_on_each_system() {
+        let none = (true, true);
+        let read_only = (false, true);
+        let free = (false, false);
+        for (os, path, expected) in [
+            (Os::Linux, "/etc/shadow", none),
+            (Os::Linux, "/etc/hosts", read_only),
+            (Os::Linux, "/home/u/.BASHRC", free),
+            (MAC, "/private/etc/sudoers", none),
+            (MAC, "/private/etc/ssh/ssh_host_rsa_key", none),
+            (MAC, "/private/etc/hosts", read_only),
+            (MAC, "/Library/LaunchDaemons/x.plist", read_only),
+            (MAC, "/Library/LaunchAgents/x.plist", read_only),
+            (MAC, "/Users/u/.ZSHRC", read_only),
+            (MAC, "/Users/u/Library/Keychains/login.keychain-db", none),
+            (MAC, "/Users/u/Documents/notes.txt", free),
+            (
+                WIN,
+                r"C:\Users\u\AppData\Roaming\Microsoft\Credentials\X",
+                none,
+            ),
+            (
+                WIN,
+                r"\\?\C:\Users\u\AppData\Local\Microsoft\Credentials\X",
+                none,
+            ),
+            (WIN, r"C:\Users\u\AppData\Roaming\Microsoft\Protect\X", none),
+            (WIN, r"C:\Users\u\AppData\Roaming\Microsoft\Crypto\X", none),
+            (WIN, r"C:\Users\u\AppData\Local\Microsoft\Vault\X", none),
+            (WIN, r"C:\Users\u\AppData\Roaming\gcloud\x", none),
+            (
+                WIN,
+                r"C:\Users\u\AppData\Roaming\GitHub CLI\hosts.yml",
+                none,
+            ),
+            (WIN, r"C:\Windows\System32\config\SAM", none),
+            (WIN, r"C:\Users\u\.SSH\id_ed25519", none),
+            (WIN, r"D:\gema-data\vault.db", none),
+            (WIN, r"C:\Windows\x.txt", read_only),
+            (WIN, r"C:\Program Files\x", read_only),
+            (WIN, r"C:\Program Files (x86)\x", read_only),
+            (WIN, r"C:\ProgramData\x", read_only),
+            (
+                WIN,
+                r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.txt",
+                read_only,
+            ),
+            (
+                WIN,
+                r"C:\Users\u\Documents\PowerShell\Microsoft.PowerShell_profile.ps1",
+                read_only,
+            ),
+            (
+                WIN,
+                r"C:\Users\u\OneDrive\Documents\WindowsPowerShell\profile.ps1",
+                read_only,
+            ),
+            (WIN, r"C:\Users\u\Documents\notes.txt", free),
+            (WIN, r"D:\work\a.txt", free),
+            (WIN, r"D:\work\windows\a.txt", free),
+        ] {
+            assert_eq!(blocked(path, os), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_paths_that_hide_their_target_are_refused() {
+        for path in [
+            r"\\server\share\x",
+            "//server/share",
+            r"\/server\share",
+            r"\\?\C:\x",
+            r"\\?\UNC\server\share",
+            r"\\.\COM1",
+            r"\??\C:\x",
+            "C:file",
+            r"C:\a\id_rsa::$DATA",
+            r"C:\a\.bashrc.",
+            r"C:\a \b",
+            r"C:\a\NUL",
+            r"C:\a\com1.txt",
+            r"notes\x:y",
+            r"\\srv\home\user2\x",
+            r"\\srv\home\u\..\user2\x",
+        ] {
+            assert!(windows_refusal(path, r"\\srv\home\u").is_some(), "{path}");
+        }
+        for path in [
+            r"C:\a\b.txt",
+            "C:/a/../b",
+            r"C:\",
+            r"Z:\x",
+            r"~\x",
+            "~",
+            "",
+            "notes/a.txt",
+            r"..\x",
+            r"C:\a\console.txt",
+            r"\\srv\home\u\x",
+            r"\\SRV\home\u",
+        ] {
+            assert_eq!(windows_refusal(path, r"\\srv\home\u"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn returned_paths_have_no_device_prefix() {
+        assert_eq!(plain_windows_path(r"\\?\C:\a\b"), r"C:\a\b");
+        assert_eq!(plain_windows_path(r"\\?\UNC\srv\s\x"), r"\\srv\s\x");
+        assert_eq!(plain_windows_path(r"C:\a"), r"C:\a");
+    }
 
     #[test]
     fn enforces_read_write_open_policy_and_symlink_escape_prevention() {

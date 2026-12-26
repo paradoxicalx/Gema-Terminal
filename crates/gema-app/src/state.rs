@@ -17457,7 +17457,7 @@ impl GemaApp {
 
     fn sftp_load_local_dir(&mut self, side: SftpPaneSide, raw_path: &str, push_history: bool) {
         let resolved = resolve_local_path(raw_path, &self.sftp.home_dir);
-        match list_local_dir(&resolved) {
+        match list_local_dir(&resolved, &self.sftp.home_dir) {
             Ok((canon, entries)) => {
                 let pane = self.sftp.pane_mut(side);
                 if push_history

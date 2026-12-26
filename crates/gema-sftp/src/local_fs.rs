@@ -6,7 +6,9 @@ use std::time::UNIX_EPOCH;
 
 use gema_core::GemaError;
 
-use crate::policy::{assert_local_read_allowed, assert_local_write_allowed, PathPolicyContext};
+use crate::policy::{
+    assert_local_read_allowed, assert_local_write_allowed, resolve_checked, PathPolicyContext,
+};
 
 /// Maximum file size opened by the in-app SFTP file editor (2 MiB).
 pub const MAX_EDITOR_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -61,9 +63,8 @@ pub fn sort_entries(entries: &mut [FileEntry]) {
 }
 
 /// Lists a local directory after resolving it safely.
-pub fn list_local_dir(path: &Path) -> Result<(String, Vec<FileEntry>), GemaError> {
-    let target = fs::canonicalize(path)
-        .map_err(|err| GemaError::Io(format!("Failed to open {}: {err}", path.display())))?;
+pub fn list_local_dir(path: &Path, home: &Path) -> Result<(String, Vec<FileEntry>), GemaError> {
+    let target = resolve_checked(path, home)?.path;
     let mut out = Vec::new();
     let rd = fs::read_dir(&target)
         .map_err(|err| GemaError::Io(format!("Failed to list {}: {err}", target.display())))?;
@@ -199,4 +200,35 @@ pub fn local_write_text(
     let safe = assert_local_write_allowed(path, ctx)?;
     fs::write(&safe, content.as_bytes())
         .map_err(|err| GemaError::Io(format!("Failed to save {}: {err}", safe.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_returns_paths_that_can_be_opened_again() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("sub/deep")).unwrap();
+        let home = temp.path();
+
+        let (top, entries) = list_local_dir(temp.path(), home).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (sub, entries) = list_local_dir(Path::new(&entries[0].path), home).unwrap();
+        assert_eq!(entries[0].name, "deep");
+        let parent = Path::new(&sub).parent().unwrap();
+        assert_eq!(list_local_dir(parent, home).unwrap().0, top);
+        for path in [&top, &sub, &entries[0].path] {
+            assert!(!path.starts_with(r"\\?\"), "{path}");
+        }
+
+        #[cfg(windows)]
+        assert_eq!(list_local_dir(Path::new(r"C:\"), home).unwrap().0, r"C:\");
+    }
+
+    #[test]
+    fn listing_a_missing_folder_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(list_local_dir(&temp.path().join("none"), temp.path()).is_err());
+    }
 }
