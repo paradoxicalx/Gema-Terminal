@@ -98,11 +98,22 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), GemaError> {
 
 /// Resolves the current user's home directory.
 pub fn user_home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    let (home, profile) = (
+        std::env::var("HOME").ok(),
+        std::env::var("USERPROFILE").ok(),
+    );
+    user_home_dir_from(cfg!(windows), home.as_deref(), profile.as_deref())
+}
+
+/// Tools such as Git set `HOME` on Windows, sometimes to another folder.
+fn user_home_dir_from(windows: bool, home: Option<&str>, profile: Option<&str>) -> PathBuf {
+    let order = if windows {
+        [profile, home]
+    } else {
+        [home, profile]
+    };
+    let dir = order.into_iter().flatten().find(|dir| !dir.is_empty());
+    PathBuf::from(dir.unwrap_or("."))
 }
 
 /// Writes sensitive export data to `path` with strict owner-only (`0600`) file permissions.
@@ -160,6 +171,17 @@ mod tests {
                 PathBuf::from("/home/u/.local/share/gema-terminal")
             );
         }
+    }
+
+    #[test]
+    fn home_is_the_profile_folder_on_windows() {
+        let (home, profile) = (Some("H:/"), Some("C:/Users/u"));
+        let from = |windows, home, profile| user_home_dir_from(windows, home, profile);
+        // Other programs keep their keys in the profile, whatever HOME says.
+        assert_eq!(from(true, home, profile), PathBuf::from("C:/Users/u"));
+        assert_eq!(from(true, home, None), PathBuf::from("H:/"));
+        assert_eq!(from(false, home, profile), PathBuf::from("H:/"));
+        assert_eq!(from(false, Some(""), None), PathBuf::from("."));
     }
 
     #[test]

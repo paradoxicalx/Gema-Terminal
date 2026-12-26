@@ -543,6 +543,41 @@ fn view_sftp_pane<'a>(
         .into()
 }
 
+/// The label and the folder of a button in the path bar.
+type Crumb = (String, String);
+
+/// Splits a path into its root and the folders below it.
+fn breadcrumbs(path: &str, local: bool) -> (Crumb, Vec<Crumb>) {
+    let bytes = path.as_bytes();
+    let drive = local && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let share = local && path.starts_with(r"\\");
+    let root = if drive {
+        path[..2].to_string()
+    } else if share {
+        let names: Vec<_> = path[2..].split('\\').take(2).collect();
+        format!(r"\\{}", names.join(r"\"))
+    } else {
+        String::new()
+    };
+    let windows = drive || share;
+    let separator = if windows { '\\' } else { '/' };
+    let is_separator = |c: char| c == '/' || (windows && c == '\\');
+
+    let mut running = root.clone();
+    let crumbs = path[root.len()..]
+        .split(is_separator)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            running.push(separator);
+            running.push_str(name);
+            (name.to_string(), running.clone())
+        })
+        .collect();
+    let target = format!("{root}{separator}");
+    let label = if windows { root } else { target.clone() };
+    ((label, target), crumbs)
+}
+
 fn view_breadcrumbs_bar<'a>(
     app: &'a GemaApp,
     palette: Palette,
@@ -597,29 +632,17 @@ fn view_breadcrumbs_bar<'a>(
     }
 
     let is_local = pane.mode == SftpPaneMode::Local;
-    let raw = pane.current_path.as_str();
+    let ((root, root_target), parts) = breadcrumbs(&pane.current_path, is_local);
     let mut crumbs = Row::new().spacing(2).align_y(Alignment::Center);
 
-    let root_btn = button(text("/").size(12.0).font(FONT_SEMIBOLD).color(palette.fg))
+    let root_btn = button(text(root).size(12.0).font(FONT_SEMIBOLD).color(palette.fg))
         .padding([2, 6])
-        .on_press(Message::SftpNavigateTo(
-            side,
-            if is_local && raw.len() >= 2 && raw.as_bytes()[1] == b':' {
-                format!("{}\\", &raw[..2])
-            } else {
-                "/".to_string()
-            },
-        ))
+        .on_press(Message::SftpNavigateTo(side, root_target))
         .style(transparent_btn(palette));
     crumbs = crumbs.push(root_btn);
 
-    let parts: Vec<&str> = raw.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    let mut running = String::new();
     let max_parts = parts.len();
-    for (idx, part) in parts.into_iter().enumerate() {
-        running.push('/');
-        running.push_str(part);
-        let target = running.clone();
+    for (idx, (part, target)) in parts.into_iter().enumerate() {
         crumbs = crumbs.push(icons::icon(
             icons::CHEVRON_RIGHT,
             11.0,
@@ -635,7 +658,7 @@ fn view_breadcrumbs_bar<'a>(
             button(
                 row![
                     icons::icon(icons::FOLDER, 12.0, palette.primary_blue),
-                    text(part.to_string())
+                    text(part)
                         .size(12.0)
                         .font(FONT_MEDIUM)
                         .color(if is_last {
@@ -3089,6 +3112,26 @@ fn format_rwx(mode: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumbs_lead_to_the_folders_they_name() {
+        let show = |path, local| {
+            let (root, crumbs) = breadcrumbs(path, local);
+            let crumbs: Vec<_> = crumbs.iter().map(|c| format!("{}={}", c.0, c.1)).collect();
+            (format!("{}={}", root.0, root.1), crumbs.join(" "))
+        };
+        for (path, local, root, crumbs) in [
+            (r"C:\a\b", true, r"C:=C:\", r"a=C:\a b=C:\a\b"),
+            (r"C:\", true, r"C:=C:\", ""),
+            (r"\\srv\s\a", true, r"\\srv\s=\\srv\s\", r"a=\\srv\s\a"),
+            ("/a/b", true, "/=/", "a=/a b=/a/b"),
+            ("/", false, "/=/", ""),
+            // A server may use these characters in names.
+            (r"/C:\x/b", false, "/=/", r"C:\x=/C:\x b=/C:\x/b"),
+        ] {
+            assert_eq!(show(path, local), (root.to_string(), crumbs.to_string()));
+        }
+    }
 
     #[test]
     fn sftp_editor_code_style_has_visible_fg_contrast_and_window_layout_avoids_scrollable_wrap() {
