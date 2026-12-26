@@ -101,7 +101,8 @@ use zeroize::Zeroizing;
 
 use crate::icons;
 use crate::input::{
-    is_broadcast_shortcut, is_command_palette_shortcut, match_terminal_shortcut, TerminalShortcut,
+    is_broadcast_shortcut, is_command_palette_shortcut, match_terminal_shortcut, shortcut_hint,
+    ShortcutHint, TerminalShortcut,
 };
 use crate::paths::{
     default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, resolve_data_dir,
@@ -12819,11 +12820,15 @@ impl GemaApp {
         });
         entries.push(PaletteEntry {
             category: "Commands",
-            title: if self.broadcast.enabled {
-                "Disable Broadcast Input (Ctrl+Shift+B)".to_string()
-            } else {
-                "Enable Broadcast Input (Ctrl+Shift+B)".to_string()
-            },
+            title: format!(
+                "{} Broadcast Input ({})",
+                if self.broadcast.enabled {
+                    "Disable"
+                } else {
+                    "Enable"
+                },
+                shortcut_hint(ShortcutHint::Broadcast, cfg!(target_os = "macos"))
+            ),
             subtitle: "Send typed keystrokes simultaneously across multiple panes".to_string(),
             action: PaletteAction::ToggleBroadcast,
         });

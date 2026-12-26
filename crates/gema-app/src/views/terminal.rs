@@ -11,6 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
 use crate::icons;
+use crate::input::{shortcut_hint, ShortcutHint};
 use crate::session_bridge::PromptKind;
 use crate::state::{
     ActiveShareState, BroadcastScope, GemaApp, Message, PaneSession, PaneStatus, PromptModalState,
@@ -1068,14 +1069,20 @@ fn view_terminal_drawer<'a>(
                 .into()
             };
 
+            let is_macos = cfg!(target_os = "macos");
             let split_grid = row![
                 split_tile(
                     icons::COLUMNS,
                     "Split right",
-                    "Ctrl+Shift+D",
+                    shortcut_hint(ShortcutHint::SplitRight, is_macos),
                     Axis::Vertical
                 ),
-                split_tile(icons::ROWS, "Split down", "Ctrl+Shift+E", Axis::Horizontal),
+                split_tile(
+                    icons::ROWS,
+                    "Split down",
+                    shortcut_hint(ShortcutHint::SplitDown, is_macos),
+                    Axis::Horizontal
+                ),
             ]
             .spacing(8)
             .width(Length::Fill);

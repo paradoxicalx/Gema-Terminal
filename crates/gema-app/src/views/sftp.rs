@@ -18,6 +18,7 @@ use iced::{
 };
 
 use crate::icons;
+use crate::input::{shortcut_hint, ShortcutHint};
 use crate::os_badge::view_os_badge;
 use crate::session_bridge::SftpPaneSide;
 use crate::state::{
@@ -2670,6 +2671,7 @@ pub fn view_sftp_editor_window<'a>(
         );
     }
 
+    let is_macos = cfg!(target_os = "macos");
     let status_text = if editor.dirty {
         "Unsaved changes".to_string()
     } else if let Some(ref note) = editor.status_note {
@@ -2717,11 +2719,13 @@ pub fn view_sftp_editor_window<'a>(
             .color(palette.fg_muted),
             text(status_text).size(11.5).color(status_color),
             space::horizontal(),
-            text(if editor.wrap_lines {
-                "Wrap: On · Ctrl+S Save · Ctrl+F Find · Shift+Alt+F Format"
-            } else {
-                "Wrap: Off · Ctrl+S Save · Ctrl+F Find · Shift+Alt+F Format"
-            })
+            text(format!(
+                "Wrap: {} · {} Save · {} Find · {} Format",
+                if editor.wrap_lines { "On" } else { "Off" },
+                shortcut_hint(ShortcutHint::EditorSave, is_macos),
+                shortcut_hint(ShortcutHint::EditorFind, is_macos),
+                shortcut_hint(ShortcutHint::EditorFormat, is_macos),
+            ))
             .size(11.0)
             .color(palette.fg_muted),
         ]

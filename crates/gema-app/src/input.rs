@@ -21,6 +21,34 @@ pub enum TerminalShortcut {
     ClosePane,
 }
 
+/// Shortcuts named in the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutHint {
+    Broadcast,
+    SplitRight,
+    SplitDown,
+    EditorSave,
+    EditorFind,
+    EditorFormat,
+}
+
+/// The keys to show for `hint` on this system.
+pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
+    let (macos, others) = match hint {
+        ShortcutHint::Broadcast => ("⌘⇧B", "Ctrl+Shift+B"),
+        ShortcutHint::SplitRight => ("⌘D", "Ctrl+Shift+D"),
+        ShortcutHint::SplitDown => ("⌘⇧D", "Ctrl+Shift+E"),
+        ShortcutHint::EditorSave => ("⌘S", "Ctrl+S"),
+        ShortcutHint::EditorFind => ("⌘F", "Ctrl+F"),
+        ShortcutHint::EditorFormat => ("⌥⇧F", "Shift+Alt+F"),
+    };
+    if is_macos {
+        macos
+    } else {
+        others
+    }
+}
+
 /// Returns the terminal split/close shortcut matched by `key` + `modifiers`:
 /// - Linux/Windows: `Ctrl+Shift+D` (split right), `Ctrl+Shift+E` (split down), `Ctrl+Shift+W` (close pane).
 /// - macOS: `Cmd+D` (split right), `Cmd+Shift+D` (split down), `Cmd+W` (close pane).
@@ -310,6 +338,21 @@ fn named_key_sequence(named: Named) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_hints_match_the_platform() {
+        for (hint, macos, others) in [
+            (ShortcutHint::Broadcast, "⌘⇧B", "Ctrl+Shift+B"),
+            (ShortcutHint::SplitRight, "⌘D", "Ctrl+Shift+D"),
+            (ShortcutHint::SplitDown, "⌘⇧D", "Ctrl+Shift+E"),
+            (ShortcutHint::EditorSave, "⌘S", "Ctrl+S"),
+            (ShortcutHint::EditorFind, "⌘F", "Ctrl+F"),
+            (ShortcutHint::EditorFormat, "⌥⇧F", "Shift+Alt+F"),
+        ] {
+            assert_eq!(shortcut_hint(hint, true), macos);
+            assert_eq!(shortcut_hint(hint, false), others);
+        }
+    }
 
     #[test]
     fn linux_clipboard_shortcuts_do_not_emit_control_or_text_bytes() {
