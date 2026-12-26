@@ -54,7 +54,6 @@ const DANGEROUS: &[&str] = &[
 
 /// Read-only whatever their arguments are, once those passed [`argument_is_plain`].
 const READ: &[&str] = &[
-    "arp",
     "dir",
     "echo",
     "format-list",
@@ -81,7 +80,6 @@ const READ: &[&str] = &[
     "test-netconnection",
     "test-path",
     "tracert",
-    "tree",
     "ver",
     "vol",
     "where",
@@ -205,11 +203,19 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
     }
     let arg = |idx: usize| args.get(idx).map_or("", String::as_str);
     let read = match name {
+        "arp" => args.is_empty() || (args.len() == 1 && matches!(arg(0), "-a" | "/a")),
+        // The GNU programs of these names write and delete files with `-` options.
+        "tree" => !args.iter().any(|a| a.starts_with('-')),
         "hostname" | "sort" => args.is_empty(),
         "ipconfig" => args.is_empty() || (args.len() == 1 && arg(0) == "/all"),
         "nslookup" => !args.is_empty(),
         "ping" => !args.iter().any(|a| matches!(a.as_str(), "-t" | "/t")),
-        "route" => arg(0) == "print",
+        "route" => {
+            arg(0) == "print"
+                && args[1..]
+                    .iter()
+                    .all(|a| !a.starts_with(['-', '/']) || matches!(a.as_str(), "-4" | "-6"))
+        }
         "sc" => matches!(arg(0), "query" | "queryex" | "qc"),
         "git" => git_is_read_only(&args),
         "md" | "mkdir" => return ok(CommandTier::Change),
@@ -221,15 +227,15 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
                     a.contains(['*', '?'])
                         || (a.starts_with("-r") && a != "-raw")
                         || (filters_only
-                            && a.starts_with('/')
+                            && a.starts_with(['/', '-'])
                             && !matches!(a.as_str(), "/i" | "/n" | "/v" | "/c")
                             && !a.starts_with("/c:"))
                 })
         }
         // `/s` names another computer, which then receives a sign-in attempt.
-        "driverquery" | "getmac" | "systeminfo" | "tasklist" => {
-            !args.iter().any(|a| matches!(a.as_str(), "/s" | "-s"))
-        }
+        "driverquery" | "getmac" | "systeminfo" | "tasklist" => !args
+            .iter()
+            .any(|a| (a.starts_with("/s") || a.starts_with("-s")) && a != "/svc"),
         _ => READ.contains(&name),
     };
     if read {
@@ -261,11 +267,8 @@ fn argument_is_plain(arg: &str) -> bool {
             return false;
         }
     }
-    // PowerShell accepts shortened names: `-comp` is `-ComputerName`.
-    let remote = ["-co", "-cn", "-ci", "-cr"]
-        .iter()
-        .any(|prefix| arg.starts_with(prefix));
-    !remote || matches!(arg, "-context" | "-count")
+    // PowerShell accepts shortened names: `-c` can be `-ComputerName`.
+    !arg.starts_with("-c") || matches!(arg, "-context" | "-count")
 }
 
 fn git_is_read_only(args: &[String]) -> bool {
@@ -279,7 +282,13 @@ fn git_is_read_only(args: &[String]) -> bool {
     matches!(
         command.as_str(),
         "status" | "log" | "diff" | "show" | "rev-parse"
-    ) && !options
-        .iter()
-        .any(|a| a.starts_with("--ou") || a.starts_with("--ext"))
+    ) && !options.iter().any(|a| {
+        a.starts_with("--ou")
+            || a.starts_with("--ext")
+            || a.starts_with("--no-i")
+            // `git diff` reads any two paths outside a repository.
+            || a.starts_with(['/', '\\', '~'])
+            || a.contains(':')
+            || a.split(['/', '\\']).any(|part| part == "..")
+    })
 }
