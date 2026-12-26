@@ -355,6 +355,8 @@ pub struct RemoteCanvas {
     /// Drawn instead of the system pointer. `None` when the server paints the
     /// pointer into the picture itself, or hides it.
     pub pointer: Option<PointerImage>,
+    /// False while a dialog or another input has the keyboard.
+    pub keyboard_enabled: bool,
 }
 
 impl RemoteCanvas {
@@ -457,7 +459,7 @@ impl Program<Message> for RemoteCanvas {
                 physical_key,
                 text,
                 ..
-            }) if state.focused => {
+            }) if state.focused && self.keyboard_enabled => {
                 let keysym = keysym_for_press(key, modified_key, text.as_deref())?;
                 state.keys.press(*physical_key, keysym);
                 self.publish(vec![RemoteInput::Key { keysym, down: true }])
@@ -719,6 +721,7 @@ pub fn view_remote_tab(
         size,
         // An ended session shows its last picture under the normal pointer.
         pointer: tab.pointer.clone().filter(|_| !can_reconnect),
+        keyboard_enabled: app.remote_receives_keyboard(),
     })
     .width(Length::Fill)
     .height(Length::Fill);
@@ -822,6 +825,7 @@ mod tests {
             image: Vec::new(),
             size: (100, 100),
             pointer: Some(PointerImage::new(&shape)),
+            keyboard_enabled: true,
         };
         let state = CanvasState::default();
         let shown = |c: &RemoteCanvas, at| c.mouse_interaction(&state, bounds, at);

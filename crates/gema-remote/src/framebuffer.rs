@@ -6,6 +6,14 @@ use crate::RemoteEvent;
 pub const MAX_PIXELS: usize = 8_294_400;
 const MAX_DIMENSION: u16 = 8192;
 
+/// Whether a server may ask for a screen of this size. Sizes come from the
+/// network, so check before allocating anything for them.
+pub(crate) fn size_allowed(width: u16, height: u16) -> bool {
+    (1..=MAX_DIMENSION).contains(&width)
+        && (1..=MAX_DIMENSION).contains(&height)
+        && usize::from(width) * usize::from(height) <= MAX_PIXELS
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: u16,
@@ -62,13 +70,10 @@ impl Framebuffer {
     }
 
     fn resize(&mut self, width: u16, height: u16) -> Option<Rect> {
+        if !size_allowed(width, height) {
+            return None;
+        }
         let pixels = usize::from(width) * usize::from(height);
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-            return None;
-        }
-        if pixels > MAX_PIXELS {
-            return None;
-        }
         // Servers re-announce an unchanged size; that must not blank the screen.
         if (self.width, self.height) != (width, height) {
             self.width = width;

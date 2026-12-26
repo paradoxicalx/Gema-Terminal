@@ -327,11 +327,20 @@ where
     let mut framed = MovableTokioFramed::new(stream);
     let mut connector =
         ClientConnector::new(build_config(config), SocketAddr::from(([0, 0, 0, 0], 0)));
-    let should_upgrade = step(
-        "negotiation",
-        ironrdp_tokio::connect_begin(&mut framed, &mut connector),
-    )
-    .await?;
+    let negotiation = async {
+        ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .map_err(|err| match err.kind() {
+                connector::ConnectorErrorKind::Negotiation(_)
+                | connector::ConnectorErrorKind::Reason(_)
+                    if config.nla =>
+                {
+                    NO_NLA.to_string()
+                }
+                _ => err.to_string(),
+            })
+    };
+    let should_upgrade = step("negotiation", negotiation).await?;
     let stream = framed.into_inner_no_leftover();
 
     // Trust in the certificate is decided by the caller's pin just below, but
@@ -396,7 +405,9 @@ fn build_config(config: &RdpConfig) -> connector::Config {
             password: config.password.to_string(),
         },
         domain: config.domain.clone(),
-        enable_tls: true,
+        // With NLA on, plain TLS is not even offered: a server could otherwise pick
+        // it and receive the password itself. NLA always runs inside TLS as well.
+        enable_tls: !config.nla,
         enable_credssp: config.nla,
         enable_standard_rdp_security: false,
         keyboard_type: KeyboardType::IBM_ENHANCED,
@@ -492,11 +503,13 @@ async fn run<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (width, height) = (result.desktop_size.width, result.desktop_size.height);
-    let mut image = DecodedImage::new(
-        ironrdp::graphics::image_processing::PixelFormat::RgbA32,
-        width,
-        height,
-    );
+    let mut image = match new_image(result.desktop_size) {
+        Ok(image) => image,
+        Err(reason) => {
+            let _ = events.send(RemoteEvent::Disconnected(Some(reason))).await;
+            return;
+        }
+    };
     let activation = result.activation_factory;
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -536,11 +549,10 @@ async fn run<S>(
                     Flow::Reactivate => {
                         match reactivate(&activation, &mut framed, &mut stage).await {
                             Ok(size) => {
-                                image = DecodedImage::new(
-                                    ironrdp::graphics::image_processing::PixelFormat::RgbA32,
-                                    size.width,
-                                    size.height,
-                                );
+                                image = match new_image(size) {
+                                    Ok(image) => image,
+                                    Err(reason) => break Some(reason),
+                                };
                                 let resize = RemoteEvent::Resize {
                                     width: size.width,
                                     height: size.height,
@@ -645,6 +657,24 @@ where
             _ => {}
         }
     }
+}
+
+const NO_NLA: &str = "the server did not accept Network Level Authentication. If you trust \
+    this server, turn it off in the settings of this connection";
+
+/// Allocates the picture for a size chosen by the server.
+fn new_image(size: DesktopSize) -> Result<DecodedImage, String> {
+    let DesktopSize { width, height } = size;
+    if !crate::framebuffer::size_allowed(width, height) {
+        return Err(format!(
+            "the server asked for an unsupported screen size ({width}x{height})"
+        ));
+    }
+    Ok(DecodedImage::new(
+        ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+        width,
+        height,
+    ))
 }
 
 const REDIRECTED: &str =
@@ -936,6 +966,22 @@ mod tests {
             fp,
             "ba:78:16:bf:8f:01:cf:ea:41:41:40:de:5d:ae:22:23:b0:03:61:a3:96:17:7a:9c:b4:10:ff:61:f2:00:15:ad"
         );
+    }
+
+    #[test]
+    fn desktop_sizes_beyond_the_limits_are_refused_before_allocating() {
+        let ok = |width, height| new_image(DesktopSize { width, height }).is_ok();
+        assert!(ok(1920, 1080));
+        assert!(ok(3840, 2160));
+        for (w, h) in [
+            (0, 600),
+            (800, 0),
+            (65535, 65535),
+            (8193, 100),
+            (8192, 8192),
+        ] {
+            assert!(!ok(w, h), "{w}x{h}");
+        }
     }
 
     #[test]

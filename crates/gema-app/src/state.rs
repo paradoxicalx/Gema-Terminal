@@ -3931,6 +3931,22 @@ impl GemaApp {
             && self.split_menu.is_none()
     }
 
+    /// Whether typing may go to a remote desktop. Anything that can hold a text
+    /// field or a question closes it, so a password meant for a dialog is never
+    /// typed into the remote computer.
+    pub fn remote_receives_keyboard(&self) -> bool {
+        self.terminal_receives_keyboard(true, false)
+            && self.drawer.is_none()
+            && self.context_menu.is_none()
+            && self.renaming_tab.is_none()
+            && self.share_modal.is_none()
+            && self.import_modal.is_none()
+            && self.remove_confirm_modal.is_none()
+            && self.new_team_vault_modal.is_none()
+            && self.sftp.modal.is_none()
+            && !self.vault_switcher_open
+    }
+
     pub fn is_browser_active(&self) -> bool {
         matches!(self.active_tab, ActiveTab::Browser(_))
     }
@@ -12033,10 +12049,23 @@ impl GemaApp {
                 }
             }
             Message::ReconnectRemote(tab_id) => self.reconnect_remote(tab_id),
-            Message::RemoteInput(tab_id, inputs) => {
+            Message::RemoteInput(tab_id, mut inputs) => {
+                // The picture only sends keys after it was clicked, so a click
+                // is what hands it the keyboard.
+                if inputs
+                    .iter()
+                    .any(|i| matches!(i, RemoteInput::Pointer { buttons, .. } if *buttons != 0))
+                {
+                    self.terminal_keyboard_focused = true;
+                }
+                let typing = self.remote_receives_keyboard();
                 let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return Task::none();
                 };
+                // Releases always pass, so no key stays stuck on the remote side.
+                if !typing || !matches!(tab.status, RemoteStatus::Connected) {
+                    inputs.retain(|i| !matches!(i, RemoteInput::Key { down: true, .. }));
+                }
                 if let Some((_, held)) = &mut tab.held_input {
                     held.extend(inputs);
                     return Task::none();
@@ -19945,6 +19974,13 @@ mod tests {
 
         // Input is forwarded to the session's channel.
         let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Clicking the picture gives it the keyboard.
+        let click = RemoteInput::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 1,
+        };
+        let _ = app.update(Message::RemoteInput(tab_id, vec![click]));
         app.remote_tabs[0].input_tx = probe_tx;
         let _ = app.update(Message::RemoteInput(
             tab_id,
@@ -20037,6 +20073,57 @@ mod tests {
             tab_id,
             event: RemoteEvent::Disconnected(Some(reason.to_string())),
         });
+    }
+
+    #[test]
+    fn typing_never_reaches_the_remote_while_something_else_has_the_keyboard() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = app.remote_tabs[0].id;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = tx;
+        let key = |down| RemoteInput::Key { keysym: 0x61, down };
+        let click = RemoteInput::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 1,
+        };
+
+        // Not connected yet: key presses go nowhere.
+        let _ = app.update(Message::RemoteInput(tab_id, vec![key(true)]));
+        assert!(rx.try_recv().is_err());
+
+        app.remote_tabs[0].status = RemoteStatus::Connected;
+        let _ = app.update(Message::RemoteInput(tab_id, vec![click.clone()]));
+        assert_eq!(rx.try_recv().ok(), Some(click.clone()));
+        assert!(app.remote_receives_keyboard());
+
+        // A dialog opens while a key is held: only its release still passes.
+        app.command_palette.open = true;
+        assert!(!app.remote_receives_keyboard());
+        let _ = app.update(Message::RemoteInput(tab_id, vec![key(true), key(false)]));
+        assert_eq!(rx.try_recv().ok(), Some(key(false)));
+        assert!(rx.try_recv().is_err());
+        app.command_palette.open = false;
+
+        // The AI composer took the keyboard; a click on the picture returns it.
+        let _ = app.update(Message::FocusAiPanel);
+        assert!(!app.remote_receives_keyboard());
+        let _ = app.update(Message::RemoteInput(tab_id, vec![click]));
+        assert!(app.remote_receives_keyboard());
+
+        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+        app.active_prompt = Some(PromptModalState::from_prompt(PendingPrompt {
+            id: 1,
+            tab_id: 0,
+            pane_id: 0,
+            kind: PromptKind::Username {
+                host: "h".to_string(),
+            },
+            reply_tx: Arc::new(Mutex::new(Some(reply_tx))),
+        }));
+        assert!(!app.remote_receives_keyboard());
     }
 
     #[test]
@@ -20185,10 +20272,18 @@ mod tests {
     fn open_connected_vnc_tab(app: &mut GemaApp) -> u64 {
         let id = save_vnc(app, "clip", "127.0.0.1");
         let _ = app.update(Message::OpenRemoteDesktop(id));
-        match app.active_tab {
-            ActiveTab::Remote(tab_id) => tab_id,
-            other => panic!("expected remote tab, got {other:?}"),
-        }
+        let ActiveTab::Remote(tab_id) = app.active_tab else {
+            panic!("expected remote tab, got {:?}", app.active_tab);
+        };
+        // Connected, and clicked so that it has the keyboard.
+        app.remote_tabs[0].status = RemoteStatus::Connected;
+        let click = RemoteInput::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 1,
+        };
+        let _ = app.update(Message::RemoteInput(tab_id, vec![click]));
+        tab_id
     }
 
     #[test]

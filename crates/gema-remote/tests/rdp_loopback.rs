@@ -297,6 +297,20 @@ async fn nla_session_connects_and_wrong_password_is_refused() {
     );
 }
 
+/// With NLA on, a server (or someone in between) must not talk us down to a
+/// login that hands over the password itself.
+#[tokio::test]
+async fn a_server_without_nla_is_refused_while_nla_is_on() {
+    let server = start_server(false);
+    let (session, fingerprint) = connect(&server, "s3cret", true, true).await;
+    let err = match session {
+        Ok(_) => panic!("connected without NLA"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("Network Level Authentication"), "{err}");
+    assert_eq!(fingerprint, None, "refused before anything else happens");
+}
+
 #[tokio::test]
 async fn server_side_resize_reactivates_the_session_at_the_new_size() {
     let mut server = start_server_with(false, true);
