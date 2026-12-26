@@ -1,0 +1,552 @@
+//! In-app updates: state, messages, and the card in Settings → About.
+//!
+//! `gema-update` finds, verifies and installs releases; this module only drives
+//! it. Nothing is contacted unless the user presses the button or switched on
+//! the daily check, and nothing is downloaded or installed without a click.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gema_core::domain::Settings;
+use gema_update::{Release, UpdateError, Updater};
+use iced::widget::{column, progress_bar, row, text, Column};
+use iced::{clipboard, Alignment, Border, Color, Element, Length, Subscription, Task};
+
+use crate::icons;
+use crate::paths::{ensure_private_dir, resolve_data_dir};
+use crate::state::{GemaApp, Message, ToastTone};
+use crate::theme::Palette;
+use crate::views::settings::{card_heading, section_card};
+use crate::views::{ghost_btn, h_divider, pill_btn, toggle_row, FONT_MEDIUM};
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const DAY: i64 = 24 * 60 * 60;
+const MAX_NOTES: usize = 2000;
+
+#[derive(Debug, Clone, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading(Release, Arc<AtomicU64>),
+    Installing(Release),
+    /// The new version is on disk; this process still runs the old one.
+    Installed(String),
+    /// The release is kept so the user can try again without a new check.
+    Failed(UpdateError, Option<Release>),
+}
+
+impl UpdateStatus {
+    /// A new check must not throw away a release that is being worked on.
+    fn can_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::UpToDate | Self::Available(_) | Self::Failed(..)
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateState {
+    pub status: UpdateStatus,
+    /// Decided at startup: the running file is gone after an update.
+    can_install: bool,
+}
+
+impl UpdateState {
+    pub fn new() -> Self {
+        Self {
+            status: UpdateStatus::Idle,
+            can_install: gema_update::can_install(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateMsg {
+    Check,
+    /// Startup or hourly tick: checks only if a daily check is due.
+    AutoCheck,
+    Checked {
+        automatic: bool,
+        result: Result<Option<Release>, UpdateError>,
+    },
+    SetAuto(bool),
+    Install,
+    Downloaded(Result<PathBuf, UpdateError>),
+    Installed(Result<(), UpdateError>),
+    /// Redraws the progress bar.
+    Progress,
+    CopyLink,
+    Restart,
+}
+
+/// Whether the daily check should run. A last check in the future means the
+/// clock was changed, so it does not count.
+fn is_due(settings: &Settings, now: i64) -> bool {
+    let since = now - settings.last_update_check;
+    settings.auto_check_updates && !(0..DAY).contains(&since)
+}
+
+fn download_page(version: &str) -> String {
+    format!("{}/tag/v{version}", gema_update::RELEASES_URL)
+}
+
+pub fn subscription(app: &GemaApp) -> Subscription<Message> {
+    let mut subs = Vec::new();
+    if app.settings.auto_check_updates {
+        subs.push(
+            iced::time::every(Duration::from_secs(60 * 60))
+                .map(|_| Message::Update(UpdateMsg::AutoCheck)),
+        );
+    }
+    if matches!(app.updates.status, UpdateStatus::Downloading(..)) {
+        subs.push(
+            iced::time::every(Duration::from_millis(200))
+                .map(|_| Message::Update(UpdateMsg::Progress)),
+        );
+    }
+    Subscription::batch(subs)
+}
+
+pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
+    match message {
+        UpdateMsg::Check => check(app, false),
+        UpdateMsg::AutoCheck => {
+            if is_due(&app.settings, chrono::Utc::now().timestamp()) {
+                return check(app, true);
+            }
+            Task::none()
+        }
+        UpdateMsg::Checked { automatic, result } => {
+            // Late answers must not replace a download that started meanwhile.
+            if !matches!(app.updates.status, UpdateStatus::Checking) {
+                return Task::none();
+            }
+            app.updates.status = match result {
+                Ok(Some(release)) => {
+                    if automatic {
+                        app.set_toast(
+                            ToastTone::Info,
+                            format!(
+                                "Gema {} is available. See Settings → About.",
+                                release.version
+                            ),
+                        );
+                    }
+                    UpdateStatus::Available(release)
+                }
+                Ok(None) => UpdateStatus::UpToDate,
+                // Being offline is no reason to bother anyone.
+                Err(UpdateError::Network(_) | UpdateError::NotPublished) if automatic => {
+                    UpdateStatus::Idle
+                }
+                Err(err) => UpdateStatus::Failed(err, None),
+            };
+            Task::none()
+        }
+        UpdateMsg::SetAuto(on) => {
+            app.apply_settings_update(|s| s.auto_check_updates = on);
+            handle(app, UpdateMsg::AutoCheck)
+        }
+        UpdateMsg::Install => {
+            let release = match &app.updates.status {
+                UpdateStatus::Available(release) | UpdateStatus::Failed(_, Some(release)) => {
+                    release.clone()
+                }
+                _ => return Task::none(),
+            };
+            if !app.updates.can_install {
+                return Task::none();
+            }
+            let progress = Arc::new(AtomicU64::new(0));
+            app.updates.status = UpdateStatus::Downloading(release.clone(), progress.clone());
+            Task::perform(
+                async move {
+                    let dir = resolve_data_dir().join("updates");
+                    ensure_private_dir(&dir)
+                        .map_err(|err| UpdateError::Storage(err.to_string()))?;
+                    Updater::official()?
+                        .download(&release, &dir, &progress)
+                        .await
+                },
+                |result| Message::Update(UpdateMsg::Downloaded(result)),
+            )
+        }
+        UpdateMsg::Downloaded(result) => {
+            let UpdateStatus::Downloading(release, _) = &app.updates.status else {
+                return Task::none();
+            };
+            let release = release.clone();
+            match result {
+                Ok(package) => {
+                    app.updates.status = UpdateStatus::Installing(release.clone());
+                    Task::perform(
+                        async move { gema_update::install(&release, &package).await },
+                        |result| Message::Update(UpdateMsg::Installed(result)),
+                    )
+                }
+                Err(err) => {
+                    app.updates.status = UpdateStatus::Failed(err, Some(release));
+                    Task::none()
+                }
+            }
+        }
+        UpdateMsg::Installed(result) => {
+            let UpdateStatus::Installing(release) = &app.updates.status else {
+                return Task::none();
+            };
+            let release = release.clone();
+            app.updates.status = match result {
+                Ok(()) => {
+                    app.set_toast(
+                        ToastTone::Success,
+                        format!("Gema {} is installed. Restart to use it.", release.version),
+                    );
+                    UpdateStatus::Installed(release.version)
+                }
+                Err(UpdateError::Cancelled) => UpdateStatus::Available(release),
+                Err(err) => UpdateStatus::Failed(err, Some(release)),
+            };
+            Task::none()
+        }
+        UpdateMsg::Progress => Task::none(),
+        UpdateMsg::CopyLink => {
+            let version = match &app.updates.status {
+                UpdateStatus::Available(r) | UpdateStatus::Failed(_, Some(r)) => &r.version,
+                _ => return Task::none(),
+            };
+            let link = download_page(version);
+            app.set_toast(ToastTone::Success, format!("Copied link: {link}"));
+            clipboard::write(link)
+        }
+        UpdateMsg::Restart => {
+            if !matches!(app.updates.status, UpdateStatus::Installed(_)) {
+                return Task::none();
+            }
+            // Started after a moment so this process has let go of the vault.
+            let started = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 1; exec \"$0\"", gema_update::INSTALLED_BINARY])
+                .stdin(std::process::Stdio::null())
+                .spawn();
+            match started {
+                Ok(_) => app.quit(),
+                Err(err) => {
+                    app.set_toast(ToastTone::Danger, format!("Could not restart: {err}"));
+                    Task::none()
+                }
+            }
+        }
+    }
+}
+
+fn check(app: &mut GemaApp, automatic: bool) -> Task<Message> {
+    if !app.updates.status.can_check() {
+        return Task::none();
+    }
+    let now = chrono::Utc::now().timestamp();
+    app.apply_settings_update(|s| s.last_update_check = now);
+    app.updates.status = UpdateStatus::Checking;
+    Task::perform(
+        async { Updater::official()?.check(CURRENT).await },
+        move |result| Message::Update(UpdateMsg::Checked { automatic, result }),
+    )
+}
+
+/// Release notes as plain text, limited so they cannot flood the page.
+fn short_notes(notes: &str) -> String {
+    let clean: String = notes
+        .trim()
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(MAX_NOTES)
+        .collect();
+    clean
+}
+
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / 1_000_000.0
+}
+
+pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
+    let status = &app.updates.status;
+    let (headline, detail) = match status {
+        UpdateStatus::Idle => (
+            format!("You are using version {CURRENT}"),
+            "Updates are downloaded from GitHub and only installed if their signature is valid."
+                .to_string(),
+        ),
+        UpdateStatus::Checking => ("Checking for updates…".to_string(), String::new()),
+        UpdateStatus::UpToDate => (
+            "Gema is up to date".to_string(),
+            format!("Version {CURRENT} is the newest version."),
+        ),
+        UpdateStatus::Available(release) => (
+            format!("Version {} is available", release.version),
+            if release.installer.is_none() {
+                "There is no installer for this system yet.".to_string()
+            } else if app.updates.can_install {
+                "Your system asks for your administrator password before installing. Open sessions stay connected until you restart.".to_string()
+            } else {
+                "This copy was not installed from the package, so it cannot update itself. Download the new version from the release page.".to_string()
+            },
+        ),
+        UpdateStatus::Downloading(release, progress) => {
+            let size = release.installer.as_ref().map_or(0, |i| i.size);
+            (
+                format!("Downloading version {}…", release.version),
+                format!(
+                    "{:.1} of {:.1} MB",
+                    megabytes(progress.load(Ordering::Relaxed)),
+                    megabytes(size)
+                ),
+            )
+        }
+        UpdateStatus::Installing(release) => (
+            format!("Installing version {}…", release.version),
+            "Confirm with your administrator password in the system dialog.".to_string(),
+        ),
+        UpdateStatus::Installed(version) => (
+            format!("Version {version} is installed"),
+            "Restart Gema to use it. Restarting closes all open sessions.".to_string(),
+        ),
+        UpdateStatus::Failed(err, _) => (
+            "The update did not work".to_string(),
+            format!("{}. Version {CURRENT} is still installed.", capitalize(err)),
+        ),
+    };
+
+    let failed = matches!(status, UpdateStatus::Failed(..));
+    let mut info = Column::new().spacing(2).width(Length::Fill).push(
+        text(headline)
+            .size(13.5)
+            .font(FONT_MEDIUM)
+            .color(palette.fg),
+    );
+    if !detail.is_empty() {
+        info = info.push(text(detail).size(12.0).color(if failed {
+            palette.danger
+        } else {
+            palette.fg_muted
+        }));
+    }
+
+    let primary = |label, message| {
+        pill_btn(
+            None,
+            label,
+            palette.primary_blue,
+            palette.primary_btn_hover,
+            Color::WHITE,
+            Color::TRANSPARENT,
+            Message::Update(message),
+        )
+    };
+    let recheck = || {
+        ghost_btn(
+            Some(icons::REFRESH),
+            "Check for updates",
+            palette,
+            Message::Update(UpdateMsg::Check),
+        )
+    };
+    let action: Option<Element<'_, Message>> = match status {
+        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_, None) => {
+            Some(recheck())
+        }
+        UpdateStatus::Available(release) | UpdateStatus::Failed(_, Some(release)) => {
+            Some(if release.installer.is_some() && app.updates.can_install {
+                let label = if failed {
+                    "Try again"
+                } else {
+                    "Download and install"
+                };
+                primary(label, UpdateMsg::Install)
+            } else {
+                ghost_btn(
+                    Some(icons::COPY),
+                    "Copy download link",
+                    palette,
+                    Message::Update(UpdateMsg::CopyLink),
+                )
+            })
+        }
+        UpdateStatus::Installed(_) => Some(primary("Restart now", UpdateMsg::Restart)),
+        UpdateStatus::Checking | UpdateStatus::Downloading(..) | UpdateStatus::Installing(_) => {
+            None
+        }
+    };
+
+    let mut content = column![
+        card_heading("Updates", palette),
+        row![info]
+            .push(action)
+            .spacing(14)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+    if let UpdateStatus::Downloading(release, progress) = status {
+        let size = release.installer.as_ref().map_or(1, |i| i.size);
+        let done = progress.load(Ordering::Relaxed) as f32 / size as f32;
+        content = content.push(progress_bar(0.0..=1.0, done).girth(6.0).style(move |_| {
+            progress_bar::Style {
+                background: palette.border.into(),
+                bar: palette.primary_blue.into(),
+                border: Border {
+                    radius: 3.0.into(),
+                    ..Border::default()
+                },
+            }
+        }));
+    }
+    if let UpdateStatus::Available(release) = status {
+        let notes = short_notes(&release.notes);
+        if !notes.is_empty() {
+            content = content.push(text(notes).size(12.5).color(palette.fg));
+        }
+    }
+    content = content.push(h_divider(palette.border)).push(toggle_row(
+        palette,
+        "Check automatically once a day",
+        Some("Asks GitHub for the newest version. Nothing is downloaded without your click."),
+        app.settings.auto_check_updates,
+        |on| Message::Update(UpdateMsg::SetAuto(on)),
+    ));
+    section_card(palette, content)
+}
+
+fn capitalize(err: &UpdateError) -> String {
+    let message = err.to_string();
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gema_storage::{InMemorySecretStore, VaultStore};
+    use gema_update::Installer;
+
+    fn app() -> GemaApp {
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let store = Arc::new(VaultStore::open_in_memory(secrets).unwrap());
+        let mut app = GemaApp::new_with_store(store).0;
+        app.updates.can_install = true;
+        app
+    }
+
+    fn release() -> Release {
+        Release {
+            version: "9.0.0".to_string(),
+            notes: String::new(),
+            installer: Some(Installer {
+                name: "gema.deb".to_string(),
+                size: 10,
+                sha256: "0".repeat(64),
+            }),
+        }
+    }
+
+    fn send(app: &mut GemaApp, message: UpdateMsg) {
+        let _ = app.update(Message::Update(message));
+    }
+
+    fn checked(app: &mut GemaApp, automatic: bool, result: Result<Option<Release>, UpdateError>) {
+        app.updates.status = UpdateStatus::Checking;
+        send(app, UpdateMsg::Checked { automatic, result });
+    }
+
+    #[test]
+    fn automatic_checks_are_off_until_switched_on_and_run_once_a_day() {
+        let mut app = app();
+        assert!(!app.settings.auto_check_updates);
+        send(&mut app, UpdateMsg::AutoCheck);
+        assert!(matches!(app.updates.status, UpdateStatus::Idle));
+
+        send(&mut app, UpdateMsg::SetAuto(true));
+        assert!(matches!(app.updates.status, UpdateStatus::Checking));
+        let saved = app.store.get_settings().unwrap();
+        assert!(saved.auto_check_updates && saved.last_update_check > 0);
+
+        let last = saved.last_update_check;
+        assert!(!is_due(&saved, last + DAY - 1));
+        assert!(is_due(&saved, last + DAY));
+        assert!(is_due(&saved, last - 60), "a clock set back must not block");
+    }
+
+    #[test]
+    fn an_update_goes_from_found_to_installed_only_by_clicks() {
+        let mut app = app();
+        checked(&mut app, true, Ok(Some(release())));
+        assert!(matches!(app.updates.status, UpdateStatus::Available(_)));
+        assert!(app.toasts.iter().any(|t| t.text.contains("9.0.0")));
+
+        send(&mut app, UpdateMsg::Install);
+        assert!(matches!(app.updates.status, UpdateStatus::Downloading(..)));
+        // Neither a new check nor a late answer disturbs the download.
+        send(&mut app, UpdateMsg::Check);
+        let late = UpdateMsg::Checked {
+            automatic: false,
+            result: Ok(None),
+        };
+        send(&mut app, late);
+        assert!(matches!(app.updates.status, UpdateStatus::Downloading(..)));
+
+        send(&mut app, UpdateMsg::Downloaded(Ok(PathBuf::from("x"))));
+        assert!(matches!(app.updates.status, UpdateStatus::Installing(_)));
+        send(&mut app, UpdateMsg::Installed(Ok(())));
+        assert!(matches!(&app.updates.status, UpdateStatus::Installed(v) if v == "9.0.0"));
+    }
+
+    #[test]
+    fn failures_can_be_retried_and_a_dismissed_dialog_is_no_failure() {
+        let mut app = app();
+        checked(&mut app, false, Ok(Some(release())));
+        send(&mut app, UpdateMsg::Install);
+        send(&mut app, UpdateMsg::Downloaded(Err(UpdateError::BadFile)));
+        assert!(matches!(
+            app.updates.status,
+            UpdateStatus::Failed(UpdateError::BadFile, Some(_))
+        ));
+        send(&mut app, UpdateMsg::Install);
+        send(&mut app, UpdateMsg::Downloaded(Ok(PathBuf::from("x"))));
+        send(&mut app, UpdateMsg::Installed(Err(UpdateError::Cancelled)));
+        assert!(matches!(app.updates.status, UpdateStatus::Available(_)));
+    }
+
+    #[test]
+    fn being_offline_is_silent_for_automatic_checks_but_a_bad_signature_is_not() {
+        let mut app = app();
+        let offline = || Err(UpdateError::Network("offline".to_string()));
+        checked(&mut app, true, offline());
+        assert!(matches!(app.updates.status, UpdateStatus::Idle));
+        checked(&mut app, false, offline());
+        assert!(matches!(app.updates.status, UpdateStatus::Failed(..)));
+        checked(&mut app, true, Err(UpdateError::BadSignature));
+        assert!(matches!(app.updates.status, UpdateStatus::Failed(..)));
+    }
+
+    #[test]
+    fn a_copy_that_was_not_installed_from_the_package_never_downloads() {
+        let mut app = app();
+        app.updates.can_install = false;
+        checked(&mut app, false, Ok(Some(release())));
+        send(&mut app, UpdateMsg::Install);
+        assert!(matches!(app.updates.status, UpdateStatus::Available(_)));
+        send(&mut app, UpdateMsg::Restart);
+        assert!(download_page("9.0.0").ends_with("/releases/tag/v9.0.0"));
+    }
+
+    #[test]
+    fn release_notes_are_plain_and_short() {
+        assert_eq!(short_notes(" a\u{1b}[31m\nb\r\n"), "a[31m\nb");
+        assert_eq!(short_notes(&"x".repeat(9000)).len(), MAX_NOTES);
+    }
+}

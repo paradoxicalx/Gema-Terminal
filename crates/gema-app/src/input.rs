@@ -13,6 +13,51 @@ pub enum KeyAction {
     Ignore,
 }
 
+/// Platform-aware terminal split/close shortcut actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalShortcut {
+    SplitRight,
+    SplitDown,
+    ClosePane,
+}
+
+/// Returns the terminal split/close shortcut matched by `key` + `modifiers`:
+/// - Linux/Windows: `Ctrl+Shift+D` (split right), `Ctrl+Shift+E` (split down), `Ctrl+Shift+W` (close pane).
+/// - macOS: `Cmd+D` (split right), `Cmd+Shift+D` (split down), `Cmd+W` (close pane).
+pub fn match_terminal_shortcut(
+    key: &Key,
+    modifiers: Modifiers,
+    is_macos: bool,
+) -> Option<TerminalShortcut> {
+    let Key::Character(ch) = key.as_ref() else {
+        return None;
+    };
+    if is_macos {
+        if modifiers.logo() && !modifiers.control() && !modifiers.alt() {
+            if modifiers.shift() && ch.eq_ignore_ascii_case("d") {
+                return Some(TerminalShortcut::SplitDown);
+            }
+            if !modifiers.shift() && ch.eq_ignore_ascii_case("d") {
+                return Some(TerminalShortcut::SplitRight);
+            }
+            if !modifiers.shift() && ch.eq_ignore_ascii_case("w") {
+                return Some(TerminalShortcut::ClosePane);
+            }
+        }
+    } else if modifiers.control() && modifiers.shift() && !modifiers.alt() && !modifiers.logo() {
+        if ch.eq_ignore_ascii_case("d") {
+            return Some(TerminalShortcut::SplitRight);
+        }
+        if ch.eq_ignore_ascii_case("e") {
+            return Some(TerminalShortcut::SplitDown);
+        }
+        if ch.eq_ignore_ascii_case("w") {
+            return Some(TerminalShortcut::ClosePane);
+        }
+    }
+    None
+}
+
 /// Translates an Iced key press into PTY bytes or a clipboard action.
 ///
 /// Clipboard shortcuts (`Ctrl+Shift+C`/`V` on Linux/Windows, `Cmd+C`/`V` on macOS)
@@ -109,6 +154,7 @@ pub fn translate_key_event_full(
 ) -> KeyAction {
     if is_command_palette_shortcut(key, modifiers, is_macos)
         || is_broadcast_shortcut(key, modifiers, is_macos)
+        || match_terminal_shortcut(key, modifiers, is_macos).is_some()
     {
         return KeyAction::Ignore;
     }
@@ -513,6 +559,79 @@ mod tests {
                 BackspaceMode::Default,
             ),
             KeyAction::Bytes(b"\x1b[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn split_and_close_shortcuts_match_and_suppress_pty_bytes() {
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let cmd = Modifiers::LOGO;
+        let cmd_shift = Modifiers::LOGO | Modifiers::SHIFT;
+
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("d".into()), ctrl_shift, false),
+            Some(TerminalShortcut::SplitRight)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("e".into()), ctrl_shift, false),
+            Some(TerminalShortcut::SplitDown)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("w".into()), ctrl_shift, false),
+            Some(TerminalShortcut::ClosePane)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("d".into()), cmd, true),
+            Some(TerminalShortcut::SplitRight)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("d".into()), cmd_shift, true),
+            Some(TerminalShortcut::SplitDown)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("w".into()), cmd, true),
+            Some(TerminalShortcut::ClosePane)
+        );
+        assert_eq!(
+            match_terminal_shortcut(&Key::Character("d".into()), Modifiers::CTRL, false),
+            None
+        );
+
+        for (ch, mods, mac) in [
+            ("d", ctrl_shift, false),
+            ("e", ctrl_shift, false),
+            ("w", ctrl_shift, false),
+            ("d", cmd, true),
+            ("d", cmd_shift, true),
+            ("w", cmd, true),
+        ] {
+            assert_eq!(
+                translate_key_event_full(
+                    &Key::Character(ch.into()),
+                    &Key::Character(ch.into()),
+                    keyboard::Location::Standard,
+                    mods,
+                    None,
+                    mac,
+                    BackspaceMode::Default,
+                ),
+                KeyAction::Ignore,
+                "shortcut {ch} (mac={mac}) must not leak bytes to PTY"
+            );
+        }
+
+        // Plain Ctrl+D must still send EOF (0x04).
+        assert_eq!(
+            translate_key_event_full(
+                &Key::Character("d".into()),
+                &Key::Character("d".into()),
+                keyboard::Location::Standard,
+                Modifiers::CTRL,
+                None,
+                false,
+                BackspaceMode::Default,
+            ),
+            KeyAction::Bytes(vec![0x04])
         );
     }
 }

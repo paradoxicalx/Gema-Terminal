@@ -1,0 +1,27 @@
+[package]
+name = "gema-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gema-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ironrdp = { version = "0.19", features = ["connector", "session", "graphics", "input"] }
+ironrdp-tokio = "0.14"
+ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+sha2.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+vnc-rs = "0.6.1"
+x509-cert = "0.3"
+zeroize.workspace = true
+
+[dev-dependencies]
+gema-ssh = { workspace = true, features = ["test-utils"] }
+tokio.workspace = true
+zeroize.workspace = true
+async-trait = "0.1"
+ironrdp-server = { version = "0.15", default-features = false, features = ["helper"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -12,8 +12,12 @@ members = [
     "crates/gema-sync",
     "crates/gema-server",
     "crates/gema-browser",
+    "crates/gema-remote",
+    "crates/gema-update",
     "crates/gema-spike-iced",
     "crates/gema-app",
+    # Not a default member: `cargo test -p vnc-rs --lib --tests` runs its tests.
+    "vendor/vnc-rs",
 ]
 default-members = [
     "crates/gema-core",
@@ -27,6 +31,8 @@ default-members = [
     "crates/gema-sync",
     "crates/gema-server",
     "crates/gema-browser",
+    "crates/gema-remote",
+    "crates/gema-update",
     "crates/gema-spike-iced",
     "crates/gema-app",
 ]
@@ -34,7 +40,7 @@ default-members = [
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "1.1.0"
+version = "1.2.0"
 
 [workspace.dependencies]
 futures-util = "0.3"
@@ -49,6 +55,8 @@ gema-sftp = { path = "crates/gema-sftp" }
 gema-ai = { path = "crates/gema-ai" }
 gema-sync = { path = "crates/gema-sync" }
 gema-browser = { path = "crates/gema-browser" }
+gema-remote = { path = "crates/gema-remote" }
+gema-update = { path = "crates/gema-update" }
 
 alacritty_terminal = "0.26.0"
 axum = { version = "0.8", features = ["ws", "json", "query", "tokio"] }
@@ -102,8 +110,50 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 zune-jpeg = "0.5"
 
+# vnc-rs 0.6.1 unpacks ZRLE one pixel at a time; our copy does it in blocks.
+# See vendor/vnc-rs/GEMA-CHANGES.md before updating it.
+[patch.crates-io]
+vnc-rs = { path = "vendor/vnc-rs" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "s"
+
+# The app favours size, but unpacking and copying remote screens favours speed.
+[profile.release.package.gema-remote]
+opt-level = 3
+[profile.release.package.vnc-rs]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.ironrdp-graphics]
+opt-level = 3
+[profile.release.package.ironrdp-session]
+opt-level = 3
+
+# Decoding screen updates is unusably slow without optimisation, even in
+# development builds.
+[profile.dev.package.gema-remote]
+opt-level = 2
+[profile.dev.package.vnc-rs]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.simd-adler32]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.ironrdp-core]
+opt-level = 2
+[profile.dev.package.ironrdp-graphics]
+opt-level = 2
+[profile.dev.package.ironrdp-pdu]
+opt-level = 2
+[profile.dev.package.ironrdp-session]
+opt-level = 2

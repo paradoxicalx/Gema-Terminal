@@ -13,21 +13,28 @@ use gema_ai::agent::{AgentProgressEvent, ExecCaptureResult};
 use gema_ai::tools::{AgentStepRecord, ApprovalDecision, PendingToolApproval};
 use gema_browser::{run_cdp_browser_session, BrowserCommand, BrowserEvent};
 use gema_core::ansi::strip_ansi_sequences;
-use gema_core::domain::{HostInput, KnownHostEntry, PortForward, SecretUpdate, SshKeyInput};
+use gema_core::domain::{
+    HostInput, KnownHostEntry, PortForward, RemoteDesktopInput, SecretUpdate, SshKeyInput,
+};
 use gema_core::host_key::HostKeyCheck;
 use gema_core::metrics::{parse_linux_metrics_output, ServerMetrics, METRICS_COMMAND};
 use gema_core::{HostKeyDecision, SessionEvent, TermSize};
 use gema_protocols::{
     LocalPtyConfig, LocalPtySession, SerialConfig, SerialSession, TelnetConfig, TelnetSession,
 };
+use gema_remote::{
+    CertificateCheck, PasswordPrompt, RdpConfig, RdpConnectError, RdpSession, RemoteEvent,
+    RemoteInput, VncAuth, VncConfig, VncConnectError, VncSession,
+};
 use gema_sftp::{
     run_transfer, FileEntry, PathPolicyContext, RemoteSftpClient, TransferDirection,
     TransferProgress, MAX_EDITOR_FILE_BYTES,
 };
 use gema_ssh::{
-    bootstrap_mosh_via_jumps, connect_proxy_stream, start_port_forward, BoxFuture,
-    ConnectionProgress, HostKeyPrompt, KbdPrompt, PortForwardRequest, ProxyConfig, SavedSecretKind,
-    SecretPromptAnswer, SshHopConfig, SshInteractiveConfig, SshPrompter, SshSession,
+    bootstrap_mosh_via_jumps, connect_proxy_stream, connect_transport, start_port_forward,
+    BoxFuture, ConnectionProgress, HostKeyPrompt, KbdPrompt, PortForwardRequest, ProxyConfig,
+    SavedSecretKind, SecretPromptAnswer, SshHopConfig, SshInteractiveConfig, SshPrompter,
+    SshSession, SshTransportGuard,
 };
 use gema_storage::VaultStore;
 use gema_sync::share::{
@@ -46,6 +53,476 @@ pub struct HopLaunchSpec {
     pub config: SshInteractiveConfig,
     pub host_id: String,
     pub key_id: Option<String>,
+}
+
+/// Everything needed to reach the SSH host a remote desktop is tunnelled through.
+pub struct VncTunnelPlan {
+    pub jumps: Vec<HopLaunchSpec>,
+    pub target: SshInteractiveConfig,
+    pub host_id: String,
+    pub key_id: Option<String>,
+}
+
+/// Wrong-password attempts allowed before giving up.
+const VNC_PASSWORD_ATTEMPTS: usize = 3;
+const RDP_PASSWORD_ATTEMPTS: usize = 3;
+
+/// How a presented RDP certificate relates to the one pinned for the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CertificateTrust {
+    /// Same as the pinned one: continue silently.
+    Pinned,
+    /// Never seen for this connection: ask, then pin.
+    New,
+    /// Differs from the pinned one: warn loudly, default to refusing.
+    Changed { previous: String },
+    /// The stored pin could not be read. Refuse: treating this as "new" would
+    /// hide a changed certificate behind the harmless-looking first-use prompt.
+    Unknown,
+}
+
+pub(crate) fn certificate_trust(
+    pinned: Result<Option<String>, gema_core::GemaError>,
+    presented: &str,
+) -> CertificateTrust {
+    match pinned {
+        Err(_) => CertificateTrust::Unknown,
+        Ok(None) => CertificateTrust::New,
+        Ok(Some(p)) if p == presented => CertificateTrust::Pinned,
+        Ok(Some(previous)) => CertificateTrust::Changed { previous },
+    }
+}
+
+/// What the RDP connection needs, resolved from the saved entry before connecting.
+pub struct RdpLaunch {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub domain: Option<String>,
+    pub nla: bool,
+    /// Saved password, if the keychain gave one.
+    pub password: Option<Zeroizing<String>>,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Opens an RDP session, through an SSH tunnel when a plan is given.
+///
+/// The server certificate is checked against the pin for this connection *before*
+/// any credential is sent: unknown ones are shown for approval and then pinned,
+/// changed ones get the red "changed" warning (Cancel is the default). The
+/// saved password is tried first; otherwise, or after a refusal, the user is
+/// asked (up to [`RDP_PASSWORD_ATTEMPTS`] times). A password the user chose to
+/// save is written to the OS keychain only after the login succeeded.
+async fn connect_rdp(
+    store: &Arc<VaultStore>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    next_prompt_id: Arc<AtomicU64>,
+    remote_id: &str,
+    launch: &RdpLaunch,
+    tunnel: Option<VncTunnelPlan>,
+) -> Result<(RdpSession, Option<SshTransportGuard>), gema_core::GemaError> {
+    use gema_core::GemaError;
+
+    let make_prompter = |host_id: String, key_id: Option<String>| UiSshPrompter {
+        store: Arc::clone(store),
+        tab_id: 0,
+        pane_id: 0,
+        host_id: Some(host_id),
+        key_id,
+        event_tx: event_tx.clone(),
+        next_prompt_id: Arc::clone(&next_prompt_id),
+    };
+
+    let transport = match tunnel {
+        None => None,
+        Some(plan) => {
+            let hops: Vec<SshHopConfig> = plan
+                .jumps
+                .into_iter()
+                .map(|hop| SshHopConfig {
+                    interactive: hop.config,
+                    prompter: Arc::new(make_prompter(hop.host_id, hop.key_id)),
+                })
+                .collect();
+            let target_prompter: Arc<dyn SshPrompter> =
+                Arc::new(make_prompter(plan.host_id, plan.key_id));
+            Some(connect_transport(&hops, &plan.target, &target_prompter).await?)
+        }
+    };
+
+    let to_save: Arc<Mutex<Option<Zeroizing<String>>>> = Arc::new(Mutex::new(None));
+    let mut saved = launch.password.clone();
+    let mut outcome: Result<RdpSession, GemaError> =
+        Err(GemaError::Protocol("RDP connection failed".to_string()));
+
+    for attempt in 0..RDP_PASSWORD_ATTEMPTS {
+        let password = match saved.take() {
+            Some(password) => password,
+            None => {
+                let prompter = make_prompter(remote_id.to_string(), None);
+                let answer = prompter
+                    .ask(PromptKind::RdpPassword {
+                        host: launch.host.clone(),
+                        username: launch.username.clone(),
+                        retry: attempt > 0,
+                    })
+                    .await;
+                match answer {
+                    Some(PromptReply::Secret(Some(answer))) if !answer.value.is_empty() => {
+                        if answer.save {
+                            if let Ok(mut slot) = to_save.lock() {
+                                *slot = Some(answer.value.clone());
+                            }
+                        }
+                        answer.value
+                    }
+                    _ => {
+                        outcome = Err(GemaError::Protocol("RDP password required".to_string()));
+                        break;
+                    }
+                }
+            }
+        };
+        let config = RdpConfig {
+            host: launch.host.clone(),
+            port: launch.port,
+            username: launch.username.clone(),
+            domain: launch.domain.clone(),
+            password,
+            width: launch.width,
+            height: launch.height,
+            nla: launch.nla,
+        };
+
+        let check = rdp_certificate_check(
+            Arc::clone(store),
+            make_prompter(remote_id.to_string(), None),
+            remote_id.to_string(),
+            launch.host.clone(),
+            launch.port,
+        );
+        let attempt_result = match &transport {
+            Some(transport) => match transport.open_tcp_channel(&launch.host, launch.port).await {
+                Ok(stream) => RdpSession::connect_stream(stream, &config, check).await,
+                Err(err) => Err(RdpConnectError::Other(err)),
+            },
+            None => RdpSession::connect_tcp(&config, check).await,
+        };
+        match attempt_result {
+            Ok(session) => {
+                outcome = Ok(session);
+                break;
+            }
+            Err(RdpConnectError::AuthFailed) => {
+                outcome = Err(RdpConnectError::AuthFailed.into());
+                if let Ok(mut slot) = to_save.lock() {
+                    *slot = None;
+                }
+            }
+            Err(other) => {
+                outcome = Err(other.into());
+                break;
+            }
+        }
+    }
+
+    match outcome {
+        Ok(session) => {
+            let password = to_save.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(password) = password {
+                save_remote_password(store, event_tx, remote_id, password);
+            }
+            Ok((session, transport))
+        }
+        Err(err) => {
+            if let Some(transport) = transport {
+                let _ = transport.close().await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Builds the certificate check for one RDP connection attempt.
+fn rdp_certificate_check(
+    store: Arc<VaultStore>,
+    prompter: UiSshPrompter,
+    remote_id: String,
+    host: String,
+    port: u16,
+) -> CertificateCheck {
+    Box::new(move |cert| {
+        Box::pin(async move {
+            let pinned = store.rdp_certificate(&remote_id);
+            let kind = match certificate_trust(pinned, &cert.fingerprint) {
+                CertificateTrust::Unknown => return false,
+                CertificateTrust::Pinned => return true,
+                CertificateTrust::New => PromptKind::HostKeyNew {
+                    host,
+                    port,
+                    key_type: "RDP certificate (SHA-256)".to_string(),
+                    fingerprint: cert.fingerprint.clone(),
+                },
+                CertificateTrust::Changed { previous } => PromptKind::HostKeyChanged {
+                    host,
+                    port,
+                    key_type: "RDP certificate (SHA-256)".to_string(),
+                    fingerprint: cert.fingerprint.clone(),
+                    old_fingerprint: previous,
+                },
+            };
+            match prompter.ask(kind).await {
+                Some(PromptReply::HostKey(HostKeyDecision::Accept)) => store
+                    .pin_rdp_certificate(&remote_id, &cert.fingerprint)
+                    .is_ok(),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// Opens the VNC session, through an SSH tunnel when a plan is given.
+///
+/// The saved password is tried first. If there is none, or the server rejects
+/// it, the user is asked (up to [`VNC_PASSWORD_ATTEMPTS`] times) — only if the
+/// server actually requires a password. A password the user chose to save is
+/// written to the OS keychain after the connection succeeds. The returned guard
+/// (if any) must stay alive as long as the session.
+async fn connect_vnc(
+    store: &Arc<VaultStore>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    next_prompt_id: Arc<AtomicU64>,
+    remote_id: &str,
+    config: &VncConfig,
+    tunnel: Option<VncTunnelPlan>,
+) -> Result<(VncSession, Option<SshTransportGuard>), gema_core::GemaError> {
+    use gema_core::GemaError;
+
+    let make_prompter = |host_id: String, key_id: Option<String>| UiSshPrompter {
+        store: Arc::clone(store),
+        tab_id: 0,
+        pane_id: 0,
+        host_id: Some(host_id),
+        key_id,
+        event_tx: event_tx.clone(),
+        next_prompt_id: Arc::clone(&next_prompt_id),
+    };
+
+    // One SSH login serves every password attempt.
+    let transport = match tunnel {
+        None => None,
+        Some(plan) => {
+            let hops: Vec<SshHopConfig> = plan
+                .jumps
+                .into_iter()
+                .map(|hop| SshHopConfig {
+                    interactive: hop.config,
+                    prompter: Arc::new(make_prompter(hop.host_id, hop.key_id)),
+                })
+                .collect();
+            let target_prompter: Arc<dyn SshPrompter> =
+                Arc::new(make_prompter(plan.host_id, plan.key_id));
+            Some(connect_transport(&hops, &plan.target, &target_prompter).await?)
+        }
+    };
+
+    let to_save: Arc<Mutex<Option<Zeroizing<String>>>> = Arc::new(Mutex::new(None));
+    let mut saved = config.password.clone();
+    let mut outcome: Result<VncSession, GemaError> =
+        Err(GemaError::Protocol("VNC connection failed".to_string()));
+
+    for attempt in 0..VNC_PASSWORD_ATTEMPTS {
+        let retry = attempt > 0;
+        let prompter = make_prompter(remote_id.to_string(), None);
+        let display_host = config.host.clone();
+        let slot = Arc::clone(&to_save);
+        let prompt: PasswordPrompt = Box::new(move || {
+            Box::pin(async move {
+                let answer = prompter
+                    .ask(PromptKind::VncPassword {
+                        host: display_host,
+                        retry,
+                    })
+                    .await;
+                match answer {
+                    Some(PromptReply::Secret(Some(answer))) if !answer.value.is_empty() => {
+                        if answer.save {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(answer.value.clone());
+                            }
+                        }
+                        Some(answer.value)
+                    }
+                    _ => None,
+                }
+            })
+        });
+        let auth = VncAuth {
+            password: saved.take(),
+            prompt: Some(prompt),
+        };
+
+        let attempt_result = match &transport {
+            Some(transport) => match transport.open_tcp_channel(&config.host, config.port).await {
+                Ok(stream) => VncSession::connect_stream_with(stream, auth).await,
+                Err(err) => Err(VncConnectError::Other(err)),
+            },
+            None => VncSession::connect_tcp_with(config, auth).await,
+        };
+        match attempt_result {
+            Ok(session) => {
+                outcome = Ok(session);
+                break;
+            }
+            // Ask again, this time marking the previous answer as rejected.
+            Err(VncConnectError::WrongPassword) => {
+                outcome = Err(GemaError::Protocol("VNC password rejected".to_string()));
+                if let Ok(mut slot) = to_save.lock() {
+                    *slot = None;
+                }
+            }
+            Err(other) => {
+                outcome = Err(other.into());
+                break;
+            }
+        }
+    }
+
+    match outcome {
+        Ok(session) => {
+            let password = to_save.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(password) = password {
+                save_remote_password(store, event_tx, remote_id, password);
+            }
+            Ok((session, transport))
+        }
+        Err(err) => {
+            if let Some(transport) = transport {
+                let _ = transport.close().await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Most screen updates handed to the UI in one message.
+const MAX_PIXEL_BATCH: usize = 1024;
+/// Pause between batches: short enough not to be felt, long enough to group
+/// the tiles of one picture.
+const PIXEL_BATCH_PAUSE: Duration = Duration::from_millis(5);
+
+fn is_pixels(event: &RemoteEvent) -> bool {
+    matches!(event, RemoteEvent::Frame { .. } | RemoteEvent::Copy { .. })
+}
+
+/// A live remote desktop connection, whatever its protocol.
+enum RemoteSession {
+    Vnc(VncSession),
+    Rdp(RdpSession),
+}
+
+impl RemoteSession {
+    async fn recv(&mut self) -> Option<RemoteEvent> {
+        match self {
+            Self::Vnc(s) => s.recv().await,
+            Self::Rdp(s) => s.recv().await,
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<RemoteEvent> {
+        match self {
+            Self::Vnc(s) => s.try_recv(),
+            Self::Rdp(s) => s.try_recv(),
+        }
+    }
+
+    async fn send(&self, input: RemoteInput) -> Result<(), gema_core::GemaError> {
+        match self {
+            Self::Vnc(s) => s.send(input).await,
+            Self::Rdp(s) => s.send(input).await,
+        }
+    }
+}
+
+/// Collects screen updates that already arrived after `first`. Every message
+/// redraws the window, so one per update would make a busy desktop crawl. Also
+/// returns the event that ended the batch, which must be handled after it.
+fn gather_pixels(
+    first: RemoteEvent,
+    mut try_recv: impl FnMut() -> Option<RemoteEvent>,
+) -> (Vec<RemoteEvent>, Option<RemoteEvent>) {
+    let mut events = vec![first];
+    while events.len() < MAX_PIXEL_BATCH {
+        match try_recv() {
+            Some(next) if is_pixels(&next) => events.push(next),
+            next => return (events, next),
+        }
+    }
+    (events, None)
+}
+
+/// Passes events to the UI and input to the server until either side ends.
+async fn relay_remote(
+    tab_id: u64,
+    mut session: RemoteSession,
+    guard: Option<SshTransportGuard>,
+    bridge_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    mut input_rx: mpsc::UnboundedReceiver<RemoteInput>,
+) {
+    loop {
+        tokio::select! {
+            event = session.recv() => {
+                let mut event = event.unwrap_or(RemoteEvent::Disconnected(None));
+                if is_pixels(&event) {
+                    let (events, other) = gather_pixels(event, || session.try_recv());
+                    let _ = bridge_tx.send(BridgeEvent::RemotePixels { tab_id, events });
+                    let Some(other) = other else {
+                        // Let the rest of this picture gather meanwhile.
+                        tokio::time::sleep(PIXEL_BATCH_PAUSE).await;
+                        continue;
+                    };
+                    event = other;
+                }
+                let done = matches!(event, RemoteEvent::Disconnected(_));
+                let _ = bridge_tx.send(BridgeEvent::Remote { tab_id, event });
+                if done {
+                    break;
+                }
+            },
+            input = input_rx.recv() => match input {
+                Some(input) => {
+                    let _ = session.send(input).await;
+                }
+                // The tab was closed: dropping the session ends the connection.
+                None => break,
+            },
+        }
+    }
+    drop(session);
+    if let Some(guard) = guard {
+        let _ = guard.close().await;
+    }
+}
+
+/// Stores a remote desktop password the user asked to remember. Fails closed:
+/// if the keychain is unavailable nothing is saved.
+fn save_remote_password(
+    store: &Arc<VaultStore>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    remote_id: &str,
+    password: Zeroizing<String>,
+) {
+    let Ok(Some(desktop)) = store.get_remote_desktop(remote_id) else {
+        return;
+    };
+    let mut input = RemoteDesktopInput::keep_from(desktop);
+    input.password = SecretUpdate::Set(password);
+    if store.save_remote_desktop(input).is_ok() {
+        let _ = event_tx.send(BridgeEvent::VaultChanged);
+    } else {
+        tracing::warn!("could not save the remote desktop password to the OS keychain");
+    }
 }
 
 /// Which half of the dual-pane SFTP browser an operation targets.
@@ -144,6 +621,15 @@ pub enum PromptKind {
         key_label: String,
         retry: bool,
     },
+    VncPassword {
+        host: String,
+        retry: bool,
+    },
+    RdpPassword {
+        host: String,
+        username: String,
+        retry: bool,
+    },
     KeyboardInteractive {
         name: String,
         instructions: String,
@@ -185,9 +671,10 @@ impl PendingPrompt {
                 PromptReply::HostKey(HostKeyDecision::Reject)
             }
             PromptKind::Username { .. } => PromptReply::Username(None),
-            PromptKind::Password { .. } | PromptKind::Passphrase { .. } => {
-                PromptReply::Secret(None)
-            }
+            PromptKind::Password { .. }
+            | PromptKind::Passphrase { .. }
+            | PromptKind::VncPassword { .. }
+            | PromptKind::RdpPassword { .. } => PromptReply::Secret(None),
             PromptKind::KeyboardInteractive { .. } => PromptReply::KeyboardInteractive(None),
         };
         self.respond(cancel_reply);
@@ -339,6 +826,16 @@ pub enum BridgeEvent {
     Browser {
         tab_id: u64,
         event: BrowserEvent,
+    },
+    Remote {
+        tab_id: u64,
+        event: RemoteEvent,
+    },
+    /// Screen updates that arrived together. One message per tile would make
+    /// the whole window update hundreds of times for a single picture.
+    RemotePixels {
+        tab_id: u64,
+        events: Vec<RemoteEvent>,
     },
 }
 
@@ -1489,6 +1986,105 @@ impl SessionBridge {
         out_tx
     }
 
+    /// Connects a VNC session for one Remote Desktop tab. Events arrive as
+    /// [`BridgeEvent::Remote`]; the returned sender carries keyboard/pointer input.
+    ///
+    /// With a `tunnel`, VNC runs inside an SSH `direct-tcpip` channel to
+    /// `config.host:config.port` as seen from the SSH host (honouring jump hosts, host-key
+    /// verification and the usual auth prompts). Without one, it connects
+    /// directly to `config.host`, unencrypted.
+    pub fn start_vnc(
+        &self,
+        tab_id: u64,
+        store: Arc<VaultStore>,
+        remote_id: String,
+        config: VncConfig,
+        tunnel: Option<VncTunnelPlan>,
+    ) -> mpsc::UnboundedSender<RemoteInput> {
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<RemoteInput>();
+        let bridge_tx = self.event_tx.clone();
+        let next_prompt_id = Arc::clone(&self.next_prompt_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let emit = |event| {
+                    let _ = bridge_tx.send(BridgeEvent::Remote { tab_id, event });
+                };
+                let connected = connect_vnc(
+                    &store,
+                    &bridge_tx,
+                    next_prompt_id,
+                    &remote_id,
+                    &config,
+                    tunnel,
+                )
+                .await;
+                let (session, guard) = match connected {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        emit(RemoteEvent::Disconnected(Some(err.to_string())));
+                        return;
+                    }
+                };
+                relay_remote(
+                    tab_id,
+                    RemoteSession::Vnc(session),
+                    guard,
+                    &bridge_tx,
+                    input_rx,
+                )
+                .await;
+            });
+        }
+        input_tx
+    }
+
+    /// Connects an RDP session for one Remote Desktop tab; events and input work
+    /// like [`Self::start_vnc`].
+    pub fn start_rdp(
+        &self,
+        tab_id: u64,
+        store: Arc<VaultStore>,
+        remote_id: String,
+        launch: RdpLaunch,
+        tunnel: Option<VncTunnelPlan>,
+    ) -> mpsc::UnboundedSender<RemoteInput> {
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<RemoteInput>();
+        let bridge_tx = self.event_tx.clone();
+        let next_prompt_id = Arc::clone(&self.next_prompt_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let emit = |event| {
+                    let _ = bridge_tx.send(BridgeEvent::Remote { tab_id, event });
+                };
+                let connected = connect_rdp(
+                    &store,
+                    &bridge_tx,
+                    next_prompt_id,
+                    &remote_id,
+                    &launch,
+                    tunnel,
+                )
+                .await;
+                let (session, guard) = match connected {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        emit(RemoteEvent::Disconnected(Some(err.to_string())));
+                        return;
+                    }
+                };
+                relay_remote(
+                    tab_id,
+                    RemoteSession::Rdp(session),
+                    guard,
+                    &bridge_tx,
+                    input_rx,
+                )
+                .await;
+            });
+        }
+        input_tx
+    }
+
     /// Launches an isolated headless Chrome/Chromium CDP browser controller for one Browser tab.
     #[allow(clippy::too_many_arguments)]
     pub fn start_browser_cdp(
@@ -2214,6 +2810,53 @@ impl CaptureTracker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_updates_are_gathered_in_order_up_to_the_next_other_event() {
+        let frame = |shade: u8| RemoteEvent::Frame {
+            rect: gema_remote::Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            rgba: vec![shade; 4],
+        };
+        let mut queue = vec![frame(2), frame(3), RemoteEvent::Bell, frame(4)].into_iter();
+        let (events, other) = gather_pixels(frame(1), || queue.next());
+        assert_eq!(events, [frame(1), frame(2), frame(3)]);
+        assert_eq!(other, Some(RemoteEvent::Bell));
+        assert_eq!(
+            queue.next(),
+            Some(frame(4)),
+            "stays queued for the next batch"
+        );
+
+        // A server that never pauses cannot hold the picture back forever.
+        let (events, other) = gather_pixels(frame(1), || Some(frame(2)));
+        assert_eq!((events.len(), other), (MAX_PIXEL_BATCH, None));
+    }
+
+    #[test]
+    fn rdp_certificate_trust_distinguishes_new_pinned_and_changed() {
+        use super::{certificate_trust, CertificateTrust};
+        assert_eq!(certificate_trust(Ok(None), "aa"), CertificateTrust::New);
+        assert_eq!(
+            certificate_trust(Ok(Some("aa".into())), "aa"),
+            CertificateTrust::Pinned
+        );
+        assert_eq!(
+            certificate_trust(Ok(Some("aa".into())), "bb"),
+            CertificateTrust::Changed {
+                previous: "aa".to_string()
+            }
+        );
+        // An unreadable pin must never look like a first connection.
+        assert_eq!(
+            certificate_trust(Err(gema_core::GemaError::Storage("locked".into())), "aa"),
+            CertificateTrust::Unknown
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2315,5 +2958,192 @@ mod tests {
         assert!(!persist_detected_host_os(&store, &saved.id, "debian"));
         let still_ubuntu = store.get_host(&saved.id).expect("get").expect("exists");
         assert_eq!(still_ubuntu.os_hint.as_deref(), Some("ubuntu"));
+    }
+    /// RFB 3.8 server that demands VNC auth. It rejects the first connection and
+    /// accepts the second (it cannot check the DES response; the verdict is fixed).
+    async fn serve_auth_twice(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for accept in [false, true] {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut ver = [0u8; 12];
+            s.read_exact(&mut ver).await.unwrap();
+            s.write_all(&[1, 2]).await.unwrap();
+            assert_eq!(s.read_u8().await.unwrap(), 2);
+            s.write_all(&[3u8; 16]).await.unwrap();
+            let mut response = [0u8; 16];
+            s.read_exact(&mut response).await.unwrap();
+            if !accept {
+                s.write_u32(1).await.unwrap();
+                s.write_u32(3).await.unwrap();
+                s.write_all(b"bad").await.unwrap();
+                continue;
+            }
+            s.write_u32(0).await.unwrap();
+            let _shared = s.read_u8().await.unwrap();
+            s.write_u16(1).await.unwrap();
+            s.write_u16(1).await.unwrap();
+            s.write_all(&[32, 24, 0, 1]).await.unwrap();
+            s.write_all(&[0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])
+                .await
+                .unwrap();
+            s.write_u32(2).await.unwrap();
+            s.write_all(b"ok").await.unwrap();
+            let mut sink = [0u8; 64];
+            while s.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+        }
+    }
+
+    fn saved_vnc(store: &VaultStore, port: u16) -> gema_core::domain::RemoteDesktop {
+        store
+            .save_remote_desktop(RemoteDesktopInput {
+                id: None,
+                label: "desk".to_string(),
+                protocol: gema_core::domain::RemoteProtocol::Vnc,
+                address: "127.0.0.1".to_string(),
+                port: Some(port),
+                username: None,
+                domain: None,
+                nla: true,
+                via_host_id: None,
+                password: SecretUpdate::Keep,
+            })
+            .expect("remote desktop")
+    }
+
+    #[tokio::test]
+    async fn vnc_asks_again_after_wrong_password_and_saves_the_accepted_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_auth_twice(listener));
+
+        let store = Arc::new(
+            VaultStore::open_in_memory(Arc::new(gema_storage::InMemorySecretStore::new()))
+                .expect("store"),
+        );
+        let desktop = saved_vnc(&store, port);
+        assert!(!desktop.has_password);
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let config = VncConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            password: None,
+        };
+        let task = {
+            let store = Arc::clone(&store);
+            let remote_id = desktop.id.clone();
+            tokio::spawn(async move {
+                connect_vnc(
+                    &store,
+                    &event_tx,
+                    Arc::new(AtomicU64::new(1)),
+                    &remote_id,
+                    &config,
+                    None,
+                )
+                .await
+                .map(|(session, _)| session)
+            })
+        };
+
+        let mut seen = Vec::new();
+        for (typed, save) in [("wrong-one", true), ("right-one", true)] {
+            let prompt = loop {
+                match tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                    .await
+                    .expect("prompt timed out")
+                    .expect("bridge closed")
+                {
+                    BridgeEvent::Prompt(prompt) => break prompt,
+                    _ => continue,
+                }
+            };
+            let PromptKind::VncPassword { retry, .. } = prompt.kind.clone() else {
+                panic!("expected a VNC password prompt, got {:?}", prompt.kind);
+            };
+            seen.push(retry);
+            prompt.respond(PromptReply::Secret(Some(SecretPromptAnswer {
+                value: Zeroizing::new(typed.to_string()),
+                save,
+            })));
+        }
+        assert_eq!(
+            seen,
+            vec![false, true],
+            "second prompt must be marked as a retry"
+        );
+
+        let session = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("connect timed out")
+            .expect("task")
+            .expect("connected");
+        drop(session);
+
+        // Only the accepted password is stored.
+        let saved = store.get_remote_desktop(&desktop.id).unwrap().unwrap();
+        assert!(saved.has_password);
+        let password = store.get_remote_desktop_password(&desktop.id).unwrap();
+        assert_eq!(password.as_ref().map(|p| p.as_str()), Some("right-one"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_vnc_prompt_fails_without_saving_anything() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_auth_twice(listener));
+        let store = Arc::new(
+            VaultStore::open_in_memory(Arc::new(gema_storage::InMemorySecretStore::new()))
+                .expect("store"),
+        );
+        let desktop = saved_vnc(&store, port);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let config = VncConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            password: None,
+        };
+        let task = {
+            let store = Arc::clone(&store);
+            let remote_id = desktop.id.clone();
+            tokio::spawn(async move {
+                connect_vnc(
+                    &store,
+                    &event_tx,
+                    Arc::new(AtomicU64::new(1)),
+                    &remote_id,
+                    &config,
+                    None,
+                )
+                .await
+                .map(|_| ())
+            })
+        };
+        let BridgeEvent::Prompt(prompt) =
+            tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                .await
+                .expect("prompt timed out")
+                .expect("bridge closed")
+        else {
+            panic!("expected a prompt");
+        };
+        prompt.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("timed out")
+            .expect("task");
+        assert!(result.is_err());
+        assert!(
+            !store
+                .get_remote_desktop(&desktop.id)
+                .unwrap()
+                .unwrap()
+                .has_password
+        );
     }
 }

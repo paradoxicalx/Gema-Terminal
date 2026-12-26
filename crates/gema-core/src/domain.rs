@@ -308,6 +308,122 @@ pub struct KnownHostEntry {
     pub public_key: String,
 }
 
+/// Graphical remote-desktop protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteProtocol {
+    #[default]
+    Vnc,
+    Rdp,
+}
+
+impl RemoteProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vnc => "vnc",
+            Self::Rdp => "rdp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "vnc" => Some(Self::Vnc),
+            "rdp" => Some(Self::Rdp),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vnc => "VNC",
+            Self::Rdp => "RDP",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Vnc => 5900,
+            Self::Rdp => 3389,
+        }
+    }
+
+    /// Two-way clipboard sync is implemented for VNC only so far.
+    pub fn supports_clipboard_sync(self) -> bool {
+        matches!(self, Self::Vnc)
+    }
+
+    /// Asking the server to resize its desktop is implemented for VNC only so far.
+    pub fn supports_fit_to_window(self) -> bool {
+        matches!(self, Self::Vnc)
+    }
+}
+
+/// A saved VNC or RDP connection. It stands on its own, separate from
+/// [`Host`]; the only link is the optional SSH host it is tunnelled through.
+/// The password lives in the OS keychain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDesktop {
+    pub id: Id,
+    pub label: String,
+    pub protocol: RemoteProtocol,
+    /// Where the desktop listens, as seen from the SSH host when tunnelled.
+    pub address: String,
+    /// `None` means the protocol's default port.
+    pub port: Option<u16>,
+    /// RDP only.
+    pub username: Option<String>,
+    /// RDP only.
+    pub domain: Option<String>,
+    /// RDP Network Level Authentication.
+    pub nla: bool,
+    /// SSH host to tunnel through. Deliberately kept even if that host is
+    /// deleted, so the connection fails instead of silently going direct.
+    pub via_host_id: Option<Id>,
+    pub has_password: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl RemoteDesktop {
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or(self.protocol.default_port())
+    }
+}
+
+/// Input payload for creating or updating a [`RemoteDesktop`].
+#[derive(Debug, Clone)]
+pub struct RemoteDesktopInput {
+    pub id: Option<Id>,
+    pub label: String,
+    pub protocol: RemoteProtocol,
+    pub address: String,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+    pub nla: bool,
+    pub via_host_id: Option<Id>,
+    pub password: SecretUpdate,
+}
+
+impl RemoteDesktopInput {
+    /// An update that rewrites `desktop` unchanged, keeping its password.
+    pub fn keep_from(desktop: RemoteDesktop) -> Self {
+        Self {
+            id: Some(desktop.id),
+            label: desktop.label,
+            protocol: desktop.protocol,
+            address: desktop.address,
+            port: desktop.port,
+            username: desktop.username,
+            domain: desktop.domain,
+            nla: desktop.nla,
+            via_host_id: desktop.via_host_id,
+            password: SecretUpdate::Keep,
+        }
+    }
+}
+
 /// Reusable command snippet with optional `{{VAR}}` template placeholders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -762,6 +878,10 @@ pub struct Settings {
     pub ai_temperature: f32,
     pub ai_system_prompt: String,
     pub ai_agent_mode: AiAgentMode,
+    /// Ask GitHub for a new version once a day. Off unless the user opts in.
+    pub auto_check_updates: bool,
+    /// Unix seconds of the last update check, `0` if never.
+    pub last_update_check: i64,
 }
 
 impl Default for Settings {
@@ -794,6 +914,8 @@ impl Default for Settings {
             ai_temperature: 0.4,
             ai_system_prompt: String::new(),
             ai_agent_mode: AiAgentMode::Readonly,
+            auto_check_updates: false,
+            last_update_check: 0,
         }
     }
 }

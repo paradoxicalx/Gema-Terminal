@@ -1,0 +1,4 @@
+# Ed25519 public key (base64) that signs update.json.
+# Written by packaging/release/create-signing-key.sh. While no key is present,
+# the app refuses every update.
+pEOk2ROjbL5o88mkHcmaLH7Bqz7IVoZCX+3ZyepS7nE=

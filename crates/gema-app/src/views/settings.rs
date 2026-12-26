@@ -248,7 +248,7 @@ pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
         .into()
 }
 
-fn section_card<'a>(
+pub(crate) fn section_card<'a>(
     palette: Palette,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -299,7 +299,7 @@ fn path_picker_field<'a>(
     .into()
 }
 
-fn card_heading<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
+pub(crate) fn card_heading<'a>(title: &'a str, palette: Palette) -> Element<'a, Message> {
     text(title)
         .size(14.0)
         .font(FONT_SEMIBOLD)
@@ -1570,7 +1570,8 @@ fn view_about_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Me
     .size(12.0)
     .color(palette.fg_muted);
 
-    column![hero_card, status_card, details_card, footnote]
+    let update_card = crate::updates::view_card(app, palette);
+    column![hero_card, update_card, status_card, details_card, footnote]
         .spacing(18)
         .width(Length::Fill)
         .into()

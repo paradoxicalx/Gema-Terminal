@@ -4,11 +4,13 @@ mod icons;
 mod input;
 mod os_badge;
 mod paths;
+mod remote;
 mod session_bridge;
 mod session_logger;
 mod state;
 mod terminal_view;
 mod theme;
+mod updates;
 mod views;
 
 use crate::state::GemaApp;

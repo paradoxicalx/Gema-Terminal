@@ -303,7 +303,7 @@ const KEY_TYPE_OPTIONS: [KeyTypeOption; 5] = [
     },
 ];
 
-fn card_title<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
+pub(super) fn card_title<'a>(label: &'a str, palette: Palette) -> Element<'a, Message> {
     text(label)
         .size(13.5)
         .font(FONT_BOLD)
@@ -336,7 +336,10 @@ fn editor_style(
     }
 }
 
-fn error_banner<'a>(err: Option<&'a str>, palette: Palette) -> Option<Element<'a, Message>> {
+pub(super) fn error_banner<'a>(
+    err: Option<&'a str>,
+    palette: Palette,
+) -> Option<Element<'a, Message>> {
     err.map(|msg| {
         container(text(msg).size(12.0).color(palette.danger))
             .padding([8, 12])

@@ -1,0 +1,2 @@
+- Remote Desktop: connect to VNC and RDP computers from their own menu, directly or through one of your SSH hosts.
+- Updates: check for, download and install new versions in Settings → About. Every update is signed and verified before it is installed.

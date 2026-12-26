@@ -21,6 +21,8 @@ Read this file before making changes.
 | **4** Advanced Power Features | `0600` Session Logs, Vault Markdown Notes, Broadcast Input, Command Palette, Autocomplete & History, Server Health Dashboard, Cloud & Ansible Inventory Import | **Done** |
 | **5** Zero-Knowledge E2EE Team Sync | `gema-sync` (X25519 + AES-256-GCM + Vault Switcher + real-time WebSocket revision push) & Linux `.deb` packaging (`packaging/linux/build-deb.sh`) | **Done** |
 | **6** AI Assistant, Autopilot & Hermes Agent | BYOK Multi-provider AI Sidebar, Fail-Closed Classifier, Per-session Bounded Autopilot & Hermes Agent screen | **Done** |
+| **7** Remote Desktop (`gema-remote`) | Pure-Rust VNC (`vnc-rs`: Raw/CopyRect/ZRLE, no Tight) and RDP (`ironrdp`: TLS + NLA, pinned certificates), saved in their own "Remote Desktop" section (separate from Hosts) with an optional SSH host to tunnel through, opt-in clipboard sync and fit-to-window (VNC), adaptive image upload throttling | **Done** (RDP: no clipboard/resize yet) |
+| **8** In-app updates (`gema-update`) | Signed update check, download and `.deb` installation from GitHub releases (Settings → About), signing and release scripts in `packaging/release/` | **Done** (Linux package only) |
 
 ## 2. Commands & Quality Gates
 
@@ -31,6 +33,9 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 | Format check | `cargo fmt --all -- --check` |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Test all workspace crates | `cargo test` |
+| Test the patched `vnc-rs` copy (`vendor/vnc-rs`, see its `GEMA-CHANGES.md`) | `cargo test -p vnc-rs --lib --tests` |
+| Create the update signing key (owner only, once) | `packaging/release/create-signing-key.sh` |
+| Build and sign a release (does not upload) | `packaging/release/prepare-release.sh NOTES.txt` |
 | Run Phase 0 Iced spike | `cargo run -p gema-spike-iced` |
 
 ### Definition of Done
@@ -55,6 +60,8 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 5. **Safe Local File Access:** Enforce strict path-policy guardrails before reading/writing/opening local paths on behalf of UI or SFTP actions.
 6. **Untrusted Terminal Output & Fail-Closed AI:** Treat remote output as untrusted input; AI command classification must fail closed (`critical` for unknown/unparseable commands).
 7. **Zero Telemetry:** No analytics, crash phone-home, or background network calls unless explicitly configured by the user.
+8. **Remote Desktop:** VNC/RDP passwords live in the OS keychain only (`remote:<id>:password`) and are asked at connect time when the keychain is unavailable. RDP always requires TLS (no legacy RDP security), keeps Kerberos network access off, verifies the TLS handshake signature (a copied certificate without its key must fail; never use `DangerouslyAcceptInvalidCertificate`), and pins the server certificate SHA-256 per saved connection (trust on first use; a changed certificate shows the red "changed" warning with Cancel as default) *before* any credential is sent. An unreadable pin refuses the connection. A connection whose SSH tunnel host (`via_host_id`) was deleted must refuse to connect, never fall back to a direct connection. VNC never negotiates Tight (JPEG decoding of untrusted data). Remote clipboard text is untrusted: sync is opt-in per tab, control characters are stripped, and size is capped at 256 KiB.
+9. **Updates:** `update.json` must carry a valid Ed25519 signature from the key in `crates/gema-update/update-key.pub`; without a key every update is refused. Verify the signature before parsing, require HTTPS and a strictly newer version, and check size and SHA-256 of the installer both after download and again on root's own copy before installing. The private key never enters the repository, CI, or GitHub. Automatic checks are off by default; downloading, installing and restarting always need a click.
 
 ### 3.3 UX & Visual Design Tokens
 

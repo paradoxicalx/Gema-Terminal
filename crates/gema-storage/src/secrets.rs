@@ -126,6 +126,17 @@ pub(crate) fn host_telnet_password_key(host_id: &str) -> String {
     format!("host:{host_id}:telnet_password")
 }
 
+pub(crate) fn remote_desktop_password_key(id: &str) -> String {
+    format!("remote:{id}:password")
+}
+
+/// Where the password was stored while VNC/RDP was still a setting of a host.
+/// Connections moved out by the migration are named `vnc-<host>`/`rdp-<host>`.
+pub(crate) fn legacy_remote_desktop_password_key(id: &str) -> Option<String> {
+    let (protocol, host_id) = id.split_once('-')?;
+    matches!(protocol, "vnc" | "rdp").then(|| format!("host:{host_id}:{protocol}_password"))
+}
+
 pub(crate) fn host_proxy_password_key(host_id: &str) -> String {
     format!("host:{host_id}:proxy_password")
 }

@@ -8,7 +8,8 @@ use chrono::Utc;
 use gema_core::domain::{
     BackspaceMode, Group, GroupInput, Host, HostInput, Id, Identity, IdentityInput, KeyType,
     KnownHost, KnownHostEntry, Note, NoteInput, PortForward, PortForwardInput, PortForwardType,
-    ProxyType, SecretUpdate, Settings, Snippet, SnippetInput, SshKey, SshKeyInput,
+    ProxyType, RemoteDesktop, RemoteDesktopInput, RemoteProtocol, SecretUpdate, Settings, Snippet,
+    SnippetInput, SshKey, SshKeyInput,
 };
 use gema_core::quick_connect::normalize_host_address;
 use gema_core::GemaError;
@@ -96,6 +97,7 @@ struct ExportData {
     known_hosts: Vec<KnownHost>,
     snippets: Vec<Snippet>,
     port_forwards: Vec<PortForward>,
+    remote_desktops: Vec<ExportRemoteDesktop>,
     notes: Vec<Note>,
     settings: Settings,
 }
@@ -111,6 +113,15 @@ struct ExportHost {
     telnet_password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy_password: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportRemoteDesktop {
+    #[serde(flatten)]
+    desktop: RemoteDesktop,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +166,8 @@ struct ImportData {
     #[serde(default)]
     port_forwards: Vec<ImportPortForwardDto>,
     #[serde(default)]
+    remote_desktops: Vec<ImportRemoteDesktopDto>,
+    #[serde(default)]
     notes: Vec<ImportNoteDto>,
     #[serde(default)]
     settings: Option<Settings>,
@@ -179,6 +192,39 @@ struct ImportSnippetDto {
     text: String,
     tags: Vec<String>,
     vault_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ImportRemoteDesktopDto {
+    id: String,
+    label: String,
+    protocol: RemoteProtocol,
+    address: String,
+    port: Option<u16>,
+    username: Option<String>,
+    domain: Option<String>,
+    nla: bool,
+    via_host_id: Option<String>,
+    password: Option<String>,
+}
+
+impl Default for ImportRemoteDesktopDto {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            protocol: RemoteProtocol::default(),
+            address: String::new(),
+            port: None,
+            username: None,
+            domain: None,
+            // Leaving it out must not weaken the login.
+            nla: true,
+            via_host_id: None,
+            password: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -349,6 +395,16 @@ pub fn export_lintas_json(store: &VaultStore, password: Option<&str>) -> Result<
         });
     }
 
+    let mut remote_desktops = Vec::new();
+    for desktop in store.list_remote_desktops()? {
+        let password = if derived_key.is_some() {
+            seal_opt(store.get_remote_desktop_password(&desktop.id)?)?
+        } else {
+            None
+        };
+        remote_desktops.push(ExportRemoteDesktop { desktop, password });
+    }
+
     let doc = LintasExportDoc {
         format: "lintas",
         version: 1,
@@ -362,6 +418,7 @@ pub fn export_lintas_json(store: &VaultStore, password: Option<&str>) -> Result<
             known_hosts: store.list_known_hosts()?,
             snippets: store.list_snippets()?,
             port_forwards: store.list_port_forwards()?,
+            remote_desktops,
             notes: store.list_notes()?,
             settings: store.get_settings()?,
         },
@@ -730,6 +787,51 @@ pub fn import_lintas_json(
             }
             Err(err) => report.skipped.push(SkippedItem {
                 item: format!("port forward {}", pf.label),
+                reason: err.to_string(),
+            }),
+        }
+    }
+
+    // Remote desktops. A tunnel host missing from this vault is kept as is: the
+    // connection then refuses to start instead of silently going direct.
+    let mut remote_ids: HashSet<Id> = store
+        .list_remote_desktops()?
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    for d in doc.data.remote_desktops {
+        let exists = remote_ids.contains(&d.id);
+        let password = to_secret_update(open_opt(d.password.as_deref())?);
+        let item = format!("remote desktop {}", d.label);
+        let input = |password| RemoteDesktopInput {
+            id: non_empty_id(d.id.clone()),
+            label: d.label.clone(),
+            protocol: d.protocol,
+            address: d.address.clone(),
+            port: d.port,
+            username: d.username.clone(),
+            domain: d.domain.clone(),
+            nla: d.nla,
+            via_host_id: d.via_host_id.clone(),
+            password,
+        };
+        let saved = match store.save_remote_desktop(input(password)) {
+            Err(GemaError::SecretsUnavailable(_)) => {
+                report.skipped.push(SkippedItem {
+                    item: item.clone(),
+                    reason: "password not stored: OS keychain unavailable".to_string(),
+                });
+                store.save_remote_desktop(input(SecretUpdate::Clear))
+            }
+            other => other,
+        };
+        match saved {
+            Ok(saved) => {
+                remote_ids.insert(saved.id);
+                count_entry(exists, &mut report);
+            }
+            Err(err) => report.skipped.push(SkippedItem {
+                item,
                 reason: err.to_string(),
             }),
         }

@@ -1,0 +1,2 @@
+# Keep upstream formatting so the copy stays easy to compare.
+disable_all_formatting = true

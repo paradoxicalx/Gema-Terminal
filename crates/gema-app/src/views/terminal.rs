@@ -208,6 +208,11 @@ pub fn view_session_tab<'a>(
 
 fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let q = app.split_menu_search.trim().to_ascii_lowercase();
+    let heading = match app.split_menu.map(|(_, _, axis)| axis) {
+        Some(Axis::Vertical) => "Split Right",
+        Some(Axis::Horizontal) => "Split Down",
+        None => "Split Terminal",
+    };
     let mut host_list = Column::new().spacing(2).width(Length::Fill);
     for host in &app.hosts {
         if !q.is_empty()
@@ -217,15 +222,26 @@ fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
             continue;
         }
         let hid = host.id.clone();
+        let addr_meta = match host.username.as_deref().filter(|u| !u.trim().is_empty()) {
+            Some(u) => format!("{u}@{}", host.address),
+            None => host.address.clone(),
+        };
         host_list = host_list.push(
             button(
                 row![
                     icons::icon(icons::SERVER, 13.0, palette.accent),
-                    text(truncate_ellipsis(&host.label, 28))
-                        .size(12.0)
-                        .font(FONT_MEDIUM)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
+                    column![
+                        text(truncate_ellipsis(&host.label, 28))
+                            .size(12.0)
+                            .font(FONT_MEDIUM)
+                            .color(palette.fg)
+                            .wrapping(text::Wrapping::None),
+                        text(truncate_ellipsis(&addr_meta, 32))
+                            .size(10.5)
+                            .color(palette.fg_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(1),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -243,8 +259,24 @@ fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
         palette.bg_elev
     };
 
+    let header_row = row![
+        text(heading)
+            .size(12.5)
+            .font(FONT_SEMIBOLD)
+            .color(palette.fg),
+        space::horizontal(),
+        button(icons::icon(icons::CLOSE, 13.0, palette.fg_muted))
+            .padding([2, 4])
+            .on_press(Message::CloseSplitTargetMenu)
+            .style(transparent_btn(palette)),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
     let popover = container(
         column![
+            header_row,
+            h_divider(palette.border),
             button(
                 row![
                     icons::icon(icons::TERMINAL_PROMPT, 14.0, palette.accent),
@@ -404,6 +436,15 @@ impl canvas::Program<Message> for SplitDropOverlayCanvas {
         None
     }
 
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        iced::mouse::Interaction::Grabbing
+    }
+
     fn draw(
         &self,
         _state: &Self::State,
@@ -413,6 +454,32 @@ impl canvas::Program<Message> for SplitDropOverlayCanvas {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let guide_pad = 8.0;
+        let guide_path = canvas::Path::rounded_rectangle(
+            iced::Point::new(guide_pad, guide_pad),
+            iced::Size::new(
+                (bounds.width - guide_pad * 2.0).max(1.0),
+                (bounds.height - guide_pad * 2.0).max(1.0),
+            ),
+            iced::border::Radius::from(8.0),
+        );
+        frame.fill(
+            &guide_path,
+            Color {
+                a: 0.04,
+                ..self.accent
+            },
+        );
+        frame.stroke(
+            &guide_path,
+            canvas::Stroke::default()
+                .with_color(Color {
+                    a: 0.35,
+                    ..self.accent
+                })
+                .with_width(1.5),
+        );
+
         let Some(zone) = self.hovered_zone else {
             return vec![frame.into_geometry()];
         };
@@ -422,26 +489,47 @@ impl canvas::Program<Message> for SplitDropOverlayCanvas {
             SplitDropZone::Top => (0.0, 0.0, bounds.width, bounds.height * 0.5),
             SplitDropZone::Bottom => (0.0, bounds.height * 0.5, bounds.width, bounds.height * 0.5),
         };
-        let fill = Color {
-            a: 0.22,
-            ..self.accent
-        };
-        frame.fill_rectangle(iced::Point::new(rx, ry), iced::Size::new(rw, rh), fill);
-        let stroke = canvas::Stroke::default()
-            .with_color(self.accent)
-            .with_width(2.0);
-        frame.stroke(
-            &canvas::Path::rectangle(
-                iced::Point::new(rx + 1.0, ry + 1.0),
-                iced::Size::new((rw - 2.0).max(1.0), (rh - 2.0).max(1.0)),
-            ),
-            stroke,
+        let inset = 6.0;
+        let zone_path = canvas::Path::rounded_rectangle(
+            iced::Point::new(rx + inset, ry + inset),
+            iced::Size::new((rw - inset * 2.0).max(1.0), (rh - inset * 2.0).max(1.0)),
+            iced::border::Radius::from(8.0),
         );
+        frame.fill(
+            &zone_path,
+            Color {
+                a: 0.24,
+                ..self.accent
+            },
+        );
+        frame.stroke(
+            &zone_path,
+            canvas::Stroke::default()
+                .with_color(self.accent)
+                .with_width(2.5),
+        );
+
+        let pill_w = 118.0_f32.min((rw - 16.0).max(60.0));
+        let pill_h = 30.0_f32.min((rh - 16.0).max(20.0));
+        let pill_x = rx + (rw - pill_w) * 0.5;
+        let pill_y = ry + (rh - pill_h) * 0.5;
+        let pill_shadow = canvas::Path::rounded_rectangle(
+            iced::Point::new(pill_x, pill_y + 3.0),
+            iced::Size::new(pill_w, pill_h),
+            iced::border::Radius::from(15.0),
+        );
+        frame.fill(&pill_shadow, Color::from_rgba(0.0, 0.0, 0.0, 0.35));
+        let pill_path = canvas::Path::rounded_rectangle(
+            iced::Point::new(pill_x, pill_y),
+            iced::Size::new(pill_w, pill_h),
+            iced::border::Radius::from(15.0),
+        );
+        frame.fill(&pill_path, self.accent);
         frame.fill_text(canvas::Text {
             content: zone.label().to_string(),
             position: iced::Point::new(rx + rw * 0.5, ry + rh * 0.5),
             color: Color::WHITE,
-            size: iced::Pixels(13.5),
+            size: iced::Pixels(13.0),
             font: FONT_SEMIBOLD,
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
@@ -503,6 +591,42 @@ fn view_connection_logs_box<'a>(
 }
 
 fn view_pane_body<'a>(
+    app: &'a GemaApp,
+    palette: Palette,
+    tab: &'a SessionTab,
+    pane: pane_grid::Pane,
+    session: &'a PaneSession,
+    is_focused: bool,
+) -> Element<'a, Message> {
+    let tab_id = tab.id;
+    let body: Element<'a, Message> =
+        view_pane_body_inner(app, palette, tab, pane, session, is_focused);
+    if let Some(drag) = &app.tab_drag {
+        if drag.active && drag.source_tab_id != tab_id {
+            let hovered_zone = match drag.hovered_pane {
+                Some((t, p, z)) if t == tab_id && p == pane => Some(z),
+                _ => None,
+            };
+            return stack![
+                body,
+                canvas(SplitDropOverlayCanvas {
+                    tab_id,
+                    pane,
+                    hovered_zone,
+                    accent: palette.accent,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+    }
+    body
+}
+
+fn view_pane_body_inner<'a>(
     app: &'a GemaApp,
     palette: Palette,
     tab: &'a SessionTab,
@@ -746,25 +870,6 @@ fn view_pane_body<'a>(
                     .align_x(Alignment::End)
                     .align_y(Alignment::Start);
                 layers.push(find_overlay.into());
-            }
-            if let Some(drag) = &app.tab_drag {
-                if drag.active && drag.source_tab_id != tab_id {
-                    let hovered_zone = match drag.hovered_pane {
-                        Some((t, p, z)) if t == tab_id && p == pane => Some(z),
-                        _ => None,
-                    };
-                    layers.push(
-                        canvas(SplitDropOverlayCanvas {
-                            tab_id,
-                            pane,
-                            hovered_zone,
-                            accent: palette.accent,
-                        })
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into(),
-                    );
-                }
             }
 
             let term_layer: Element<'a, Message> = if layers.len() == 1 {
@@ -1975,6 +2080,7 @@ pub fn view_prompt_modal<'a>(
                     column![
                         text(key_type).size(11.5).color(palette.fg_muted),
                         text(fingerprint)
+                            .wrapping(iced::widget::text::Wrapping::Glyph)
                             .size(12.0)
                             .font(Font::MONOSPACE)
                             .color(palette.fg),
@@ -2034,6 +2140,7 @@ pub fn view_prompt_modal<'a>(
                             .size(11.5)
                             .color(palette.fg_muted),
                         text(old_fingerprint)
+                            .wrapping(iced::widget::text::Wrapping::Glyph)
                             .size(12.0)
                             .font(Font::MONOSPACE)
                             .color(palette.ok),
@@ -2041,6 +2148,7 @@ pub fn view_prompt_modal<'a>(
                             .size(11.5)
                             .color(palette.fg_muted),
                         text(fingerprint)
+                            .wrapping(iced::widget::text::Wrapping::Glyph)
                             .size(12.0)
                             .font(Font::MONOSPACE)
                             .color(palette.danger),
@@ -2085,10 +2193,10 @@ pub fn view_prompt_modal<'a>(
         PromptKind::Username { host } => {
             let val = modal.inputs.first().map(String::as_str).unwrap_or("");
             let body = column![
-                text(format!("Enter username for {host}"))
+                text(format!("Enter the SSH username for {host}"))
                     .size(13.0)
                     .color(palette.fg_muted),
-                modern_field("Username", true, "root", val, palette, false, |v| {
+                modern_field("SSH username", true, "root", val, palette, false, |v| {
                     Message::PromptInputChanged(0, v)
                 }),
             ]
@@ -2143,6 +2251,88 @@ pub fn view_prompt_modal<'a>(
                 MODAL_W,
                 body.into(),
                 prompt_footer_buttons(palette, "Authenticate"),
+                Message::CancelPrompt,
+            )
+        }
+        PromptKind::VncPassword { host, retry } => {
+            let val = modal.inputs.first().map(String::as_str).unwrap_or("");
+            let mut body = Column::new().spacing(12).push(
+                text(format!("VNC password for {host}"))
+                    .size(13.0)
+                    .color(palette.fg_muted),
+            );
+            if *retry {
+                body = body.push(
+                    text("The password was rejected; try again.")
+                        .size(12.5)
+                        .color(palette.danger),
+                );
+            }
+            body = body
+                .push(modern_field(
+                    "Password",
+                    true,
+                    "Enter VNC password",
+                    val,
+                    palette,
+                    true,
+                    |v| Message::PromptInputChanged(0, v),
+                ))
+                .push(modern_checkbox(
+                    modal.save_to_keychain,
+                    "Save to OS keychain",
+                    palette,
+                    Message::PromptSaveToggled,
+                ));
+            dialog_shell(
+                palette,
+                "VNC Password",
+                MODAL_W,
+                body.into(),
+                prompt_footer_buttons(palette, "Connect"),
+                Message::CancelPrompt,
+            )
+        }
+        PromptKind::RdpPassword {
+            host,
+            username,
+            retry,
+        } => {
+            let val = modal.inputs.first().map(String::as_str).unwrap_or("");
+            let mut body = Column::new().spacing(12).push(
+                text(format!("Remote Desktop password for {username}@{host}"))
+                    .size(13.0)
+                    .color(palette.fg_muted),
+            );
+            if *retry {
+                body = body.push(
+                    text("The login was refused; try again.")
+                        .size(12.5)
+                        .color(palette.danger),
+                );
+            }
+            body = body
+                .push(modern_field(
+                    "Password",
+                    true,
+                    "Enter Windows password",
+                    val,
+                    palette,
+                    true,
+                    |v| Message::PromptInputChanged(0, v),
+                ))
+                .push(modern_checkbox(
+                    modal.save_to_keychain,
+                    "Save to OS keychain",
+                    palette,
+                    Message::PromptSaveToggled,
+                ));
+            dialog_shell(
+                palette,
+                "Remote Desktop Password",
+                MODAL_W,
+                body.into(),
+                prompt_footer_buttons(palette, "Connect"),
                 Message::CancelPrompt,
             )
         }

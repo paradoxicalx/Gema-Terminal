@@ -40,8 +40,9 @@ use gema_core::domain::{
     AiAgentMode, AiProvider, BackspaceMode, BrowserProfile, BrowserProfileInput, CursorStylePref,
     Group, GroupInput, Host, HostInput, HostsSortPref, HostsViewPref, Identity, IdentityInput,
     KeyType, KnownHost, Note, NoteInput, PortForward, PortForwardInput, PortForwardStatus,
-    PortForwardType, ProxyType, SecretUpdate, SessionLog, SessionLogType, Settings, Snippet,
-    SnippetInput, SshKey, SshKeyInput, TeamConfig, TeamVault, ThemePreference,
+    PortForwardType, ProxyType, RemoteDesktop, RemoteDesktopInput, RemoteProtocol, SecretUpdate,
+    SessionLog, SessionLogType, Settings, Snippet, SnippetInput, SshKey, SshKeyInput, TeamConfig,
+    TeamVault, ThemePreference,
 };
 use gema_core::metrics::ServerMetrics;
 use gema_core::quick_connect::{parse_quick_connect, QuickConnectProtocol};
@@ -53,6 +54,7 @@ use gema_protocols::{
     list_serial_ports, SerialConfig, SerialDataBits, SerialFlowControl, SerialParity,
     SerialPortInfo, SerialStopBits, TelnetConfig,
 };
+use gema_remote::{RemoteEvent, RemoteInput, VncConfig};
 use gema_sftp::{
     assert_local_read_allowed, assert_local_write_allowed, list_local_dir, local_chmod,
     local_delete, local_mkdir, local_read_text, local_rename, local_write_text, resolve_local_path,
@@ -98,14 +100,17 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::icons;
-use crate::input::{is_broadcast_shortcut, is_command_palette_shortcut};
+use crate::input::{
+    is_broadcast_shortcut, is_command_palette_shortcut, match_terminal_shortcut, TerminalShortcut,
+};
 use crate::paths::{
     default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, resolve_data_dir,
     user_home_dir, write_private_file,
 };
 use crate::session_bridge::{
     BridgeEvent, ExecShellKind, HopLaunchSpec, PendingAiApproval, PendingPrompt, PromptKind,
-    PromptReply, SessionBridge, SessionCommand, SftpCommand, SftpPaneSide,
+    PromptReply, RdpLaunch, SessionBridge, SessionCommand, SftpCommand, SftpPaneSide,
+    VncTunnelPlan,
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
 use crate::terminal_view::TerminalMessage;
@@ -117,6 +122,7 @@ const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultSection {
     Hosts,
+    RemoteDesktop,
     Keychain,
     PortForwarding,
     Snippets,
@@ -128,8 +134,9 @@ pub enum VaultSection {
 }
 
 impl VaultSection {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Hosts,
+        Self::RemoteDesktop,
         Self::Keychain,
         Self::PortForwarding,
         Self::Snippets,
@@ -143,6 +150,7 @@ impl VaultSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Hosts => "Hosts",
+            Self::RemoteDesktop => "Remote Desktop",
             Self::Keychain => "Keychain",
             Self::PortForwarding => "Port Forwarding",
             Self::Snippets => "Snippets",
@@ -157,6 +165,7 @@ impl VaultSection {
     pub fn icon_bytes(self) -> &'static [u8] {
         match self {
             Self::Hosts => icons::SERVER,
+            Self::RemoteDesktop => icons::MONITOR,
             Self::Keychain => icons::KEY,
             Self::PortForwarding => icons::ARROWS_LR,
             Self::Snippets => icons::BRACES,
@@ -177,6 +186,220 @@ pub enum ActiveTab {
     Session(u64),
     Browser(u64),
     Log(u64),
+    Remote(u64),
+}
+
+#[derive(Debug, Clone)]
+pub enum RemoteStatus {
+    Connecting,
+    Connected,
+    Failed(String),
+    Disconnected,
+}
+
+impl RemoteStatus {
+    /// A session that ended (error or clean close) can be started again.
+    pub fn can_reconnect(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Disconnected)
+    }
+}
+
+/// One open remote-desktop (VNC) tab: the CPU framebuffer plus the GPU image handle.
+/// How long the window must keep one size before the remote desktop is asked
+/// to follow it, so dragging a window edge does not flood the server.
+pub const FIT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Minimum time between image uploads for a desktop of this many pixels. The
+/// changed tiles are copied and re-uploaded to the GPU, so in the worst case (all
+/// of them) big desktops cost more and are refreshed less often.
+pub fn upload_interval(pixels: usize) -> std::time::Duration {
+    let ms = match pixels {
+        0..=1_500_000 => 33,
+        1_500_001..=2_500_000 => 50,
+        2_500_001..=4_500_000 => 80,
+        4_500_001..=9_000_000 => 120,
+        _ => 250,
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+pub struct RemoteTab {
+    pub id: u64,
+    pub protocol: RemoteProtocol,
+    /// Saved connection this tab was opened from.
+    pub remote_id: String,
+    pub title: String,
+    pub status: RemoteStatus,
+    pub framebuffer: gema_remote::Framebuffer,
+    pub image: crate::remote::TiledImage,
+    pub dirty: bool,
+    pub input_tx: tokio::sync::mpsc::UnboundedSender<RemoteInput>,
+    /// Two-way clipboard sync. Off by default and never persisted: it is a
+    /// per-session choice, because remote clipboard text is untrusted.
+    pub clipboard_sync: bool,
+    /// Last text moved in either direction, to stop copies bouncing back.
+    pub last_clipboard: Option<String>,
+    /// Input held back while the local clipboard is being read, so a fast
+    /// paste cannot overtake the text it is meant to paste. Released by the
+    /// clipboard answer, or by the tick after [`CLIPBOARD_HOLD`].
+    pub held_input: Option<(Instant, Vec<RemoteInput>)>,
+    /// Ask the server to resize its desktop to the window. Off by default
+    /// because it changes the remote machine's resolution.
+    pub fit_to_window: bool,
+    /// Size of the canvas area in pixels, as last reported by the view.
+    pub viewport: (u16, u16),
+    /// The size we last asked the server for (a denied request is not retried).
+    pub last_fit_request: Option<(u16, u16)>,
+    /// A window size waiting to prove steady, with when it was first seen.
+    pub pending_fit: Option<((u16, u16), Instant)>,
+    /// Remote pointer shape drawn locally, so it never lags. `None` while the
+    /// server paints the pointer itself or hides it.
+    pub pointer: Option<crate::remote::PointerImage>,
+    /// When the image was last rebuilt, for upload throttling.
+    pub last_upload: Option<Instant>,
+}
+
+/// Longest a slow clipboard may delay remote input.
+const CLIPBOARD_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl RemoteTab {
+    /// Sends any input held back for the clipboard, in its original order.
+    fn release_held_input(&mut self) {
+        for input in self.held_input.take().into_iter().flat_map(|(_, v)| v) {
+            let _ = self.input_tx.send(input);
+        }
+    }
+
+    /// Whether the window differs from the desktop and the server was not asked
+    /// about this size yet.
+    fn wants_fit(&self) -> bool {
+        self.fit_to_window
+            && matches!(self.status, RemoteStatus::Connected)
+            && self.viewport != (0, 0)
+            && self.viewport != (self.framebuffer.width(), self.framebuffer.height())
+            && self.last_fit_request != Some(self.viewport)
+    }
+
+    /// Whether [`Message::RemoteTick`] has work to do. Every message redraws the
+    /// window, so an idle desktop must not tick.
+    pub fn needs_tick(&self) -> bool {
+        self.dirty || self.held_input.is_some() || self.wants_fit()
+    }
+
+    /// Decides whether to ask the server to resize now. Returns the size once
+    /// the window has kept it for [`FIT_DEBOUNCE`], and only once per size.
+    pub fn fit_request(&mut self, now: Instant) -> Option<(u16, u16)> {
+        let target = self.viewport;
+        if !self.wants_fit() {
+            self.pending_fit = None;
+            return None;
+        }
+        match self.pending_fit {
+            Some((size, since)) if size == target => {
+                if now.saturating_duration_since(since) >= FIT_DEBOUNCE {
+                    self.pending_fit = None;
+                    self.last_fit_request = Some(target);
+                    Some(target)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pending_fit = Some((target, now));
+                None
+            }
+        }
+    }
+
+    /// Clipboard text received from the remote machine. Returns the cleaned
+    /// text to put on the local clipboard, or `None` when sync is off, nothing
+    /// usable is left, or it is the text we just exchanged.
+    pub fn accept_remote_clipboard(&mut self, text: &str) -> Option<String> {
+        if !self.clipboard_sync {
+            return None;
+        }
+        let clean = crate::remote::sanitize_remote_clipboard(text)?;
+        if self.last_clipboard.as_deref() == Some(clean.as_str()) {
+            return None;
+        }
+        self.last_clipboard = Some(clean.clone());
+        Some(clean)
+    }
+
+    /// Local clipboard text that should now be offered to the remote machine.
+    /// `Ok(None)` means there is nothing new to send.
+    pub fn prepare_local_clipboard(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<String>, crate::remote::ClipboardSkip> {
+        if !self.clipboard_sync || self.last_clipboard.as_deref() == Some(text) {
+            return Ok(None);
+        }
+        let ready = crate::remote::clipboard_for_remote(text)?;
+        self.last_clipboard = Some(ready.clone());
+        Ok(Some(ready))
+    }
+
+    /// Applies a remote event; returns true when the status or pixels changed.
+    pub fn apply_event(&mut self, event: RemoteEvent) {
+        match event {
+            RemoteEvent::Resize { .. } => {
+                if let Some(changed) = self.framebuffer.apply(&event) {
+                    self.status = RemoteStatus::Connected;
+                    self.mark_changed(changed);
+                }
+            }
+            RemoteEvent::Frame { .. } | RemoteEvent::Copy { .. } => {
+                if let Some(changed) = self.framebuffer.apply(&event) {
+                    self.mark_changed(changed);
+                }
+            }
+            RemoteEvent::Disconnected(reason) => {
+                self.status = match reason {
+                    Some(err) => RemoteStatus::Failed(err),
+                    None => RemoteStatus::Disconnected,
+                };
+            }
+            RemoteEvent::Cursor(shape) => {
+                self.pointer = shape.as_ref().map(crate::remote::PointerImage::new);
+            }
+            // Clipboard text is routed by the app (it needs the local clipboard).
+            RemoteEvent::Clipboard(_) | RemoteEvent::Bell => {}
+        }
+    }
+
+    /// Rebuilds the GPU image from the framebuffer if pixels changed and the
+    /// previous upload is old enough for this desktop size. Returns whether an
+    /// upload happened; a skipped one stays pending (`dirty`).
+    pub fn refresh_image_at(&mut self, now: Instant) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        let pixels = usize::from(self.framebuffer.width()) * usize::from(self.framebuffer.height());
+        if let Some(last) = self.last_upload {
+            if now.saturating_duration_since(last) < upload_interval(pixels) {
+                return false;
+            }
+        }
+        self.last_upload = Some(now);
+        self.refresh_image();
+        true
+    }
+
+    /// Rebuilds the changed parts of the GPU image from the framebuffer.
+    pub fn refresh_image(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.image.refresh(&self.framebuffer);
+    }
+
+    fn mark_changed(&mut self, changed: gema_remote::Rect) {
+        let size = (self.framebuffer.width(), self.framebuffer.height());
+        self.image.mark(size, changed);
+        self.dirty = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +585,13 @@ impl SplitDropZone {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabDropKind {
+    MergeSplit,
+    ReorderBefore,
+    ReorderAfter,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabDragState {
     pub source_tab_id: u64,
@@ -370,7 +600,8 @@ pub struct TabDragState {
     pub current_pos: Point,
     pub current_window: Option<window::Id>,
     pub active: bool,
-    pub hovered_tab_id: Option<u64>,
+    pub hovered_tab: Option<(u64, TabDropKind)>,
+    pub hover_started_at: Option<(u64, Instant)>,
     pub hovered_pane: Option<(u64, pane_grid::Pane, SplitDropZone)>,
     pub cursor_outside_window: bool,
 }
@@ -385,6 +616,7 @@ pub struct DetachedTerminalWindow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveConfirmModal {
+    RemoteDesktop(String),
     Host(String),
     Group(String),
     Key(String),
@@ -1524,8 +1756,99 @@ pub struct BrowserProfileDraft {
     pub error: Option<String>,
 }
 
+/// Form state of the Remote Desktop drawer.
+#[derive(Clone)]
+pub struct RemoteDesktopDraft {
+    pub editing_id: Option<String>,
+    pub label: String,
+    pub protocol: RemoteProtocol,
+    pub address: String,
+    pub port: String,
+    pub username: String,
+    pub domain: String,
+    pub nla: bool,
+    pub via_host_id: Option<String>,
+    pub password: String,
+    pub show_password: bool,
+    pub clear_password: bool,
+    pub has_existing_password: bool,
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteDesktopDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopDraft")
+            .field("editing_id", &self.editing_id)
+            .field("protocol", &self.protocol)
+            .field("address", &self.address)
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteDesktopDraft {
+    pub fn empty() -> Self {
+        Self {
+            editing_id: None,
+            label: String::new(),
+            protocol: RemoteProtocol::default(),
+            address: String::new(),
+            port: String::new(),
+            username: String::new(),
+            domain: String::new(),
+            nla: true,
+            via_host_id: None,
+            password: String::new(),
+            show_password: false,
+            clear_password: false,
+            has_existing_password: false,
+            error: None,
+        }
+    }
+
+    pub fn from_remote_desktop(desktop: &RemoteDesktop) -> Self {
+        Self {
+            editing_id: Some(desktop.id.clone()),
+            label: desktop.label.clone(),
+            protocol: desktop.protocol,
+            address: desktop.address.clone(),
+            port: desktop.port.map(|p| p.to_string()).unwrap_or_default(),
+            username: desktop.username.clone().unwrap_or_default(),
+            domain: desktop.domain.clone().unwrap_or_default(),
+            nla: desktop.nla,
+            via_host_id: desktop.via_host_id.clone(),
+            has_existing_password: desktop.has_password,
+            ..Self::empty()
+        }
+    }
+}
+
+/// One edit made in the Remote Desktop drawer.
+#[derive(Clone)]
+pub enum RemoteDraftChange {
+    Label(String),
+    Protocol(RemoteProtocol),
+    Address(String),
+    Port(String),
+    Username(String),
+    Domain(String),
+    Nla(bool),
+    ViaHost(Option<String>),
+    Password(String),
+    ToggleShowPassword,
+    ClearPassword(bool),
+}
+
+/// Never prints what was typed: one of the variants carries the password.
+impl std::fmt::Debug for RemoteDraftChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteDraftChange")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DrawerState {
+    RemoteDesktop(Box<RemoteDesktopDraft>),
     Host(Box<HostDraft>),
     Group(GroupDraft),
     Identity(IdentityDraft),
@@ -1753,7 +2076,9 @@ impl PromptModalState {
             PromptKind::HostKeyNew { .. } | PromptKind::HostKeyChanged { .. } => 0,
             PromptKind::Username { .. }
             | PromptKind::Password { .. }
-            | PromptKind::Passphrase { .. } => 1,
+            | PromptKind::Passphrase { .. }
+            | PromptKind::VncPassword { .. }
+            | PromptKind::RdpPassword { .. } => 1,
             PromptKind::KeyboardInteractive { prompts, .. } => prompts.len(),
         };
         Self {
@@ -2480,7 +2805,12 @@ pub struct PaneSession {
 }
 
 impl PaneSession {
-    fn new(id: u64, title: String, target: SessionTarget, initial_status: PaneStatus) -> Self {
+    pub(crate) fn new(
+        id: u64,
+        title: String,
+        target: SessionTarget,
+        initial_status: PaneStatus,
+    ) -> Self {
         let last_size = TermSize::default();
         let engine = TerminalEngine::new(last_size, DEFAULT_SCROLLBACK_LIMIT);
         let snapshot = engine.snapshot();
@@ -2606,8 +2936,9 @@ pub enum Message {
         tab_id: u64,
         window_id: Option<window::Id>,
     },
-    TabDragHoverTab(u64),
+    TabDragHoverTab(u64, TabDropKind),
     TabDragLeaveTab(u64),
+    TabDragSpringLoadTick,
     TabDragHoverPane {
         tab_id: u64,
         pane: pane_grid::Pane,
@@ -2668,6 +2999,7 @@ pub enum Message {
     PromptRemoveIdentity(String),
     PromptRemoveSnippet(String),
     PromptRemovePortForward(String),
+    PromptRemoveRemoteDesktop(String),
     CancelRemoveConfirmModal,
     ConfirmRemoveModalDelete,
     ArmDrawerDelete,
@@ -2908,6 +3240,9 @@ pub enum Message {
     NotesClipboardRead(Option<String>),
     NotesLinkClicked(String),
 
+    /// In-app updates (Settings → About).
+    Update(crate::updates::UpdateMsg),
+
     // Session Logs Viewer & Export
     LogsSearchChanged(String),
     LogsProtocolFilterChanged(Option<SessionLogType>),
@@ -2918,6 +3253,25 @@ pub enum Message {
     #[allow(dead_code)]
     LogsSelect(String),
     OpenLogTab(String),
+    OpenRemoteDesktop(String),
+    RemoteDesktopSearchChanged(String),
+    OpenNewRemoteDesktopDrawer,
+    OpenEditRemoteDesktopDrawer(String),
+    DuplicateRemoteDesktop(String),
+    RemoteDraft(RemoteDraftChange),
+    SaveRemoteDesktopDraft,
+    SaveAndConnectRemoteDesktopDraft,
+    DeleteRemoteDesktop(String),
+    CloseRemoteTab(u64),
+    ReconnectRemote(u64),
+    RemoteInput(u64, Vec<RemoteInput>),
+    RemoteClipboardSync(u64, bool),
+    RemoteFitToWindow(u64, bool),
+    /// The canvas area size (width, height in pixels) of a tab.
+    RemoteViewport(u64, u16, u16),
+    /// The local clipboard text read for a tab (`None` when unreadable).
+    RemoteClipboardLocal(u64, Option<String>),
+    RemoteTick,
     CloseLogTab(u64),
     LogsRefresh,
     LogsViewModeChanged(LogViewMode),
@@ -3240,6 +3594,7 @@ pub enum Message {
 
 pub struct GemaApp {
     pub store: Arc<VaultStore>,
+    pub updates: crate::updates::UpdateState,
     pub bridge: SessionBridge,
     pub theme_mode: ThemeMode,
     pub secrets_available: bool,
@@ -3307,6 +3662,8 @@ pub struct GemaApp {
     pub snippet_search: String,
     pub snippet_tag_filter: Option<String>,
     pub pf_search: String,
+    pub remote_desktops: Vec<RemoteDesktop>,
+    pub remote_search: String,
     pub pf_sort: PfSortPref,
     pub pf_new_menu_open: bool,
     pub pf_sort_menu_open: bool,
@@ -3338,6 +3695,7 @@ pub struct GemaApp {
     pub detached_windows: Vec<DetachedTerminalWindow>,
     pub renaming_tab: Option<(u64, String)>,
     pub tab_drag: Option<TabDragState>,
+    suppress_next_tab_activate: bool,
     pub browser_profiles: Vec<BrowserProfile>,
     pub browser_profile_search: String,
     pub hovered_browser_profile_id: Option<String>,
@@ -3345,6 +3703,7 @@ pub struct GemaApp {
     pub toasts: Vec<Toast>,
     pub sessions: Vec<SessionTab>,
     pub open_log_tabs: Vec<OpenLogTab>,
+    pub remote_tabs: Vec<RemoteTab>,
     next_toast_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -3396,7 +3755,11 @@ impl GemaApp {
                 let (mut app, init_task) = Self::new_with_store(Arc::new(store));
                 let win_task = app.open_main_window();
                 let hermes_task = app.spawn_hermes_refresh();
-                (app, Task::batch([win_task, init_task, hermes_task]))
+                let update_task = Task::done(Message::Update(crate::updates::UpdateMsg::AutoCheck));
+                (
+                    app,
+                    Task::batch([win_task, init_task, hermes_task, update_task]),
+                )
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to open Vault DB; falling back to ephemeral vault");
@@ -3437,6 +3800,7 @@ impl GemaApp {
 
         let mut app = Self {
             store,
+            updates: crate::updates::UpdateState::new(),
             bridge: SessionBridge::new(),
             theme_mode,
             secrets_available,
@@ -3504,6 +3868,8 @@ impl GemaApp {
             snippet_search: String::new(),
             snippet_tag_filter: None,
             pf_search: String::new(),
+            remote_desktops: Vec::new(),
+            remote_search: String::new(),
             pf_sort: PfSortPref::Az,
             pf_new_menu_open: false,
             pf_sort_menu_open: false,
@@ -3535,6 +3901,7 @@ impl GemaApp {
             detached_windows: Vec::new(),
             renaming_tab: None,
             tab_drag: None,
+            suppress_next_tab_activate: false,
             browser_profiles: Vec::new(),
             browser_profile_search: String::new(),
             hovered_browser_profile_id: None,
@@ -3542,6 +3909,7 @@ impl GemaApp {
             toasts: Vec::new(),
             sessions: Vec::new(),
             open_log_tabs: Vec::new(),
+            remote_tabs: Vec::new(),
             next_toast_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -3600,6 +3968,12 @@ impl GemaApp {
                 .find(|t| t.id == tab_id)
                 .map(|t| format!("Gema Terminal — Log: {}", t.title))
                 .unwrap_or_else(|| "Gema Terminal — Session Log".to_string()),
+            ActiveTab::Remote(tab_id) => self
+                .remote_tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| format!("Gema Terminal — {}", t.title))
+                .unwrap_or_else(|| "Gema Terminal — Remote Desktop".to_string()),
         }
     }
 
@@ -3694,6 +4068,7 @@ impl GemaApp {
                     || is_sftp_hidden_shortcut
                     || is_command_palette_shortcut(&key, modifiers, is_macos)
                     || is_broadcast_shortcut(&key, modifiers, is_macos)
+                    || match_terminal_shortcut(&key, modifiers, is_macos).is_some()
                 {
                     Some(Message::WindowKeyPressed(win_id, key, modifiers))
                 } else if handled_nav {
@@ -3723,7 +4098,13 @@ impl GemaApp {
         });
         let mut subs = vec![
             self.bridge.subscription().map(Message::Bridge),
+            if self.remote_tabs.iter().any(RemoteTab::needs_tick) {
+                iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::RemoteTick)
+            } else {
+                Subscription::none()
+            },
             window::close_events().map(Message::WindowClosed),
+            crate::updates::subscription(self),
             keys,
             ui_events,
         ];
@@ -3740,6 +4121,12 @@ impl GemaApp {
                 }
                 _ => None,
             }));
+        }
+        if self.tab_drag.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(50))
+                    .map(|_| Message::TabDragSpringLoadTick),
+            );
         }
         if self.settings.cursor_blink
             && (matches!(self.active_tab, ActiveTab::Session(_))
@@ -3792,6 +4179,9 @@ impl GemaApp {
         }
         if let Ok(snippets) = self.store.list_snippets() {
             self.snippets = snippets;
+        }
+        if let Ok(remote_desktops) = self.store.list_remote_desktops() {
+            self.remote_desktops = remote_desktops;
         }
         if let Ok(port_forwards) = self.store.list_port_forwards() {
             let valid_ids: HashSet<&str> = port_forwards.iter().map(|p| p.id.as_str()).collect();
@@ -3949,15 +4339,10 @@ impl GemaApp {
                     }
                 }
             }
+            Message::Update(message) => return crate::updates::handle(self, message),
             Message::WindowClosed(closed_id) => {
                 if self.main_window_id == Some(closed_id) {
-                    self.close_all_browser_sessions();
-                    let detached_ids: Vec<window::Id> =
-                        self.detached_windows.iter().map(|w| w.window_id).collect();
-                    let mut tasks: Vec<Task<Message>> =
-                        detached_ids.into_iter().map(window::close).collect();
-                    tasks.push(iced::exit());
-                    return Task::batch(tasks);
+                    return self.quit();
                 }
                 if self
                     .detached_windows
@@ -4014,12 +4399,13 @@ impl GemaApp {
                     }
                     return Task::none();
                 }
-                return self.handle_global_key(key, modifiers);
+                return self.handle_global_key(win_id, key, modifiers);
             }
             Message::GlobalMouseUp => {
                 self.ai_panel_resizing = false;
                 if let Some(drag) = self.tab_drag.take() {
                     if drag.active {
+                        self.suppress_next_tab_activate = true;
                         if let Some((target_tab_id, target_pane, zone)) = drag.hovered_pane {
                             if target_tab_id != drag.source_tab_id {
                                 return self.merge_session_tab_into_split(
@@ -4029,20 +4415,50 @@ impl GemaApp {
                                     zone,
                                 );
                             }
-                        } else if let Some(target_id) = drag.hovered_tab_id {
+                        } else if let Some((target_id, drop_kind)) = drag.hovered_tab {
                             if target_id != drag.source_tab_id {
-                                let target_win = self
-                                    .sessions
-                                    .iter()
-                                    .find(|t| t.id == target_id)
-                                    .and_then(|t| t.owner_window);
-                                if target_win == drag.source_window {
-                                    self.reorder_session_tab(drag.source_tab_id, target_id);
-                                } else {
-                                    return self.move_session_tab_to_window(
-                                        drag.source_tab_id,
-                                        target_win,
-                                    );
+                                match drop_kind {
+                                    TabDropKind::MergeSplit => {
+                                        if let Some(target_pane) = self
+                                            .sessions
+                                            .iter()
+                                            .find(|t| t.id == target_id)
+                                            .map(|t| t.focused_pane)
+                                        {
+                                            return self.merge_session_tab_into_split(
+                                                drag.source_tab_id,
+                                                target_id,
+                                                target_pane,
+                                                SplitDropZone::Right,
+                                            );
+                                        }
+                                    }
+                                    TabDropKind::ReorderBefore | TabDropKind::ReorderAfter => {
+                                        let after = drop_kind == TabDropKind::ReorderAfter;
+                                        let target_win = self
+                                            .sessions
+                                            .iter()
+                                            .find(|t| t.id == target_id)
+                                            .and_then(|t| t.owner_window);
+                                        if target_win == drag.source_window {
+                                            self.reorder_session_tab_relative(
+                                                drag.source_tab_id,
+                                                target_id,
+                                                after,
+                                            );
+                                        } else {
+                                            let task = self.move_session_tab_to_window(
+                                                drag.source_tab_id,
+                                                target_win,
+                                            );
+                                            self.reorder_session_tab_relative(
+                                                drag.source_tab_id,
+                                                target_id,
+                                                after,
+                                            );
+                                            return task;
+                                        }
+                                    }
                                 }
                             }
                         } else if drag.cursor_outside_window {
@@ -4347,6 +4763,10 @@ impl GemaApp {
                 self.drawer_more_menu_open = false;
                 self.remove_confirm_modal = Some(RemoveConfirmModal::PortForward(id));
             }
+            Message::PromptRemoveRemoteDesktop(id) => {
+                self.drawer_more_menu_open = false;
+                self.remove_confirm_modal = Some(RemoveConfirmModal::RemoteDesktop(id));
+            }
             Message::CancelRemoveConfirmModal => {
                 self.remove_confirm_modal = None;
             }
@@ -4370,6 +4790,9 @@ impl GemaApp {
                         }
                         RemoveConfirmModal::PortForward(id) => {
                             self.handle_port_forward_message(Message::DeletePortForward(id));
+                        }
+                        RemoveConfirmModal::RemoteDesktop(id) => {
+                            self.handle_remote_desktop_message(Message::DeleteRemoteDesktop(id));
                         }
                     }
                 }
@@ -4577,6 +5000,10 @@ impl GemaApp {
             Message::CancelDrawerDelete => self.drawer_confirm_delete = false,
 
             Message::ActivateTabInWindow(win_opt, tab_id) => {
+                if self.suppress_next_tab_activate {
+                    self.suppress_next_tab_activate = false;
+                    return Task::none();
+                }
                 if let Some(win_id) = win_opt {
                     if let Some(dw) = self
                         .detached_windows
@@ -4636,6 +5063,7 @@ impl GemaApp {
             Message::TabDragStart { tab_id, window_id } => {
                 let target_win = window_id.or(self.main_window_id);
                 let press_pos = last_cursor_pos_for(target_win).unwrap_or(self.cursor_pos);
+                self.suppress_next_tab_activate = false;
                 self.tab_drag = Some(TabDragState {
                     source_tab_id: tab_id,
                     source_window: window_id,
@@ -4643,23 +5071,67 @@ impl GemaApp {
                     current_pos: press_pos,
                     current_window: window_id,
                     active: false,
-                    hovered_tab_id: None,
+                    hovered_tab: None,
+                    hover_started_at: None,
                     hovered_pane: None,
                     cursor_outside_window: false,
                 });
             }
-            Message::TabDragHoverTab(tab_id) => {
+            Message::TabDragHoverTab(tab_id, kind) => {
                 if let Some(drag) = &mut self.tab_drag {
-                    if drag.source_tab_id != tab_id {
-                        drag.hovered_tab_id = Some(tab_id);
+                    if drag.active && drag.source_tab_id != tab_id {
+                        let prev_id = drag.hovered_tab.map(|(id, _)| id);
+                        drag.hovered_tab = Some((tab_id, kind));
                         drag.hovered_pane = None;
+                        if prev_id != Some(tab_id) {
+                            drag.hover_started_at = Some((tab_id, Instant::now()));
+                        }
                     }
                 }
             }
             Message::TabDragLeaveTab(tab_id) => {
                 if let Some(drag) = &mut self.tab_drag {
-                    if drag.hovered_tab_id == Some(tab_id) {
-                        drag.hovered_tab_id = None;
+                    if drag.hovered_tab.is_some_and(|(id, _)| id == tab_id) {
+                        drag.hovered_tab = None;
+                        drag.hover_started_at = None;
+                    }
+                }
+            }
+            Message::TabDragSpringLoadTick => {
+                let spring_target = self.tab_drag.as_mut().and_then(|drag| {
+                    if !drag.active {
+                        return None;
+                    }
+                    let (target_id, started) = drag.hover_started_at?;
+                    if started.elapsed() >= Duration::from_millis(150) {
+                        drag.hover_started_at = None;
+                        Some(target_id)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target_id) = spring_target {
+                    let owner = self
+                        .sessions
+                        .iter()
+                        .find(|t| t.id == target_id)
+                        .map(|t| t.owner_window);
+                    match owner {
+                        Some(Some(win_id)) => {
+                            if let Some(dw) = self
+                                .detached_windows
+                                .iter_mut()
+                                .find(|w| w.window_id == win_id)
+                            {
+                                dw.active_session_id = target_id;
+                            }
+                            self.sync_ai_chat_context();
+                        }
+                        Some(None) => {
+                            self.active_tab = ActiveTab::Session(target_id);
+                            self.sync_ai_chat_context();
+                        }
+                        None => {}
                     }
                 }
             }
@@ -4667,7 +5139,8 @@ impl GemaApp {
                 if let Some(drag) = &mut self.tab_drag {
                     if drag.source_tab_id != tab_id {
                         drag.hovered_pane = Some((tab_id, pane, zone));
-                        drag.hovered_tab_id = None;
+                        drag.hovered_tab = None;
+                        drag.hover_started_at = None;
                     }
                 }
             }
@@ -4685,7 +5158,8 @@ impl GemaApp {
                     let owner = if is_main { None } else { Some(win_id) };
                     if drag.active && drag.current_window == owner {
                         drag.cursor_outside_window = true;
-                        drag.hovered_tab_id = None;
+                        drag.hovered_tab = None;
+                        drag.hover_started_at = None;
                         drag.hovered_pane = None;
                     }
                 }
@@ -4965,6 +5439,25 @@ impl GemaApp {
             | Message::LogsExportPathChanged(_)
             | Message::LogsExportSelected => return self.handle_logs_message(message),
 
+            Message::RemoteDesktopSearchChanged(_)
+            | Message::OpenNewRemoteDesktopDrawer
+            | Message::OpenEditRemoteDesktopDrawer(_)
+            | Message::DuplicateRemoteDesktop(_)
+            | Message::RemoteDraft(_)
+            | Message::SaveRemoteDesktopDraft
+            | Message::SaveAndConnectRemoteDesktopDraft
+            | Message::DeleteRemoteDesktop(_) => self.handle_remote_desktop_message(message),
+
+            Message::OpenRemoteDesktop(_)
+            | Message::CloseRemoteTab(_)
+            | Message::ReconnectRemote(_)
+            | Message::RemoteInput(_, _)
+            | Message::RemoteClipboardSync(_, _)
+            | Message::RemoteFitToWindow(_, _)
+            | Message::RemoteViewport(_, _, _)
+            | Message::RemoteClipboardLocal(_, _)
+            | Message::RemoteTick => return self.handle_remote_message(message),
+
             Message::SplitActiveSession(_)
             | Message::CloseActivePane
             | Message::PaneSplitTarget(_, _, _)
@@ -5081,7 +5574,8 @@ impl GemaApp {
             | Message::SftpCancelModal => return self.handle_sftp_message(message),
 
             Message::GlobalKeyPressed(key, modifiers) => {
-                return self.handle_global_key(key, modifiers);
+                let win_id = self.main_window_id.unwrap_or_else(window::Id::unique);
+                return self.handle_global_key(win_id, key, modifiers);
             }
             Message::ToggleBroadcast => self.toggle_broadcast(),
             Message::SetBroadcastEnabled(enabled) => self.set_broadcast_enabled(enabled),
@@ -5343,6 +5837,192 @@ impl GemaApp {
         Task::none()
     }
 
+    /// Resolves a saved remote desktop, builds the optional SSH tunnel plan and
+    /// starts the connection, whose events are reported under `tab_id`. Returns
+    /// the input sender and the saved entry, or `None` after showing why it
+    /// could not start.
+    fn launch_remote(
+        &mut self,
+        tab_id: u64,
+        remote_id: &str,
+        viewport: (u16, u16),
+    ) -> Option<(
+        tokio::sync::mpsc::UnboundedSender<RemoteInput>,
+        RemoteDesktop,
+    )> {
+        let desktop = match self.store.get_remote_desktop(remote_id) {
+            Ok(Some(desktop)) => desktop,
+            Ok(None) => {
+                self.set_toast(ToastTone::Danger, "This remote desktop no longer exists");
+                return None;
+            }
+            Err(err) => {
+                self.set_toast(ToastTone::Danger, err.to_string());
+                return None;
+            }
+        };
+        let username = desktop
+            .username
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_default();
+        if desktop.protocol == RemoteProtocol::Rdp && username.is_empty() {
+            self.set_toast(
+                ToastTone::Warning,
+                "Set a username for this RDP connection first",
+            );
+            return None;
+        }
+        let password = match self.store.get_remote_desktop_password(remote_id) {
+            Ok(password) => password,
+            // Never fall back to plaintext: continue without the saved password
+            // and ask for it at connect time instead.
+            Err(GemaError::SecretsUnavailable(_)) => {
+                self.set_toast(
+                    ToastTone::Warning,
+                    "OS keychain is unavailable; the saved password was not loaded. \
+                     You will be asked for it.",
+                );
+                None
+            }
+            Err(err) => {
+                self.set_toast(ToastTone::Danger, err.to_string());
+                return None;
+            }
+        };
+        let tunnel = match desktop.via_host_id.as_deref() {
+            None => None,
+            // A missing SSH host must stop the connection, never send it direct.
+            Some(via) if !matches!(self.store.get_host(via), Ok(Some(_))) => {
+                self.set_toast(
+                    ToastTone::Danger,
+                    "The SSH host this connection tunnels through no longer exists. \
+                     Edit the connection and choose another one.",
+                );
+                return None;
+            }
+            Some(via) => match self.build_saved_host_ssh_plan(via, TermSize::default()) {
+                Ok((jumps, target, key_id)) => Some(VncTunnelPlan {
+                    jumps,
+                    target,
+                    host_id: via.to_string(),
+                    key_id,
+                }),
+                Err(err) => {
+                    self.set_toast(ToastTone::Danger, err.to_string());
+                    return None;
+                }
+            },
+        };
+        let tunneled = tunnel.is_some();
+        let (host, port) = (desktop.address.clone(), desktop.effective_port());
+        let store = Arc::clone(&self.store);
+        let remote_id = remote_id.to_string();
+        let input_tx = match desktop.protocol {
+            RemoteProtocol::Vnc => {
+                let config = VncConfig {
+                    host,
+                    port,
+                    password,
+                };
+                self.bridge
+                    .start_vnc(tab_id, store, remote_id, config, tunnel)
+            }
+            RemoteProtocol::Rdp => {
+                let (width, height) = if viewport.0 > 0 && viewport.1 > 0 {
+                    (viewport.0.clamp(200, 8192), viewport.1.clamp(200, 8192))
+                } else {
+                    (1280, 720)
+                };
+                let launch = RdpLaunch {
+                    host,
+                    port,
+                    username,
+                    domain: desktop.domain.clone(),
+                    nla: desktop.nla,
+                    password,
+                    width,
+                    height,
+                };
+                self.bridge
+                    .start_rdp(tab_id, store, remote_id, launch, tunnel)
+            }
+        };
+        if desktop.protocol == RemoteProtocol::Vnc
+            && !tunneled
+            && !is_loopback_host(&desktop.address)
+        {
+            self.set_toast(
+                ToastTone::Warning,
+                "VNC is not encrypted. Connect through an SSH host outside trusted networks.",
+            );
+        }
+        Some((input_tx, desktop))
+    }
+
+    /// Opens a tab for a saved remote desktop and starts connecting.
+    fn open_remote_desktop(&mut self, remote_id: &str) {
+        let id = self.next_tab_id;
+        let Some((input_tx, desktop)) = self.launch_remote(id, remote_id, (0, 0)) else {
+            return;
+        };
+        self.next_tab_id += 1;
+        self.remote_tabs.push(RemoteTab {
+            id,
+            protocol: desktop.protocol,
+            remote_id: remote_id.to_string(),
+            title: desktop.label,
+            status: RemoteStatus::Connecting,
+            framebuffer: gema_remote::Framebuffer::new(),
+            image: crate::remote::TiledImage::default(),
+            dirty: false,
+            input_tx,
+            clipboard_sync: false,
+            last_clipboard: None,
+            held_input: None,
+            fit_to_window: false,
+            viewport: (0, 0),
+            last_fit_request: None,
+            pending_fit: None,
+            pointer: None,
+            last_upload: None,
+        });
+        self.terminal_keyboard_focused = false;
+        self.active_tab = ActiveTab::Remote(id);
+    }
+
+    /// Restarts a dropped or failed session in the same tab. Does nothing while
+    /// the connection is still live or still being established. Replacing the
+    /// input sender drops the old one, which ends the old session task.
+    fn reconnect_remote(&mut self, tab_id: u64) {
+        let Some(tab) = self.remote_tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if !tab.status.can_reconnect() {
+            return;
+        }
+        let (remote_id, viewport) = (tab.remote_id.clone(), tab.viewport);
+        let Some((input_tx, desktop)) = self.launch_remote(tab_id, &remote_id, viewport) else {
+            return;
+        };
+        if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.protocol = desktop.protocol;
+            tab.title = desktop.label;
+            tab.status = RemoteStatus::Connecting;
+            tab.framebuffer = gema_remote::Framebuffer::new();
+            tab.image = crate::remote::TiledImage::default();
+            tab.dirty = false;
+            tab.pointer = None;
+            tab.input_tx = input_tx;
+            tab.held_input = None;
+            // The server starts over at its own size; apply the window again.
+            tab.last_fit_request = None;
+            tab.pending_fit = None;
+        }
+        self.terminal_keyboard_focused = false;
+        self.active_tab = ActiveTab::Remote(tab_id);
+    }
+
     pub fn set_toast(&mut self, tone: ToastTone, text: impl Into<String>) {
         let now = Instant::now();
         let text = text.into();
@@ -5374,7 +6054,17 @@ impl GemaApp {
             .retain(|t| now.saturating_duration_since(t.created_at) < t.duration);
     }
 
-    fn apply_settings_update(&mut self, mutate: impl FnOnce(&mut Settings)) {
+    /// Ends every session and leaves the app.
+    pub(crate) fn quit(&mut self) -> Task<Message> {
+        self.close_all_browser_sessions();
+        let detached_ids: Vec<window::Id> =
+            self.detached_windows.iter().map(|w| w.window_id).collect();
+        let mut tasks: Vec<Task<Message>> = detached_ids.into_iter().map(window::close).collect();
+        tasks.push(iced::exit());
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn apply_settings_update(&mut self, mutate: impl FnOnce(&mut Settings)) {
         let mut next = self.settings.clone();
         mutate(&mut next);
         match self.store.save_settings(&next) {
@@ -7278,6 +7968,7 @@ impl GemaApp {
             .map(|t| ActiveTab::Session(t.id))
             .collect();
         tabs.extend(self.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
+        tabs.extend(self.remote_tabs.iter().map(|t| ActiveTab::Remote(t.id)));
         tabs.extend(self.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
         tabs
     }
@@ -7286,6 +7977,7 @@ impl GemaApp {
         match tab {
             ActiveTab::Session(id) => self.close_session_tab(id),
             ActiveTab::Log(id) => self.update(Message::CloseLogTab(id)),
+            ActiveTab::Remote(id) => self.update(Message::CloseRemoteTab(id)),
             ActiveTab::Browser(id) => self.handle_browser_message(Message::BrowserCloseTab(id)),
             ActiveTab::Vaults | ActiveTab::Sftp | ActiveTab::Settings => Task::none(),
         }
@@ -7341,6 +8033,92 @@ impl GemaApp {
         let tab = self.sessions.remove(src_idx);
         let insert_idx = dst_idx.min(self.sessions.len());
         self.sessions.insert(insert_idx, tab);
+    }
+
+    pub fn reorder_session_tab_relative(&mut self, source_id: u64, target_id: u64, after: bool) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(src_idx) = self.sessions.iter().position(|t| t.id == source_id) else {
+            return;
+        };
+        let Some(dst_idx) = self.sessions.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        if self.sessions[src_idx].owner_window != self.sessions[dst_idx].owner_window {
+            return;
+        }
+        let tab = self.sessions.remove(src_idx);
+        let Some(new_dst_idx) = self.sessions.iter().position(|t| t.id == target_id) else {
+            self.sessions.push(tab);
+            return;
+        };
+        let insert_idx = if after { new_dst_idx + 1 } else { new_dst_idx };
+        self.sessions
+            .insert(insert_idx.min(self.sessions.len()), tab);
+    }
+
+    fn active_session_for_window(&self, win_id: window::Id) -> Option<u64> {
+        if let Some(dw) = self.detached_windows.iter().find(|w| w.window_id == win_id) {
+            return Some(dw.active_session_id);
+        }
+        if self.main_window_id.is_none() || self.main_window_id == Some(win_id) {
+            return match self.active_tab {
+                ActiveTab::Session(id) => Some(id),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn close_pane_in_tab(&mut self, tab_id: u64, closing: pane_grid::Pane) -> Task<Message> {
+        let mut remove_tab = false;
+        let mut finalized_any = false;
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
+            if tab.panes.len() <= 1 {
+                remove_tab = true;
+            } else {
+                if let Some(pane) = tab.panes.get_mut(closing) {
+                    if let Ok(mut mgr) = self.autopilot.lock() {
+                        mgr.disable(pane.id);
+                    }
+                    if let Some(share) = self.active_shares.remove(&pane.id) {
+                        let _ = share.out_tx.send(ShareHostOutbound::Stop);
+                        if let Ok(Some(tok)) = self.store.get_sync_token() {
+                            let srv = share.server_url;
+                            let sid = share.share_id;
+                            tokio::spawn(async move {
+                                let _ = stop_terminal_share(&srv, tok.as_str(), &sid).await;
+                            });
+                        }
+                    }
+                    if let Some(tx) = &pane.cmd_tx {
+                        let _ = tx.send(SessionCommand::Close);
+                    }
+                    if let Some(mut logger) = pane.logger.take() {
+                        let _ = logger.finish(&self.store);
+                        finalized_any = true;
+                    }
+                }
+                if let Some((_, sibling)) = tab.panes.close(closing) {
+                    if tab.focused_pane == closing {
+                        tab.focused_pane = sibling;
+                    }
+                    tab.sync_title();
+                }
+            }
+        }
+        if remove_tab {
+            return self.close_session_tab(tab_id);
+        }
+        if finalized_any {
+            if let Ok(profiles) = self.store.list_browser_profiles() {
+                self.browser_profiles = profiles;
+            }
+            self.refresh_session_logs();
+        }
+        self.sync_ai_chat_context();
+        Task::none()
     }
 
     pub fn merge_session_tab_into_split(
@@ -7723,49 +8501,13 @@ impl GemaApp {
             }
             Message::CloseActivePane => {
                 if let ActiveTab::Session(tab_id) = self.active_tab {
-                    let mut remove_tab = false;
-                    let mut finalized_any = false;
-                    if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
-                        let closing = tab.focused_pane;
-                        if tab.panes.len() <= 1 {
-                            remove_tab = true;
-                        } else {
-                            if let Some(pane) = tab.panes.get_mut(closing) {
-                                if let Ok(mut mgr) = self.autopilot.lock() {
-                                    mgr.disable(pane.id);
-                                }
-                                if let Some(share) = self.active_shares.remove(&pane.id) {
-                                    let _ = share.out_tx.send(ShareHostOutbound::Stop);
-                                    if let Ok(Some(tok)) = self.store.get_sync_token() {
-                                        let srv = share.server_url;
-                                        let sid = share.share_id;
-                                        tokio::spawn(async move {
-                                            let _ =
-                                                stop_terminal_share(&srv, tok.as_str(), &sid).await;
-                                        });
-                                    }
-                                }
-                                if let Some(tx) = &pane.cmd_tx {
-                                    let _ = tx.send(SessionCommand::Close);
-                                }
-                                if let Some(mut logger) = pane.logger.take() {
-                                    let _ = logger.finish(&self.store);
-                                    finalized_any = true;
-                                }
-                            }
-                            if let Some((_, sibling)) = tab.panes.close(closing) {
-                                tab.focused_pane = sibling;
-                                tab.sync_title();
-                            }
-                        }
-                    }
-                    if remove_tab {
-                        return self.close_session_tab(tab_id);
-                    } else if finalized_any {
-                        if let Ok(profiles) = self.store.list_browser_profiles() {
-                            self.browser_profiles = profiles;
-                        }
-                        self.refresh_session_logs();
+                    if let Some(closing) = self
+                        .sessions
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.focused_pane)
+                    {
+                        return self.close_pane_in_tab(tab_id, closing);
                     }
                 }
             }
@@ -7773,15 +8515,10 @@ impl GemaApp {
                 if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
                     tab.focused_pane = pane;
                 }
-                self.active_tab = ActiveTab::Session(tab_id);
-                return self.handle_terminal_message(Message::SplitActiveSession(axis));
+                self.split_tab_with_target(tab_id, pane, axis, None);
             }
             Message::PaneCloseTarget(tab_id, pane) => {
-                if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
-                    tab.focused_pane = pane;
-                }
-                self.active_tab = ActiveTab::Session(tab_id);
-                return self.handle_terminal_message(Message::CloseActivePane);
+                return self.close_pane_in_tab(tab_id, pane);
             }
             Message::SelectTerminalDrawerTab(drawer_tab) => {
                 self.terminal_drawer_open = true;
@@ -8171,9 +8908,12 @@ impl GemaApp {
         };
 
         let pane_size = new_pane.last_size;
+        let mut did_split = false;
         if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
             if let Some((created, _)) = tab.panes.split(axis, base_pane, new_pane) {
                 tab.focused_pane = created;
+                tab.sync_title();
+                did_split = true;
                 match launch {
                     SplitLaunch::Ssh(jumps, config, host_id, key_id) => {
                         self.bridge.spawn_ssh(
@@ -8205,6 +8945,9 @@ impl GemaApp {
                     }
                 }
             }
+        }
+        if did_split {
+            self.sync_ai_chat_context();
         }
     }
 
@@ -8589,6 +9332,7 @@ impl GemaApp {
             }
             TerminalMessage::ContextMenu(pane) => {
                 tab.focused_pane = pane;
+                let owner_win = tab.owner_window;
                 let items = vec![
                     ContextMenuItem {
                         label: "Copy".into(),
@@ -8642,7 +9386,7 @@ impl GemaApp {
                         action: Box::new(Message::PaneSplitTarget(tab_id, pane, Axis::Horizontal)),
                     },
                 ];
-                return self.update(Message::OpenContextMenu(items));
+                return self.update(Message::OpenContextMenuFor(owner_win, items));
             }
             TerminalMessage::Resize(pane, new_size) => {
                 if let Some(session) = tab.panes.get_mut(pane) {
@@ -8765,14 +9509,21 @@ impl GemaApp {
                 pane_id,
                 title,
             } => {
+                let mut updated = false;
                 if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
-                    let mut should_update_tab = false;
                     if let Some(gp) = find_pane_id_mut(&mut tab.panes, pane_id) {
                         gp.title = title.clone();
-                        should_update_tab = true;
+                        tab.sync_title();
+                        updated = true;
                     }
-                    if should_update_tab {
-                        tab.title = title;
+                }
+                if !updated {
+                    for tab in &mut self.sessions {
+                        if let Some(gp) = find_pane_id_mut(&mut tab.panes, pane_id) {
+                            gp.title = title;
+                            tab.sync_title();
+                            break;
+                        }
                     }
                 }
             }
@@ -9119,6 +9870,27 @@ impl GemaApp {
                     );
                 }
             }
+            BridgeEvent::Remote { tab_id, event } => {
+                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let RemoteEvent::Clipboard(text) = &event {
+                        return match tab.accept_remote_clipboard(text) {
+                            Some(clean) => clipboard::write(clean),
+                            None => Task::none(),
+                        };
+                    }
+                    tab.apply_event(event);
+                }
+            }
+            BridgeEvent::RemotePixels { tab_id, events } => {
+                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) {
+                    for event in events {
+                        tab.apply_event(event);
+                    }
+                    // Shown with this very redraw when the last upload is old
+                    // enough; otherwise the tick picks it up.
+                    tab.refresh_image_at(Instant::now());
+                }
+            }
             BridgeEvent::Browser { tab_id, event } => match event {
                 BrowserEvent::Ready { engine } => {
                     if let Some(tab) = self.browser.tab_mut(tab_id) {
@@ -9429,18 +10201,35 @@ impl GemaApp {
             text.push('\n');
         }
         let mut sent = false;
-        let mut tab_title = String::new();
+        let mut target_tab_info: Option<(u64, String, Option<window::Id>)> = None;
         if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
-            tab_title = tab.title.clone();
             if let Some(pane) = find_pane_id_mut(&mut tab.panes, pane_id) {
+                target_tab_info = Some((tab.id, tab.title.clone(), tab.owner_window));
                 if let Some(tx) = &pane.cmd_tx {
-                    sent = tx.send(SessionCommand::Write(text.into_bytes())).is_ok();
+                    sent = tx
+                        .send(SessionCommand::Write(text.clone().into_bytes()))
+                        .is_ok();
+                }
+            }
+        }
+        if target_tab_info.is_none() {
+            for tab in &mut self.sessions {
+                if let Some(pane) = find_pane_id_mut(&mut tab.panes, pane_id) {
+                    target_tab_info = Some((tab.id, tab.title.clone(), tab.owner_window));
+                    if let Some(tx) = &pane.cmd_tx {
+                        sent = tx.send(SessionCommand::Write(text.into_bytes())).is_ok();
+                    }
+                    break;
                 }
             }
         }
         if sent {
-            self.active_tab = ActiveTab::Session(tab_id);
-            self.set_toast(ToastTone::Success, format!("Ran '{label}' in {tab_title}"));
+            if let Some((actual_tab_id, tab_title, owner_win)) = target_tab_info {
+                if owner_win.is_none() {
+                    self.active_tab = ActiveTab::Session(actual_tab_id);
+                }
+                self.set_toast(ToastTone::Success, format!("Ran '{label}' in {tab_title}"));
+            }
         } else {
             self.set_toast(
                 ToastTone::Warning,
@@ -9741,6 +10530,165 @@ impl GemaApp {
         tags
     }
 
+    fn handle_remote_desktop_message(&mut self, message: Message) {
+        match message {
+            Message::RemoteDesktopSearchChanged(q) => self.remote_search = q,
+            Message::OpenNewRemoteDesktopDrawer => {
+                self.drawer = Some(DrawerState::RemoteDesktop(Box::new(
+                    RemoteDesktopDraft::empty(),
+                )));
+            }
+            Message::OpenEditRemoteDesktopDrawer(id) => {
+                if let Some(desktop) = self.remote_desktops.iter().find(|d| d.id == id) {
+                    self.drawer = Some(DrawerState::RemoteDesktop(Box::new(
+                        RemoteDesktopDraft::from_remote_desktop(desktop),
+                    )));
+                }
+            }
+            Message::DuplicateRemoteDesktop(id) => {
+                let Some(desktop) = self.remote_desktops.iter().find(|d| d.id == id).cloned()
+                else {
+                    return;
+                };
+                let had_password = desktop.has_password;
+                let label = format!("{} (copy)", desktop.label);
+                let input = RemoteDesktopInput {
+                    id: None,
+                    label,
+                    ..RemoteDesktopInput::keep_from(desktop)
+                };
+                match self.store.save_remote_desktop(input) {
+                    Ok(saved) => {
+                        self.refresh_vault();
+                        let note = if had_password {
+                            " (the password was not copied)"
+                        } else {
+                            ""
+                        };
+                        self.set_toast(
+                            ToastTone::Success,
+                            format!("Duplicated '{}'{note}", saved.label),
+                        );
+                    }
+                    Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
+                }
+            }
+            Message::RemoteDraft(change) => {
+                if let Some(DrawerState::RemoteDesktop(d)) = &mut self.drawer {
+                    match change {
+                        RemoteDraftChange::Label(v) => d.label = v,
+                        RemoteDraftChange::Protocol(v) => d.protocol = v,
+                        RemoteDraftChange::Address(v) => d.address = v,
+                        RemoteDraftChange::Port(v) => d.port = v,
+                        RemoteDraftChange::Username(v) => d.username = v,
+                        RemoteDraftChange::Domain(v) => d.domain = v,
+                        RemoteDraftChange::Nla(v) => d.nla = v,
+                        RemoteDraftChange::ViaHost(v) => d.via_host_id = v,
+                        RemoteDraftChange::Password(v) => {
+                            d.password = v;
+                            d.clear_password = false;
+                        }
+                        RemoteDraftChange::ToggleShowPassword => {
+                            d.show_password = !d.show_password;
+                        }
+                        RemoteDraftChange::ClearPassword(v) => {
+                            d.clear_password = v;
+                            if v {
+                                d.password.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            Message::SaveRemoteDesktopDraft => {
+                self.save_remote_desktop_draft();
+            }
+            Message::SaveAndConnectRemoteDesktopDraft => {
+                if let Some(id) = self.save_remote_desktop_draft() {
+                    self.open_remote_desktop(&id);
+                }
+            }
+            Message::DeleteRemoteDesktop(id) => match self.store.delete_remote_desktop(&id) {
+                Ok(()) => {
+                    self.drawer = None;
+                    self.refresh_vault();
+                    self.set_toast(ToastTone::Success, "Remote desktop removed");
+                }
+                Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
+            },
+            _ => {}
+        }
+    }
+
+    /// Saves the open Remote Desktop drawer and returns the entry's id. On a
+    /// problem the drawer stays open and shows it.
+    fn save_remote_desktop_draft(&mut self) -> Option<String> {
+        let Some(DrawerState::RemoteDesktop(draft)) = &self.drawer else {
+            return None;
+        };
+        let is_rdp = draft.protocol == RemoteProtocol::Rdp;
+        let result = parse_optional_port(&draft.port).and_then(|port| {
+            // Through an SSH host the desktop usually runs on that same machine.
+            let address = match non_empty(&draft.address) {
+                Some(address) => address,
+                None if draft.via_host_id.is_some() => "127.0.0.1".to_string(),
+                None => return Err("Address is required".to_string()),
+            };
+            if is_rdp && draft.username.trim().is_empty() {
+                return Err("Username is required for RDP".to_string());
+            }
+            self.store
+                .save_remote_desktop(RemoteDesktopInput {
+                    id: draft.editing_id.clone(),
+                    label: draft.label.clone(),
+                    protocol: draft.protocol,
+                    address,
+                    port,
+                    username: non_empty(&draft.username).filter(|_| is_rdp),
+                    domain: non_empty(&draft.domain).filter(|_| is_rdp),
+                    nla: draft.nla,
+                    via_host_id: draft.via_host_id.clone(),
+                    password: resolve_secret_update(
+                        draft.clear_password,
+                        &draft.password,
+                        draft.editing_id.is_some(),
+                    ),
+                })
+                .map_err(|err| err.to_string())
+        });
+        match result {
+            Ok(saved) => {
+                self.drawer = None;
+                self.refresh_vault();
+                self.set_toast(ToastTone::Success, format!("Saved '{}'", saved.label));
+                Some(saved.id)
+            }
+            Err(msg) => {
+                if let Some(DrawerState::RemoteDesktop(draft)) = &mut self.drawer {
+                    draft.error = Some(msg);
+                }
+                None
+            }
+        }
+    }
+
+    /// Saved remote desktops matching the search box.
+    pub fn visible_remote_desktops(&self) -> Vec<&RemoteDesktop> {
+        let q = self.remote_search.trim().to_lowercase();
+        self.remote_desktops
+            .iter()
+            .filter(|d| {
+                q.is_empty()
+                    || d.label.to_lowercase().contains(&q)
+                    || d.address.to_lowercase().contains(&q)
+                    || d.protocol.label().to_lowercase().contains(&q)
+                    || d.username
+                        .as_deref()
+                        .is_some_and(|u| u.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
     pub fn visible_port_forwards(&self) -> Vec<&PortForward> {
         let q = self.pf_search.trim().to_ascii_lowercase();
         let mut out: Vec<&PortForward> = self
@@ -9794,6 +10742,13 @@ impl GemaApp {
         if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
             if let Some(pane) = find_pane_id_mut(&mut tab.panes, pane_id) {
                 update(pane);
+                return;
+            }
+        }
+        for tab in &mut self.sessions {
+            if let Some(pane) = find_pane_id_mut(&mut tab.panes, pane_id) {
+                update(pane);
+                return;
             }
         }
     }
@@ -9815,7 +10770,10 @@ impl GemaApp {
                     .filter(|s| !s.is_empty());
                 PromptReply::Username(name)
             }
-            PromptKind::Password { .. } | PromptKind::Passphrase { .. } => {
+            PromptKind::Password { .. }
+            | PromptKind::Passphrase { .. }
+            | PromptKind::VncPassword { .. }
+            | PromptKind::RdpPassword { .. } => {
                 let value = modal.inputs.first().cloned().unwrap_or_default();
                 PromptReply::Secret(Some(SecretPromptAnswer {
                     value: Zeroizing::new(value),
@@ -11059,6 +12017,119 @@ impl GemaApp {
         })
     }
 
+    fn handle_remote_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenRemoteDesktop(remote_id) => {
+                self.open_remote_desktop(&remote_id);
+            }
+            Message::CloseRemoteTab(tab_id) => {
+                self.remote_tabs.retain(|t| t.id != tab_id);
+                if self.active_tab == ActiveTab::Remote(tab_id) {
+                    self.active_tab = self
+                        .remote_tabs
+                        .last()
+                        .map(|t| ActiveTab::Remote(t.id))
+                        .unwrap_or(ActiveTab::Vaults);
+                }
+            }
+            Message::ReconnectRemote(tab_id) => self.reconnect_remote(tab_id),
+            Message::RemoteInput(tab_id, inputs) => {
+                let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return Task::none();
+                };
+                if let Some((_, held)) = &mut tab.held_input {
+                    held.extend(inputs);
+                    return Task::none();
+                }
+                // A Control/Super press starts a copy or paste shortcut: hold
+                // the keys until the local clipboard has been read and sent.
+                let push_clipboard = tab.clipboard_sync
+                    && inputs.iter().any(|i| {
+                        matches!(i, RemoteInput::Key { keysym, down: true }
+                            if crate::remote::is_clipboard_modifier(*keysym))
+                    });
+                if push_clipboard {
+                    tab.held_input = Some((Instant::now(), inputs));
+                    return clipboard::read()
+                        .map(move |text| Message::RemoteClipboardLocal(tab_id, text));
+                }
+                for input in inputs {
+                    let _ = tab.input_tx.send(input);
+                }
+            }
+            Message::RemoteClipboardSync(tab_id, on) => {
+                if let Some(tab) = self
+                    .remote_tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id && t.protocol.supports_clipboard_sync())
+                {
+                    tab.clipboard_sync = on;
+                    tab.last_clipboard = None;
+                }
+            }
+            Message::RemoteClipboardLocal(tab_id, text) => {
+                let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return Task::none();
+                };
+                let Some(text) = text else {
+                    tab.release_held_input();
+                    return Task::none();
+                };
+                let prepared = tab.prepare_local_clipboard(&text);
+                if let Ok(Some(ready)) = &prepared {
+                    let _ = tab.input_tx.send(RemoteInput::Clipboard(ready.clone()));
+                }
+                tab.release_held_input();
+                match prepared {
+                    Ok(_) | Err(crate::remote::ClipboardSkip::Empty) => {}
+                    Err(skip) => {
+                        let why = match skip {
+                            crate::remote::ClipboardSkip::TooLarge => {
+                                "the clipboard is too large to sync"
+                            }
+                            _ => "VNC clipboard sync supports Latin-1 text only",
+                        };
+                        self.set_toast(ToastTone::Warning, format!("Not synced: {why}."));
+                    }
+                }
+            }
+            Message::RemoteFitToWindow(tab_id, on) => {
+                if let Some(tab) = self
+                    .remote_tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id && t.protocol.supports_fit_to_window())
+                {
+                    tab.fit_to_window = on;
+                    tab.last_fit_request = None;
+                    tab.pending_fit = None;
+                }
+            }
+            Message::RemoteViewport(tab_id, width, height) => {
+                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.viewport = (width, height);
+                }
+            }
+            Message::RemoteTick => {
+                let now = Instant::now();
+                for tab in &mut self.remote_tabs {
+                    tab.refresh_image_at(now);
+                    if tab
+                        .held_input
+                        .as_ref()
+                        .is_some_and(|(since, _)| now.duration_since(*since) >= CLIPBOARD_HOLD)
+                    {
+                        tab.release_held_input();
+                    }
+                    if let Some((width, height)) = tab.fit_request(now) {
+                        let _ = tab.input_tx.send(RemoteInput::Resize { width, height });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn handle_logs_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::LogsSearchChanged(q) => {
@@ -11258,6 +12329,7 @@ impl GemaApp {
 
     fn handle_global_key(
         &mut self,
+        win_id: window::Id,
         key: keyboard::Key,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
@@ -11271,6 +12343,38 @@ impl GemaApp {
                 self.command_palette.query.clear();
                 self.command_palette.selected_index = 0;
                 return operation::focus(WidgetId::new(COMMAND_PALETTE_INPUT_ID));
+            }
+        }
+        if self.renaming_tab.is_none()
+            && !self.command_palette.open
+            && self.active_prompt.is_none()
+            && self.autopilot_dialog.is_none()
+            && self.active_snippet_run.is_none()
+            && self.terminal_keyboard_focused
+        {
+            if let Some(shortcut) = match_terminal_shortcut(&key, modifiers, is_macos) {
+                if let Some(tab_id) = self.active_session_for_window(win_id) {
+                    if let Some(focused) = self
+                        .sessions
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.focused_pane)
+                    {
+                        match shortcut {
+                            TerminalShortcut::SplitRight => {
+                                self.split_tab_with_target(tab_id, focused, Axis::Vertical, None);
+                                return Task::none();
+                            }
+                            TerminalShortcut::SplitDown => {
+                                self.split_tab_with_target(tab_id, focused, Axis::Horizontal, None);
+                                return Task::none();
+                            }
+                            TerminalShortcut::ClosePane => {
+                                return self.close_pane_in_tab(tab_id, focused);
+                            }
+                        }
+                    }
+                }
             }
         }
         if matches!(self.active_tab, ActiveTab::Sftp) {
@@ -11789,6 +12893,11 @@ impl GemaApp {
                 VaultSection::Hosts,
                 "Hosts",
                 "Browse saved SSH, Mosh, and Telnet hosts",
+            ),
+            (
+                VaultSection::RemoteDesktop,
+                "Remote Desktop",
+                "Connect to saved VNC and RDP desktops",
             ),
             (
                 VaultSection::Keychain,
@@ -17273,6 +18382,15 @@ fn non_empty(raw: &str) -> Option<String> {
     }
 }
 
+/// True for `localhost` and loopback IP literals (traffic never leaves the machine).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn parse_optional_port(raw: &str) -> Result<Option<u16>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -18542,6 +19660,906 @@ mod tests {
             app.sftp.modal.is_none() && app.sftp_editors.is_empty(),
             "private key must never open in editor"
         );
+    }
+
+    fn remote(change: RemoteDraftChange) -> Message {
+        Message::RemoteDraft(change)
+    }
+
+    /// Saves through the drawer, like a user would.
+    fn save_remote(app: &mut GemaApp, label: &str, changes: Vec<RemoteDraftChange>) -> String {
+        let _ = app.update(Message::OpenNewRemoteDesktopDrawer);
+        let _ = app.update(remote(RemoteDraftChange::Label(label.to_string())));
+        for change in changes {
+            let _ = app.update(remote(change));
+        }
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        app.remote_desktops
+            .iter()
+            .find(|d| d.label == label)
+            .expect("saved remote desktop")
+            .id
+            .clone()
+    }
+
+    fn save_vnc(app: &mut GemaApp, label: &str, address: &str) -> String {
+        save_remote(
+            app,
+            label,
+            vec![RemoteDraftChange::Address(address.to_string())],
+        )
+    }
+
+    fn save_rdp(app: &mut GemaApp, label: &str, address: &str, username: &str) -> String {
+        save_remote(
+            app,
+            label,
+            vec![
+                RemoteDraftChange::Protocol(RemoteProtocol::Rdp),
+                RemoteDraftChange::Address(address.to_string()),
+                RemoteDraftChange::Username(username.to_string()),
+            ],
+        )
+    }
+
+    fn save_ssh_host(app: &mut GemaApp, label: &str, address: &str) -> String {
+        let _ = app.update(Message::OpenNewHostDrawer);
+        let _ = app.update(Message::HostDraftLabel(label.to_string()));
+        let _ = app.update(Message::HostDraftAddress(address.to_string()));
+        let _ = app.update(Message::SaveHostDraft);
+        app.hosts
+            .iter()
+            .find(|h| h.label == label)
+            .expect("saved host")
+            .id
+            .clone()
+    }
+
+    fn remote_draft(app: &GemaApp) -> &RemoteDesktopDraft {
+        match &app.drawer {
+            Some(DrawerState::RemoteDesktop(draft)) => draft,
+            other => panic!("expected the remote desktop drawer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_desktops_have_their_own_section_and_never_mix_with_hosts() {
+        let mut app = test_app();
+        assert!(VaultSection::ALL.contains(&VaultSection::RemoteDesktop));
+
+        save_vnc(&mut app, "desk", "192.168.1.20");
+        save_ssh_host(&mut app, "server", "192.168.1.1");
+
+        assert_eq!(app.remote_desktops.len(), 1);
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.hosts[0].label, "server");
+        assert_eq!(app.remote_desktops[0].label, "desk");
+    }
+
+    #[test]
+    fn remote_desktop_drawer_saves_and_keeps_everything_on_edit() {
+        let mut app = test_app();
+        let id = save_remote(
+            &mut app,
+            "win",
+            vec![
+                RemoteDraftChange::Protocol(RemoteProtocol::Rdp),
+                RemoteDraftChange::Address("10.0.0.5".to_string()),
+                RemoteDraftChange::Port("3390".to_string()),
+                RemoteDraftChange::Username("administrator".to_string()),
+                RemoteDraftChange::Domain("CORP".to_string()),
+                RemoteDraftChange::Nla(false),
+                RemoteDraftChange::Password("hunter2".to_string()),
+            ],
+        );
+
+        // Reopen and change only the label.
+        let _ = app.update(Message::OpenEditRemoteDesktopDrawer(id.clone()));
+        assert!(remote_draft(&app).has_existing_password);
+        assert!(remote_draft(&app).password.is_empty());
+        let _ = app.update(remote(RemoteDraftChange::Label("win-2".to_string())));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+
+        assert_eq!(app.remote_desktops.len(), 1);
+        let saved = &app.remote_desktops[0];
+        assert_eq!((saved.id.as_str(), saved.label.as_str()), (&*id, "win-2"));
+        assert_eq!(saved.protocol, RemoteProtocol::Rdp);
+        assert_eq!(saved.port, Some(3390));
+        assert_eq!(saved.username.as_deref(), Some("administrator"));
+        assert_eq!(saved.domain.as_deref(), Some("CORP"));
+        assert!(!saved.nla);
+        let password = app.store.get_remote_desktop_password(&id).unwrap();
+        assert_eq!(password.as_ref().map(|p| p.as_str()), Some("hunter2"));
+
+        // Removing the saved password.
+        let _ = app.update(Message::OpenEditRemoteDesktopDrawer(id));
+        let _ = app.update(remote(RemoteDraftChange::ClearPassword(true)));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        assert!(!app.remote_desktops[0].has_password);
+    }
+
+    #[test]
+    fn remote_desktop_drawer_stays_open_and_explains_bad_input() {
+        let mut app = test_app();
+        let _ = app.update(Message::OpenNewRemoteDesktopDrawer);
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        assert!(remote_draft(&app)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Address"));
+
+        let _ = app.update(remote(RemoteDraftChange::Address("10.0.0.5".to_string())));
+        let _ = app.update(remote(RemoteDraftChange::Port("99999".to_string())));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        assert!(remote_draft(&app)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Port"));
+
+        // RDP needs a username; VNC has none.
+        let _ = app.update(remote(RemoteDraftChange::Port(String::new())));
+        let _ = app.update(remote(RemoteDraftChange::Protocol(RemoteProtocol::Rdp)));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        assert!(remote_draft(&app)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Username"));
+        assert!(app.remote_desktops.is_empty());
+
+        let _ = app.update(remote(RemoteDraftChange::Protocol(RemoteProtocol::Vnc)));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        assert_eq!(app.remote_desktops.len(), 1);
+        assert!(app.drawer.is_none());
+    }
+
+    #[test]
+    fn remote_desktops_can_be_searched_duplicated_and_removed() {
+        let mut app = test_app();
+        let id = save_remote(
+            &mut app,
+            "desk",
+            vec![
+                RemoteDraftChange::Address("192.168.1.20".to_string()),
+                RemoteDraftChange::Password("pw".to_string()),
+            ],
+        );
+        save_rdp(&mut app, "win", "10.0.0.3", "admin");
+
+        let _ = app.update(Message::RemoteDesktopSearchChanged("rdp".to_string()));
+        let found: Vec<_> = app.visible_remote_desktops();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "win");
+        let _ = app.update(Message::RemoteDesktopSearchChanged(String::new()));
+
+        // A copy never inherits the saved password.
+        let _ = app.update(Message::DuplicateRemoteDesktop(id.clone()));
+        let copy = app
+            .remote_desktops
+            .iter()
+            .find(|d| d.label == "desk (copy)")
+            .expect("copy");
+        assert!(copy.id != id && !copy.has_password);
+        assert_eq!(copy.address, "192.168.1.20");
+
+        // Removal asks first.
+        let _ = app.update(Message::PromptRemoveRemoteDesktop(id.clone()));
+        assert_eq!(app.remote_desktops.len(), 3);
+        let _ = app.update(Message::ConfirmRemoveModalDelete);
+        assert_eq!(app.remote_desktops.len(), 2);
+        assert!(app.remote_desktops.iter().all(|d| d.id != id));
+    }
+
+    #[test]
+    fn typed_remote_desktop_passwords_never_reach_debug_output() {
+        let mut app = test_app();
+        let change = remote(RemoteDraftChange::Password("s3cret-pw".to_string()));
+        assert!(!format!("{change:?}").contains("s3cret-pw"));
+        let _ = app.update(Message::OpenNewRemoteDesktopDrawer);
+        let _ = app.update(change);
+        assert_eq!(remote_draft(&app).password, "s3cret-pw");
+        assert!(!format!("{:?}", app.drawer).contains("s3cret-pw"));
+    }
+
+    #[test]
+    fn opens_an_rdp_tab() {
+        let mut app = test_app();
+        let id = save_rdp(&mut app, "win", "10.0.0.3", "admin");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        assert_eq!(app.remote_tabs.len(), 1);
+        assert_eq!(app.remote_tabs[0].protocol, RemoteProtocol::Rdp);
+        assert_eq!(app.remote_tabs[0].title, "win");
+        assert!(matches!(
+            app.remote_tabs[0].status,
+            RemoteStatus::Connecting
+        ));
+        assert!(matches!(app.active_tab, ActiveTab::Remote(_)));
+    }
+
+    #[test]
+    fn rdp_tab_reconnects_as_rdp_and_has_no_vnc_only_controls() {
+        let mut app = test_app();
+        let id = save_rdp(&mut app, "win", "10.0.0.3", "admin");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = match app.active_tab {
+            ActiveTab::Remote(tab_id) => tab_id,
+            other => panic!("expected remote tab, got {other:?}"),
+        };
+        assert!(!app.remote_tabs[0].protocol.supports_clipboard_sync());
+        assert!(!app.remote_tabs[0].protocol.supports_fit_to_window());
+        assert!(RemoteProtocol::Vnc.supports_clipboard_sync());
+        assert!(RemoteProtocol::Vnc.supports_fit_to_window());
+
+        fail_remote_tab(&mut app, tab_id, "reset by peer");
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+        assert_eq!(app.remote_tabs[0].protocol, RemoteProtocol::Rdp);
+        assert!(matches!(
+            app.remote_tabs[0].status,
+            RemoteStatus::Connecting
+        ));
+    }
+
+    #[test]
+    fn opens_vnc_tab_applies_frames_and_closes() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "192.168.1.20");
+
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = match app.active_tab {
+            ActiveTab::Remote(tab_id) => tab_id,
+            other => panic!("expected remote tab, got {other:?}"),
+        };
+        // Remote host without a tunnel warns that VNC is unencrypted.
+        assert!(app.toasts.iter().any(|t| t.text.contains("not encrypted")));
+        assert!(matches!(
+            app.remote_tabs[0].status,
+            RemoteStatus::Connecting
+        ));
+
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 2,
+                height: 1,
+            },
+        });
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Frame {
+                rect: gema_remote::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+                rgba: vec![9, 8, 7, 0, 6, 5, 4, 0],
+            },
+        });
+        assert!(matches!(app.remote_tabs[0].status, RemoteStatus::Connected));
+        assert!(app.remote_tabs[0].dirty && app.remote_tabs[0].image.is_empty());
+        let _ = app.update(Message::RemoteTick);
+        assert!(!app.remote_tabs[0].dirty && !app.remote_tabs[0].image.is_empty());
+        assert_eq!(&app.remote_tabs[0].framebuffer.rgba()[..4], &[9, 8, 7, 255]);
+
+        // Input is forwarded to the session's channel.
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+        let _ = app.update(Message::RemoteInput(
+            tab_id,
+            vec![RemoteInput::Key {
+                keysym: 0x61,
+                down: true,
+            }],
+        ));
+        assert_eq!(
+            probe_rx.try_recv().ok(),
+            Some(RemoteInput::Key {
+                keysym: 0x61,
+                down: true
+            })
+        );
+
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Disconnected(Some("reset by peer".to_string())),
+        });
+        assert!(
+            matches!(&app.remote_tabs[0].status, RemoteStatus::Failed(e) if e == "reset by peer")
+        );
+
+        let _ = app.update(Message::CloseRemoteTab(tab_id));
+        assert!(app.remote_tabs.is_empty());
+        assert_eq!(app.active_tab, ActiveTab::Vaults);
+    }
+
+    /// Secret store whose availability can be flipped mid-test.
+    struct SwitchableSecrets {
+        inner: InMemorySecretStore,
+        up: std::sync::atomic::AtomicBool,
+    }
+
+    impl gema_storage::SecretStore for SwitchableSecrets {
+        fn set_secret(&self, key: &str, value: &str) -> Result<(), GemaError> {
+            self.check()?;
+            self.inner.set_secret(key, value)
+        }
+        fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<String>>, GemaError> {
+            self.check()?;
+            self.inner.get_secret(key)
+        }
+        fn delete_secret(&self, key: &str) -> Result<(), GemaError> {
+            self.check()?;
+            self.inner.delete_secret(key)
+        }
+    }
+
+    impl SwitchableSecrets {
+        fn check(&self) -> Result<(), GemaError> {
+            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(GemaError::SecretsUnavailable("locked".to_string()))
+            }
+        }
+    }
+
+    #[test]
+    fn vnc_opens_and_prompts_later_when_keychain_is_unavailable() {
+        let secrets = Arc::new(SwitchableSecrets {
+            inner: InMemorySecretStore::new(),
+            up: std::sync::atomic::AtomicBool::new(true),
+        });
+        let store = Arc::new(VaultStore::open_in_memory(secrets.clone()).expect("mem"));
+        let mut app = GemaApp::new_with_store(store).0;
+
+        let _ = app.update(Message::OpenNewRemoteDesktopDrawer);
+        let _ = app.update(remote(RemoteDraftChange::Address("127.0.0.1".to_string())));
+        let _ = app.update(remote(RemoteDraftChange::Password("saved-pw".to_string())));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+        let id = app.remote_desktops[0].id.clone();
+        assert!(app.remote_desktops[0].has_password);
+
+        // The keychain locks after the password was stored.
+        secrets.up.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.toasts.clear();
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+
+        // The tab still opens (the password is asked for if the server wants one),
+        // and the user is told why.
+        assert_eq!(app.remote_tabs.len(), 1);
+        assert!(app.toasts.iter().any(|t| t.text.contains("keychain")));
+    }
+
+    fn fail_remote_tab(app: &mut GemaApp, tab_id: u64, reason: &str) {
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Disconnected(Some(reason.to_string())),
+        });
+    }
+
+    #[test]
+    fn reconnect_restarts_a_failed_tab_in_place() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = match app.active_tab {
+            ActiveTab::Remote(tab_id) => tab_id,
+            other => panic!("expected remote tab, got {other:?}"),
+        };
+
+        // Give the tab pixels and an image, then drop the connection.
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 2,
+                height: 1,
+            },
+        });
+        let _ = app.update(Message::RemoteTick);
+        fail_remote_tab(&mut app, tab_id, "reset by peer");
+        assert!(matches!(app.remote_tabs[0].status, RemoteStatus::Failed(_)));
+
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+
+        // Same tab, fresh connection state.
+        assert_eq!(app.remote_tabs.len(), 1);
+        assert_eq!(app.remote_tabs[0].id, tab_id);
+        assert_eq!(app.active_tab, ActiveTab::Remote(tab_id));
+        assert!(matches!(
+            app.remote_tabs[0].status,
+            RemoteStatus::Connecting
+        ));
+        assert_eq!(app.remote_tabs[0].framebuffer.width(), 0);
+        assert!(app.remote_tabs[0].image.is_empty() && !app.remote_tabs[0].dirty);
+
+        // The new connection reports in on the same tab id.
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 4,
+                height: 3,
+            },
+        });
+        assert!(matches!(app.remote_tabs[0].status, RemoteStatus::Connected));
+        assert_eq!(app.remote_tabs[0].framebuffer.width(), 4);
+    }
+
+    #[test]
+    fn remote_pointer_shape_is_kept_until_hidden_or_reconnected() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let shape = gema_remote::CursorShape::new((1, 1), (0, 0), vec![255; 4]);
+        let cursor = |app: &mut GemaApp, shape| {
+            let event = RemoteEvent::Cursor(shape);
+            let _ = app.handle_bridge_event(BridgeEvent::Remote { tab_id, event });
+            app.remote_tabs[0].pointer.is_some()
+        };
+        assert!(cursor(&mut app, shape.clone()));
+        assert!(
+            !cursor(&mut app, None),
+            "hidden: back to the normal pointer"
+        );
+        assert!(cursor(&mut app, shape));
+
+        fail_remote_tab(&mut app, tab_id, "reset by peer");
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+        assert!(app.remote_tabs[0].pointer.is_none());
+    }
+
+    #[test]
+    fn an_idle_remote_desktop_does_not_tick() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let event = RemoteEvent::Resize {
+            width: 2,
+            height: 1,
+        };
+        let _ = app.handle_bridge_event(BridgeEvent::Remote { tab_id, event });
+        let _ = app.update(Message::RemoteTick);
+        assert!(!app.remote_tabs[0].needs_tick());
+
+        // Pixels right after an upload wait for a tick, then it is quiet again.
+        let rect = gema_remote::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let events = vec![RemoteEvent::Frame {
+            rect,
+            rgba: vec![7; 4],
+        }];
+        app.remote_tabs[0].last_upload = Some(Instant::now());
+        let more = events.clone();
+        let _ = app.handle_bridge_event(BridgeEvent::RemotePixels { tab_id, events });
+        assert!(app.remote_tabs[0].needs_tick());
+        app.remote_tabs[0].last_upload = None;
+        let _ = app.update(Message::RemoteTick);
+        assert!(!app.remote_tabs[0].needs_tick());
+
+        // On a quiet screen they are shown at once, without waiting for a tick.
+        app.remote_tabs[0].last_upload = None;
+        let events = more;
+        let _ = app.handle_bridge_event(BridgeEvent::RemotePixels { tab_id, events });
+        assert!(app.remote_tabs[0].last_upload.is_some());
+        assert!(!app.remote_tabs[0].needs_tick());
+
+        // Input held for the clipboard is released by a tick.
+        app.remote_tabs[0].held_input = Some((Instant::now(), Vec::new()));
+        assert!(app.remote_tabs[0].needs_tick());
+        app.remote_tabs[0].held_input = None;
+
+        // Fitting ticks until the server was asked, and no longer if it declines.
+        let _ = app.update(Message::RemoteFitToWindow(tab_id, true));
+        let _ = app.update(Message::RemoteViewport(tab_id, 900, 700));
+        assert!(app.remote_tabs[0].needs_tick());
+        let start = Instant::now();
+        assert_eq!(app.remote_tabs[0].fit_request(start), None);
+        assert!(app.remote_tabs[0].needs_tick());
+        let asked = app.remote_tabs[0].fit_request(start + FIT_DEBOUNCE);
+        assert_eq!(asked, Some((900, 700)));
+        assert!(!app.remote_tabs[0].needs_tick());
+    }
+
+    #[test]
+    fn reconnect_replaces_the_input_channel_so_the_old_session_ends() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = app.remote_tabs[0].id;
+
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+        fail_remote_tab(&mut app, tab_id, "gone");
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+
+        // The old sender was dropped: its receiving task would stop.
+        assert!(matches!(
+            probe_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    fn open_connected_vnc_tab(app: &mut GemaApp) -> u64 {
+        let id = save_vnc(app, "clip", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        match app.active_tab {
+            ActiveTab::Remote(tab_id) => tab_id,
+            other => panic!("expected remote tab, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_clipboard_is_ignored_until_sync_is_switched_on() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        assert!(
+            !app.remote_tabs[0].clipboard_sync,
+            "sync must default to off"
+        );
+        assert_eq!(app.remote_tabs[0].accept_remote_clipboard("secret"), None);
+
+        let _ = app.update(Message::RemoteClipboardSync(tab_id, true));
+        assert!(app.remote_tabs[0].clipboard_sync);
+        assert_eq!(
+            app.remote_tabs[0].accept_remote_clipboard("a\x1b[0mb"),
+            Some("a[0mb".to_string())
+        );
+        // The same text again is an echo, not a new copy.
+        assert_eq!(
+            app.remote_tabs[0].accept_remote_clipboard("a\x1b[0mb"),
+            None
+        );
+
+        let _ = app.update(Message::RemoteClipboardSync(tab_id, false));
+        assert_eq!(app.remote_tabs[0].accept_remote_clipboard("later"), None);
+    }
+
+    #[test]
+    fn local_clipboard_goes_to_the_remote_only_when_sync_is_on_and_text_is_new() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+
+        // Off: nothing is sent.
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, Some("one".into())));
+        assert!(probe_rx.try_recv().is_err());
+
+        let _ = app.update(Message::RemoteClipboardSync(tab_id, true));
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, Some("one".into())));
+        assert!(matches!(
+            probe_rx.try_recv(),
+            Ok(RemoteInput::Clipboard(t)) if t == "one"
+        ));
+        // Unchanged text is not resent.
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, Some("one".into())));
+        assert!(probe_rx.try_recv().is_err());
+        // Text that just came from the remote is not bounced back.
+        assert_eq!(
+            app.remote_tabs[0].accept_remote_clipboard("from remote"),
+            Some("from remote".to_string())
+        );
+        let _ = app.update(Message::RemoteClipboardLocal(
+            tab_id,
+            Some("from remote".into()),
+        ));
+        assert!(probe_rx.try_recv().is_err());
+        // An unreadable clipboard is ignored.
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, None));
+        assert!(probe_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn paste_shortcut_waits_for_the_clipboard_and_keeps_its_order() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+        let _ = app.update(Message::RemoteClipboardSync(tab_id, true));
+        let key = |keysym| RemoteInput::Key { keysym, down: true };
+
+        let _ = app.update(Message::RemoteInput(tab_id, vec![key(0xffe3)]));
+        let _ = app.update(Message::RemoteInput(tab_id, vec![key(0x76)]));
+        assert!(probe_rx.try_recv().is_err(), "keys wait for the clipboard");
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, Some("one".into())));
+        assert!(matches!(probe_rx.try_recv(), Ok(RemoteInput::Clipboard(t)) if t == "one"));
+        for expected in [0xffe3, 0x76] {
+            assert!(matches!(
+                probe_rx.try_recv(),
+                Ok(RemoteInput::Key { keysym, down: true }) if keysym == expected
+            ));
+        }
+
+        // A clipboard that never answers cannot block the keyboard for long.
+        let _ = app.update(Message::RemoteInput(tab_id, vec![key(0xffe3)]));
+        let _ = app.update(Message::RemoteTick);
+        assert!(probe_rx.try_recv().is_err());
+        if let Some((since, _)) = &mut app.remote_tabs[0].held_input {
+            *since -= CLIPBOARD_HOLD;
+        }
+        let _ = app.update(Message::RemoteTick);
+        assert!(matches!(
+            probe_rx.try_recv(),
+            Ok(RemoteInput::Key { keysym: 0xffe3, .. })
+        ));
+    }
+
+    #[test]
+    fn local_clipboard_that_vnc_cannot_carry_is_skipped_with_a_toast() {
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+        let _ = app.update(Message::RemoteClipboardSync(tab_id, true));
+
+        let _ = app.update(Message::RemoteClipboardLocal(tab_id, Some("日本語".into())));
+        assert!(probe_rx.try_recv().is_err());
+        assert!(app.toasts.iter().any(|t| t.text.contains("Latin-1")));
+    }
+
+    #[test]
+    fn large_desktops_upload_their_image_less_often() {
+        assert_eq!(
+            upload_interval(1280 * 720),
+            std::time::Duration::from_millis(33)
+        );
+        assert!(upload_interval(1920 * 1080) <= upload_interval(3840 * 2160));
+        assert!(upload_interval(3840 * 2160) > std::time::Duration::from_millis(33));
+        assert!(upload_interval(8192 * 8192) <= std::time::Duration::from_millis(250));
+    }
+
+    #[test]
+    fn image_refresh_is_throttled_but_never_lost() {
+        use std::time::{Duration, Instant};
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 2,
+                height: 1,
+            },
+        });
+        let t0 = Instant::now();
+        let tab = &mut app.remote_tabs[0];
+        assert!(tab.refresh_image_at(t0), "first upload is immediate");
+        tab.dirty = true;
+        assert!(!tab.refresh_image_at(t0 + Duration::from_millis(1)));
+        assert!(tab.dirty, "a skipped upload stays pending");
+        assert!(tab.refresh_image_at(t0 + Duration::from_millis(500)));
+        assert!(!tab.dirty);
+    }
+
+    #[test]
+    fn fit_to_window_waits_for_a_steady_size_then_asks_once() {
+        use std::time::{Duration, Instant};
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 80,
+                height: 60,
+            },
+        });
+        let t0 = Instant::now();
+        let tab = &mut app.remote_tabs[0];
+
+        // Off by default: the window size is recorded but never requested.
+        tab.viewport = (400, 300);
+        assert_eq!(tab.fit_request(t0), None);
+        assert!(!tab.fit_to_window);
+
+        tab.fit_to_window = true;
+        assert_eq!(
+            tab.fit_request(t0),
+            None,
+            "first sighting only starts the timer"
+        );
+        assert_eq!(tab.fit_request(t0 + FIT_DEBOUNCE / 2), None);
+        // The window moved again: the wait starts over for the new size.
+        tab.viewport = (500, 300);
+        assert_eq!(tab.fit_request(t0 + FIT_DEBOUNCE), None);
+        assert_eq!(
+            tab.fit_request(t0 + FIT_DEBOUNCE * 2 + Duration::from_millis(1)),
+            Some((500, 300))
+        );
+        // Asked once; a denied request is not retried in a loop.
+        assert_eq!(tab.fit_request(t0 + FIT_DEBOUNCE * 10), None);
+        // A new window size is asked for again.
+        tab.viewport = (640, 480);
+        assert_eq!(tab.fit_request(t0 + FIT_DEBOUNCE * 11), None);
+        assert_eq!(tab.fit_request(t0 + FIT_DEBOUNCE * 13), Some((640, 480)));
+    }
+
+    #[test]
+    fn fit_to_window_skips_a_window_that_already_matches_or_a_tab_that_is_not_connected() {
+        use std::time::Instant;
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let t0 = Instant::now();
+        app.remote_tabs[0].fit_to_window = true;
+        app.remote_tabs[0].viewport = (80, 60);
+        // Still connecting: nothing to resize yet.
+        assert_eq!(app.remote_tabs[0].fit_request(t0 + FIT_DEBOUNCE * 5), None);
+
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 80,
+                height: 60,
+            },
+        });
+        // Same size as the remote desktop: no request.
+        assert_eq!(app.remote_tabs[0].fit_request(t0), None);
+        assert_eq!(app.remote_tabs[0].fit_request(t0 + FIT_DEBOUNCE * 5), None);
+    }
+
+    #[test]
+    fn fit_to_window_messages_send_a_resize_to_the_session() {
+        use std::time::{Duration, Instant};
+        let mut app = test_app();
+        let tab_id = open_connected_vnc_tab(&mut app);
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 80,
+                height: 60,
+            },
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+
+        let _ = app.update(Message::RemoteViewport(tab_id, 800, 600));
+        assert_eq!(app.remote_tabs[0].viewport, (800, 600));
+        let _ = app.update(Message::RemoteFitToWindow(tab_id, true));
+        assert!(app.remote_tabs[0].fit_to_window);
+        let _ = app.update(Message::RemoteTick);
+        assert!(probe_rx.try_recv().is_err(), "must wait for a steady size");
+
+        // Pretend the size has been steady for a while.
+        app.remote_tabs[0].pending_fit = Some((
+            (800, 600),
+            Instant::now() - FIT_DEBOUNCE - Duration::from_millis(5),
+        ));
+        let _ = app.update(Message::RemoteTick);
+        assert!(matches!(
+            probe_rx.try_recv(),
+            Ok(RemoteInput::Resize {
+                width: 800,
+                height: 600
+            })
+        ));
+        assert!(probe_rx.try_recv().is_err());
+
+        // Reconnecting forgets the old request, so the window is applied again.
+        app.remote_tabs[0].status = RemoteStatus::Failed("x".into());
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+        assert!(
+            app.remote_tabs[0].fit_to_window,
+            "the choice survives reconnect"
+        );
+        assert_eq!(app.remote_tabs[0].last_fit_request, None);
+    }
+
+    #[test]
+    fn only_ended_sessions_offer_reconnect() {
+        assert!(!RemoteStatus::Connecting.can_reconnect());
+        assert!(!RemoteStatus::Connected.can_reconnect());
+        assert!(RemoteStatus::Failed("x".into()).can_reconnect());
+        assert!(RemoteStatus::Disconnected.can_reconnect());
+    }
+
+    #[test]
+    fn reconnect_is_ignored_while_the_session_is_live() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        let tab_id = app.remote_tabs[0].id;
+        let _ = app.handle_bridge_event(BridgeEvent::Remote {
+            tab_id,
+            event: RemoteEvent::Resize {
+                width: 2,
+                height: 2,
+            },
+        });
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.remote_tabs[0].input_tx = probe_tx;
+
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+
+        assert!(matches!(app.remote_tabs[0].status, RemoteStatus::Connected));
+        assert_eq!(app.remote_tabs[0].framebuffer.width(), 2);
+        // The live channel was not swapped out.
+        assert!(matches!(
+            probe_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_failure_when_the_connection_was_removed() {
+        let mut app = test_app();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id.clone()));
+        let tab_id = app.remote_tabs[0].id;
+        fail_remote_tab(&mut app, tab_id, "reset");
+        let _ = app.update(Message::DeleteRemoteDesktop(id));
+        app.toasts.clear();
+
+        let _ = app.update(Message::ReconnectRemote(tab_id));
+
+        assert!(matches!(app.remote_tabs[0].status, RemoteStatus::Failed(_)));
+        assert!(app
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("no longer exists")));
+    }
+
+    #[test]
+    fn remote_desktop_through_an_ssh_host_defaults_to_that_machine_and_skips_the_warning() {
+        let mut app = test_app();
+        let host = save_ssh_host(&mut app, "gateway", "203.0.113.9");
+        let id = save_remote(
+            &mut app,
+            "tunnelled",
+            vec![RemoteDraftChange::ViaHost(Some(host.clone()))],
+        );
+        assert_eq!(app.remote_desktops[0].address, "127.0.0.1");
+        assert_eq!(app.remote_desktops[0].via_host_id, Some(host));
+
+        // Another machine behind the SSH host.
+        let _ = app.update(Message::OpenEditRemoteDesktopDrawer(id.clone()));
+        let _ = app.update(remote(RemoteDraftChange::Address("10.1.0.7".to_string())));
+        let _ = app.update(Message::SaveRemoteDesktopDraft);
+
+        app.toasts.clear();
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        assert_eq!(app.remote_tabs.len(), 1);
+        assert!(!app.toasts.iter().any(|t| t.text.contains("not encrypted")));
+    }
+
+    #[test]
+    fn a_deleted_ssh_host_stops_the_connection_instead_of_going_direct() {
+        let mut app = test_app();
+        let host = save_ssh_host(&mut app, "gateway", "203.0.113.9");
+        let id = save_remote(
+            &mut app,
+            "tunnelled",
+            vec![
+                RemoteDraftChange::Address("10.1.0.7".to_string()),
+                RemoteDraftChange::ViaHost(Some(host.clone())),
+            ],
+        );
+        let _ = app.update(Message::DeleteHost(host));
+        app.toasts.clear();
+
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+
+        assert!(app.remote_tabs.is_empty());
+        assert!(app.toasts.iter().any(|t| t.text.contains("SSH host")));
+    }
+
+    #[test]
+    fn direct_vnc_warns_about_encryption_except_on_loopback() {
+        let mut app = test_app();
+        let local = save_vnc(&mut app, "local", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(local));
+        assert_eq!(app.remote_tabs.len(), 1);
+        assert!(!app.toasts.iter().any(|t| t.text.contains("not encrypted")));
+
+        let lan = save_vnc(&mut app, "lan", "10.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(lan));
+        assert!(app.toasts.iter().any(|t| t.text.contains("not encrypted")));
+
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("10.0.0.1"));
+        assert!(!is_loopback_host("localhost.example.com"));
     }
 
     #[test]
@@ -21760,5 +23778,198 @@ mod tests {
         assert!(app.detached_windows.is_empty());
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.sessions[0].id, 1);
+    }
+
+    #[test]
+    fn bridge_events_route_by_pane_id_after_merge_and_detach() {
+        let mut app = test_app();
+        for (id, pane_id, title) in [(1, 101, "alpha"), (2, 102, "beta")] {
+            let pane = PaneSession::new(
+                pane_id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            });
+        }
+        app.active_tab = ActiveTab::Session(1);
+
+        let target_pane = app.sessions[0].focused_pane;
+        let _ = app.merge_session_tab_into_split(2, 1, target_pane, SplitDropZone::Right);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].panes.len(), 2);
+
+        // Output arriving with the old pre-merge tab_id (2) must still reach pane 102.
+        let _ = app.update(Message::Bridge(BridgeEvent::Output {
+            tab_id: 2,
+            pane_id: 102,
+            bytes: b"hello-moved\r\n".to_vec(),
+        }));
+        let moved_text = app.sessions[0]
+            .panes
+            .iter()
+            .find(|(_, p)| p.id == 102)
+            .expect("pane 102 in tab 1")
+            .1
+            .engine
+            .visible_text();
+        assert!(moved_text.contains("hello-moved"));
+
+        // TitleChanged with old tab_id (2) updates pane title and syncs multi-pane tab title.
+        let _ = app.update(Message::Bridge(BridgeEvent::TitleChanged {
+            tab_id: 2,
+            pane_id: 102,
+            title: "db-prod".into(),
+        }));
+        assert!(app.sessions[0].title.contains("alpha"));
+        assert!(app.sessions[0].title.contains("db-prod"));
+
+        // Detach pane 102 into its own new tab; events with original tab_id (2) still route.
+        let moved_handle = *app.sessions[0]
+            .panes
+            .iter()
+            .find(|(_, p)| p.id == 102)
+            .expect("pane 102 handle")
+            .0;
+        app.detach_pane_to_new_tab(1, moved_handle);
+        assert_eq!(app.sessions.len(), 2);
+
+        let _ = app.update(Message::Bridge(BridgeEvent::Output {
+            tab_id: 2,
+            pane_id: 102,
+            bytes: b"after-detach\r\n".to_vec(),
+        }));
+        let detached_text = app.sessions[1]
+            .panes
+            .iter()
+            .find(|(_, p)| p.id == 102)
+            .expect("pane 102 in detached tab")
+            .1
+            .engine
+            .visible_text();
+        assert!(detached_text.contains("after-detach"));
+    }
+
+    #[tokio::test]
+    async fn split_shortcuts_and_pane_actions_work_in_main_and_detached_windows() {
+        let mut app = test_app();
+        let main_win = window::Id::unique();
+        let ext_win = window::Id::unique();
+        app.main_window_id = Some(main_win);
+        app.terminal_keyboard_focused = true;
+
+        for (id, title, owner) in [(1, "main", None), (2, "ext", Some(ext_win))] {
+            let pane = PaneSession::new(
+                id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: owner,
+                panes,
+                focused_pane,
+            });
+        }
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: ext_win,
+            active_session_id: 2,
+            width: 1120.0,
+            height: 720.0,
+        });
+        app.active_tab = ActiveTab::Session(1);
+
+        let mods = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
+        };
+        let _ = app.update(Message::WindowKeyPressed(
+            ext_win,
+            keyboard::Key::Character("d".into()),
+            mods,
+        ));
+        assert_eq!(app.sessions[1].panes.len(), 2);
+        assert!(app.sessions[1].title.contains('|'));
+        assert_eq!(app.active_tab, ActiveTab::Session(1));
+
+        // Closing one pane in detached window must not steal focus from main window.
+        let closing = app.sessions[1].focused_pane;
+        let _ = app.update(Message::PaneCloseTarget(2, closing));
+        assert_eq!(app.sessions[1].panes.len(), 1);
+        assert_eq!(app.active_tab, ActiveTab::Session(1));
+    }
+
+    #[test]
+    fn tab_drag_spring_load_and_drop_on_tab_merges_into_split_or_reorders() {
+        let mut app = test_app();
+        for (id, title) in [(1, "one"), (2, "two"), (3, "three")] {
+            let pane = PaneSession::new(
+                id,
+                title.into(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            app.sessions.push(SessionTab {
+                id,
+                title: title.into(),
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            });
+        }
+        app.active_tab = ActiveTab::Session(1);
+
+        let _ = app.update(Message::TabDragStart {
+            tab_id: 1,
+            window_id: None,
+        });
+        if let Some(drag) = &mut app.tab_drag {
+            drag.active = true;
+        }
+        let _ = app.update(Message::TabDragHoverTab(2, TabDropKind::MergeSplit));
+        if let Some(drag) = &mut app.tab_drag {
+            drag.hover_started_at = Some((2, Instant::now() - Duration::from_millis(200)));
+        }
+        let _ = app.update(Message::TabDragSpringLoadTick);
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+
+        let _ = app.update(Message::GlobalMouseUp);
+        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(app.sessions[0].id, 2);
+        assert_eq!(app.sessions[0].panes.len(), 2);
+        assert!(app.suppress_next_tab_activate);
+
+        // Trailing on_release(ActivateTabInWindow) is suppressed once.
+        let _ = app.update(Message::ActivateTabInWindow(None, 3));
+        assert!(!app.suppress_next_tab_activate);
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+
+        // Edge reorder moves tab 3 before tab 2.
+        let _ = app.update(Message::TabDragStart {
+            tab_id: 3,
+            window_id: None,
+        });
+        if let Some(drag) = &mut app.tab_drag {
+            drag.active = true;
+        }
+        let _ = app.update(Message::TabDragHoverTab(2, TabDropKind::ReorderBefore));
+        let _ = app.update(Message::GlobalMouseUp);
+        let ids: Vec<u64> = app.sessions.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![3, 2]);
     }
 }

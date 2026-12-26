@@ -208,6 +208,71 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL
     );
     "#,
+    r#"
+    ALTER TABLE hosts ADD COLUMN vnc_enabled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE hosts ADD COLUMN vnc_port INTEGER;
+    ALTER TABLE hosts ADD COLUMN has_vnc_password INTEGER NOT NULL DEFAULT 0;
+    "#,
+    r#"
+    ALTER TABLE hosts ADD COLUMN vnc_via_ssh INTEGER NOT NULL DEFAULT 1;
+    "#,
+    r#"
+    ALTER TABLE hosts ADD COLUMN rdp_settings TEXT NOT NULL DEFAULT '';
+    CREATE TABLE IF NOT EXISTS rdp_certificates (
+        host_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        pinned_at TEXT NOT NULL
+    );
+    "#,
+    // VNC/RDP become connections of their own. `via_host_id` has no foreign key
+    // on purpose: clearing it when the SSH host is deleted would silently turn
+    // a tunnelled connection into a direct, possibly unencrypted one.
+    r#"
+    CREATE TABLE remote_desktops (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        address TEXT NOT NULL,
+        port INTEGER,
+        username TEXT,
+        domain TEXT,
+        nla INTEGER NOT NULL DEFAULT 1,
+        via_host_id TEXT,
+        has_password INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    INSERT INTO remote_desktops
+        (id, label, protocol, address, port, via_host_id, has_password, created_at, updated_at)
+    SELECT 'vnc-' || id, label, 'vnc',
+        CASE vnc_via_ssh WHEN 1 THEN '127.0.0.1' ELSE address END,
+        vnc_port,
+        CASE vnc_via_ssh WHEN 1 THEN id END,
+        has_vnc_password, created_at, updated_at
+    FROM hosts WHERE vnc_enabled = 1;
+    INSERT INTO remote_desktops
+        (id, label, protocol, address, port, username, domain, nla, via_host_id,
+         has_password, created_at, updated_at)
+    SELECT 'rdp-' || id, label, 'rdp',
+        CASE COALESCE(json_extract(s, '$.viaSsh'), 1) WHEN 1 THEN '127.0.0.1' ELSE address END,
+        json_extract(s, '$.port'),
+        COALESCE(NULLIF(json_extract(s, '$.username'), ''), username),
+        json_extract(s, '$.domain'),
+        COALESCE(json_extract(s, '$.nla'), 1),
+        CASE COALESCE(json_extract(s, '$.viaSsh'), 1) WHEN 1 THEN id END,
+        COALESCE(json_extract(s, '$.hasPassword'), 0), created_at, updated_at
+    FROM (
+        SELECT *, CASE WHEN json_valid(rdp_settings) THEN rdp_settings ELSE '{}' END AS s
+        FROM hosts
+    ) WHERE json_extract(s, '$.enabled') = 1;
+    ALTER TABLE rdp_certificates RENAME COLUMN host_id TO remote_id;
+    UPDATE rdp_certificates SET remote_id = 'rdp-' || remote_id;
+    ALTER TABLE hosts DROP COLUMN vnc_enabled;
+    ALTER TABLE hosts DROP COLUMN vnc_port;
+    ALTER TABLE hosts DROP COLUMN has_vnc_password;
+    ALTER TABLE hosts DROP COLUMN vnc_via_ssh;
+    ALTER TABLE hosts DROP COLUMN rdp_settings;
+    "#,
 ];
 
 pub(crate) fn ensure_secure_parent_dir(db_path: &Path) -> Result<(), GemaError> {
@@ -316,4 +381,65 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<(), GemaError> {
 #[cfg(not(unix))]
 fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), GemaError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vaults that already used VNC/RDP as host settings must keep them.
+    #[test]
+    fn host_level_vnc_and_rdp_settings_move_to_their_own_connections() {
+        const BEFORE: usize = 8;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..BEFORE] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", BEFORE as u32)
+            .unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO hosts (id, label, address, username, created_at, updated_at,
+                               vnc_enabled, vnc_port, has_vnc_password, vnc_via_ssh, rdp_settings)
+            VALUES
+              ('a', 'Direct', '10.0.0.5', 'root', 't', 't', 1, 5901, 1, 0, ''),
+              ('b', 'Both', '10.0.0.6', 'admin', 't', 't', 1, NULL, 0, 1,
+               '{"enabled":true,"port":3390,"username":null,"domain":"CORP","viaSsh":true,"nla":false,"hasPassword":true}'),
+              ('c', 'Plain', '10.0.0.7', 'root', 't', 't', 0, NULL, 0, 1, '{"enabled":false}');
+            INSERT INTO rdp_certificates VALUES ('b', 'aa:bb', 't');
+            "#,
+        )
+        .unwrap();
+
+        initialize_and_migrate(&mut conn, None).unwrap();
+
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT id || '|' || protocol || '|' || address || '|' || COALESCE(port, '-') || '|' ||
+                        COALESCE(username, '-') || '|' || COALESCE(domain, '-') || '|' || nla || '|' ||
+                        COALESCE(via_host_id, '-') || '|' || has_password
+                 FROM remote_desktops ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "rdp-b|rdp|127.0.0.1|3390|admin|CORP|0|b|1",
+                "vnc-a|vnc|10.0.0.5|5901|-|-|1|-|1",
+                "vnc-b|vnc|127.0.0.1|-|-|-|1|b|0",
+            ]
+        );
+        let pin: String = conn
+            .query_row("SELECT remote_id FROM rdp_certificates", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pin, "rdp-b");
+        let hosts: i64 = conn
+            .query_row("SELECT count(*) FROM hosts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hosts, 3, "the SSH hosts themselves stay");
+    }
 }

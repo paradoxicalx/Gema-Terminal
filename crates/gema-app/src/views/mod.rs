@@ -13,25 +13,28 @@ pub mod known_hosts;
 pub mod logs;
 pub mod notes;
 pub mod port_forwarding;
+pub mod remote_desktop;
 pub mod settings;
 pub mod sftp;
 pub mod snippets;
 pub mod terminal;
 
 use iced::overlay::menu;
+use iced::widget::pane_grid::Axis;
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, stack,
-    text, text_input, toggler, Column, Row,
+    button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable, space,
+    stack, text, text_input, toggler, Column, Row,
 };
 use iced::{
-    font, Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector,
+    border, font, mouse, Alignment, Background, Border, Color, Element, Font, Length, Padding,
+    Point, Rectangle, Shadow, Size, Vector,
 };
 
 use crate::icons;
 use crate::state::{
     ActiveTab, BrowserState, ContextMenuItem, ContextMenuState, DetachedTerminalWindow,
-    DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, Toast, ToastTone, VaultSection,
-    VaultSwitcherAnchor,
+    DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, TabDragState, TabDropKind, Toast,
+    ToastTone, VaultSection, VaultSwitcherAnchor,
 };
 use crate::theme::{Palette, ThemeMode};
 
@@ -222,6 +225,7 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         ActiveTab::Session(tab_id) => terminal::view_session_tab(app, palette, tab_id),
         ActiveTab::Browser(tab_id) => browser::view_browser_tab(app, palette, tab_id),
         ActiveTab::Log(tab_id) => logs::view_log_viewer_tab(app, tab_id, palette),
+        ActiveTab::Remote(tab_id) => crate::remote::view_remote_tab(app, palette, tab_id),
     };
 
     let workspace_body: Element<'_, Message> = if app.ai_panel.open {
@@ -250,7 +254,16 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         ..container::Style::default()
     });
 
-    let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+    let is_dragging_tab = app.tab_drag.as_ref().is_some_and(|d| d.active);
+    let base_el: Element<'_, Message> = if is_dragging_tab {
+        mouse_area(base)
+            .interaction(mouse::Interaction::Grabbing)
+            .into()
+    } else {
+        base.into()
+    };
+
+    let mut layers: Vec<Element<'_, Message>> = vec![base_el];
 
     if !app.toasts.is_empty() {
         layers.push(view_toast_overlay(palette, &app.toasts));
@@ -273,6 +286,8 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
     if let Some(drag) = &app.tab_drag {
         if drag.active && drag.cursor_outside_window && drag.source_window.is_none() {
             layers.push(view_tab_detach_hint(palette));
+        } else if drag.active && !drag.cursor_outside_window && drag.current_window.is_none() {
+            layers.push(view_tab_drag_ghost_overlay(app, drag, palette));
         }
     }
 
@@ -521,6 +536,94 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         tabs_row = tabs_row.push(chip);
     }
 
+    for remote_tab in &app.remote_tabs {
+        let is_active = app.active_tab == ActiveTab::Remote(remote_tab.id);
+        let close_chip = button(centered_icon(
+            icons::CLOSE,
+            13.0,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.82),
+        ))
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(Message::CloseRemoteTab(remote_tab.id))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+
+        let short_title = truncate_ellipsis(&remote_tab.title, 20);
+        let tab_label = text(short_title)
+            .size(13.0)
+            .font(FONT_MEDIUM)
+            .color(palette.titlebar_fg)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None);
+
+        let kind_icon = icons::icon(icons::MONITOR, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7));
+
+        let remote_ctx = build_common_tab_context_menu(
+            app,
+            ActiveTab::Remote(remote_tab.id),
+            None,
+            Message::CloseRemoteTab(remote_tab.id),
+        );
+        let chip = mouse_area(
+            button(
+                container(
+                    row![close_chip, tab_label, kind_icon]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(185.0))
+            .height(Length::Fixed(30.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 6.0,
+            })
+            .on_press(Message::ActivateTab(ActiveTab::Remote(remote_tab.id)))
+            .style(move |_, status| {
+                let bg = if is_active {
+                    palette.titlebar_tab_active
+                } else if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(0x28, 0x2d, 0x3b)
+                } else {
+                    palette.titlebar_tab
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: palette.titlebar_fg,
+                    border: Border {
+                        radius: 7.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            }),
+        )
+        .on_middle_press(Message::CloseRemoteTab(remote_tab.id))
+        .on_right_press(Message::OpenContextMenuFor(None, remote_ctx));
+
+        tabs_row = tabs_row.push(chip);
+    }
+
     for btab in &app.browser.tabs {
         let is_active = app.active_tab == ActiveTab::Browser(btab.id);
         let status_color = if btab.error.is_some() {
@@ -692,7 +795,45 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         bar = bar.push(settings_btn);
     }
     bar = bar.push(tabs_and_drag);
-    if is_session {
+    if let ActiveTab::Session(tab_id) = app.active_tab {
+        if let Some(focused_pane) = app
+            .sessions
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.focused_pane)
+        {
+            let split_v_active = app
+                .split_menu
+                .is_some_and(|(t, _, a)| t == tab_id && a == Axis::Vertical);
+            let split_h_active = app
+                .split_menu
+                .is_some_and(|(t, _, a)| t == tab_id && a == Axis::Horizontal);
+            bar = bar
+                .push(titlebar_action_btn(
+                    icons::COLUMNS,
+                    15.0,
+                    split_v_active,
+                    true,
+                    palette,
+                    Some(Message::OpenSplitTargetMenu(
+                        tab_id,
+                        focused_pane,
+                        Axis::Vertical,
+                    )),
+                ))
+                .push(titlebar_action_btn(
+                    icons::ROWS,
+                    15.0,
+                    split_h_active,
+                    true,
+                    palette,
+                    Some(Message::OpenSplitTargetMenu(
+                        tab_id,
+                        focused_pane,
+                        Axis::Horizontal,
+                    )),
+                ));
+        }
         let share_active = app.focused_active_share().is_some();
         let share_btn = titlebar_action_btn(
             icons::SHARE,
@@ -883,6 +1024,7 @@ fn view_vaults<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let sidebar = view_sidebar(app, palette);
     let main_content: Element<'a, Message> = match app.active_section {
         VaultSection::Hosts => hosts::view_hosts_screen(app, palette),
+        VaultSection::RemoteDesktop => remote_desktop::view_remote_desktop_screen(app, palette),
         VaultSection::Keychain => keychain::view_keychain_screen(app, palette),
         VaultSection::KnownHosts => known_hosts::view_known_hosts_screen(app, palette),
         VaultSection::PortForwarding => port_forwarding::view_port_forwarding_screen(app, palette),
@@ -905,6 +1047,9 @@ fn view_vaults<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
             DrawerState::Key(d) => drawers::view_key_drawer(app, palette, d),
             DrawerState::Snippet(d) => drawers::view_snippet_drawer(app, palette, d),
             DrawerState::PortForward(d) => drawers::view_port_forward_drawer(app, palette, d),
+            DrawerState::RemoteDesktop(d) => {
+                remote_desktop::view_remote_desktop_drawer(app, palette, d)
+            }
             DrawerState::Serial(d) => drawers::view_serial_drawer(palette, d),
             DrawerState::BrowserProfile(d) => drawers::view_browser_profile_drawer(palette, d),
         };
@@ -1441,6 +1586,7 @@ fn build_common_tab_context_menu(
             .map(|t| ActiveTab::Session(t.id))
             .collect();
         list.extend(app.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
+        list.extend(app.remote_tabs.iter().map(|t| ActiveTab::Remote(t.id)));
         list.extend(app.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
         list
     };
@@ -1544,10 +1690,21 @@ fn view_session_tab_chip<'a>(
         .tab_drag
         .as_ref()
         .is_some_and(|d| d.active && d.source_tab_id == tab_id);
-    let is_drop_target = app
+    let is_dragging_other = app
         .tab_drag
         .as_ref()
-        .is_some_and(|d| d.active && d.hovered_tab_id == Some(tab_id));
+        .is_some_and(|d| d.active && d.source_tab_id != tab_id);
+    let hover_kind = app.tab_drag.as_ref().and_then(|d| {
+        if d.active && d.source_tab_id != tab_id {
+            d.hovered_tab
+                .and_then(|(id, k)| (id == tab_id).then_some(k))
+        } else {
+            None
+        }
+    });
+    let is_drop_merge = hover_kind == Some(TabDropKind::MergeSplit);
+    let is_drop_before = hover_kind == Some(TabDropKind::ReorderBefore);
+    let is_drop_after = hover_kind == Some(TabDropKind::ReorderAfter);
 
     let same_win_count = app
         .sessions
@@ -1576,6 +1733,28 @@ fn view_session_tab_chip<'a>(
             danger: false,
             divider_before: false,
             action: Box::new(Message::ReconnectSessionTab(tab_id)),
+        },
+        ContextMenuItem {
+            label: "Split right…".to_string(),
+            icon: Some(icons::COLUMNS),
+            danger: false,
+            divider_before: true,
+            action: Box::new(Message::OpenSplitTargetMenu(
+                tab_id,
+                session.focused_pane,
+                Axis::Vertical,
+            )),
+        },
+        ContextMenuItem {
+            label: "Split down…".to_string(),
+            icon: Some(icons::ROWS),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::OpenSplitTargetMenu(
+                tab_id,
+                session.focused_pane,
+                Axis::Horizontal,
+            )),
         },
     ];
     if owner_win.is_none() || same_win_count > 1 {
@@ -1628,14 +1807,23 @@ fn view_session_tab_chip<'a>(
         palette.titlebar_tab
     };
     let effective_bg = if is_drag_source {
-        Color { a: 0.45, ..bg }
+        Color { a: 0.32, ..bg }
     } else {
         bg
     };
-    let border = if is_drop_target {
+    let border = if is_drop_merge {
         Border {
             width: 2.0,
             color: palette.accent,
+            radius: 7.0.into(),
+        }
+    } else if is_drag_source {
+        Border {
+            width: 1.0,
+            color: Color {
+                a: 0.5,
+                ..palette.accent
+            },
             radius: 7.0.into(),
         }
     } else {
@@ -1693,61 +1881,494 @@ fn view_session_tab_chip<'a>(
     }
 
     let short_title = truncate_ellipsis(&session.title, 20);
-    let label_area = mouse_area(
-        container(
-            row![
-                text(short_title)
-                    .size(13.0)
-                    .font(FONT_MEDIUM)
-                    .color(if is_drag_source {
-                        Color {
-                            a: 0.55,
-                            ..palette.titlebar_fg
-                        }
-                    } else {
-                        palette.titlebar_fg
-                    })
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::None),
-                right_meta,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
+    let label_content = container(
+        row![
+            text(short_title)
+                .size(13.0)
+                .font(FONT_MEDIUM)
+                .color(if is_drag_source {
+                    Color {
+                        a: 0.55,
+                        ..palette.titlebar_fg
+                    }
+                } else {
+                    palette.titlebar_fg
+                })
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::None),
+            right_meta,
+        ]
+        .spacing(6)
         .align_y(Alignment::Center),
     )
-    .on_press(Message::TabDragStart {
-        tab_id,
-        window_id: owner_win,
-    })
-    .on_release(Message::ActivateTabInWindow(owner_win, tab_id))
-    .on_double_click(Message::StartRenameSessionTab(tab_id))
-    .on_middle_press(Message::CloseSessionTab(tab_id))
-    .on_right_press(Message::OpenContextMenuFor(owner_win, ctx_items))
-    .on_enter(Message::TabDragHoverTab(tab_id))
-    .on_exit(Message::TabDragLeaveTab(tab_id));
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
 
-    container(
-        row![close_chip, label_area]
+    let chip_body: Element<'a, Message> = if is_dragging_other {
+        let base_row = row![close_chip, label_content]
             .spacing(6)
+            .align_y(Alignment::Center);
+        let left_zone = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fixed(22.0))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    border: Border {
+                        width: 0.0,
+                        color: Color::TRANSPARENT,
+                        radius: 0.0.into(),
+                    },
+                    background: is_drop_before.then_some(Background::Color(Color {
+                        a: 0.25,
+                        ..palette.accent
+                    })),
+                    ..container::Style::default()
+                }),
+        )
+        .on_enter(Message::TabDragHoverTab(tab_id, TabDropKind::ReorderBefore))
+        .on_exit(Message::TabDragLeaveTab(tab_id));
+
+        let center_zone = mouse_area(
+            container(if is_drop_merge {
+                Element::from(
+                    container(
+                        text("Split")
+                            .size(10.5)
+                            .font(FONT_SEMIBOLD)
+                            .color(Color::WHITE),
+                    )
+                    .padding([1, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(palette.accent)),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                )
+            } else {
+                Element::from(space::horizontal())
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
             .align_y(Alignment::Center),
+        )
+        .on_enter(Message::TabDragHoverTab(tab_id, TabDropKind::MergeSplit))
+        .on_exit(Message::TabDragLeaveTab(tab_id));
+
+        let right_zone = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fixed(22.0))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: is_drop_after.then_some(Background::Color(Color {
+                        a: 0.25,
+                        ..palette.accent
+                    })),
+                    ..container::Style::default()
+                }),
+        )
+        .on_enter(Message::TabDragHoverTab(tab_id, TabDropKind::ReorderAfter))
+        .on_exit(Message::TabDragLeaveTab(tab_id));
+
+        let zones_overlay = row![left_zone, center_zone, right_zone]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let mut overlay_layers: Vec<Element<'a, Message>> = vec![
+            container(base_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 8.0,
+                    bottom: 0.0,
+                    left: 6.0,
+                })
+                .align_y(Alignment::Center)
+                .into(),
+            zones_overlay.into(),
+        ];
+        if is_drop_before {
+            overlay_layers.push(
+                container(
+                    container(space::horizontal())
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(palette.accent)),
+                            ..container::Style::default()
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Start)
+                .into(),
+            );
+        } else if is_drop_after {
+            overlay_layers.push(
+                container(
+                    container(space::horizontal())
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(palette.accent)),
+                            ..container::Style::default()
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .into(),
+            );
+        }
+
+        container(
+            stack(overlay_layers)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(185.0))
+        .height(Length::Fixed(30.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(effective_bg)),
+            border,
+            ..container::Style::default()
+        })
+        .into()
+    } else {
+        let label_area = mouse_area(label_content)
+            .on_press(Message::TabDragStart {
+                tab_id,
+                window_id: owner_win,
+            })
+            .on_release(Message::ActivateTabInWindow(owner_win, tab_id))
+            .on_double_click(Message::StartRenameSessionTab(tab_id))
+            .on_middle_press(Message::CloseSessionTab(tab_id))
+            .on_right_press(Message::OpenContextMenuFor(owner_win, ctx_items));
+
+        container(
+            row![close_chip, label_area]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(185.0))
+        .height(Length::Fixed(30.0))
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 6.0,
+        })
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(effective_bg)),
+            border,
+            ..container::Style::default()
+        })
+        .into()
+    };
+
+    chip_body
+}
+
+pub(crate) fn compute_drag_ghost_rect(cursor: Point, bounds: Size, card_size: Size) -> Rectangle {
+    let margin = 8.0;
+    let raw_x = cursor.x - card_size.width * 0.42;
+    let raw_y = cursor.y + 16.0;
+    let max_x = (bounds.width - card_size.width - margin).max(margin);
+    let max_y = (bounds.height - card_size.height - margin).max(margin);
+    Rectangle::new(
+        Point::new(raw_x.clamp(margin, max_x), raw_y.clamp(margin, max_y)),
+        card_size,
     )
-    .width(Length::Fixed(185.0))
-    .height(Length::Fixed(30.0))
-    .padding(Padding {
-        top: 0.0,
-        right: 8.0,
-        bottom: 0.0,
-        left: 6.0,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TabDragActionBadge {
+    pub label: String,
+    pub highlight: bool,
+}
+
+pub(crate) fn describe_tab_drag_action(
+    drag: &TabDragState,
+    sessions: &[SessionTab],
+) -> TabDragActionBadge {
+    if let Some((_, _, zone)) = drag.hovered_pane {
+        return TabDragActionBadge {
+            label: zone.label().to_string(),
+            highlight: true,
+        };
+    }
+    if let Some((target_id, kind)) = drag.hovered_tab {
+        return match kind {
+            TabDropKind::MergeSplit => {
+                let target_title = sessions
+                    .iter()
+                    .find(|t| t.id == target_id)
+                    .map(|t| truncate_ellipsis(&t.title, 18))
+                    .unwrap_or_else(|| "tab".to_string());
+                TabDragActionBadge {
+                    label: format!("Split with {target_title}"),
+                    highlight: true,
+                }
+            }
+            TabDropKind::ReorderBefore | TabDropKind::ReorderAfter => TabDragActionBadge {
+                label: "Move tab here".to_string(),
+                highlight: true,
+            },
+        };
+    }
+    if drag.cursor_outside_window {
+        return TabDragActionBadge {
+            label: "Release to open in new window".to_string(),
+            highlight: true,
+        };
+    }
+    if sessions.len() > 1 {
+        TabDragActionBadge {
+            label: "Drop on a tab to split · Outside for new window".to_string(),
+            highlight: false,
+        }
+    } else {
+        TabDragActionBadge {
+            label: "Drag outside to open in new window".to_string(),
+            highlight: false,
+        }
+    }
+}
+
+struct TabDragGhostCanvas {
+    title: String,
+    status_color: Color,
+    is_split: bool,
+    cursor_pos: Point,
+    badge: TabDragActionBadge,
+    spring_load_progress: f32,
+    card_bg: Color,
+    card_fg: Color,
+    accent: Color,
+    muted_bg: Color,
+    muted_border: Color,
+}
+
+impl canvas::Program<Message> for TabDragGhostCanvas {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        _event: &canvas::Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        None
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        // Must remain None so iced_widget::Stack never levitates the cursor over drop targets.
+        mouse::Interaction::None
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let card = compute_drag_ghost_rect(self.cursor_pos, bounds.size(), Size::new(204.0, 34.0));
+
+        // Soft drop shadow beneath lifted tab card.
+        let shadow_path = canvas::Path::rounded_rectangle(
+            Point::new(card.x, card.y + 4.0),
+            card.size(),
+            border::Radius::from(8.0),
+        );
+        frame.fill(&shadow_path, Color::from_rgba(0.0, 0.0, 0.0, 0.34));
+
+        // Ghost tab card surface + glowing accent border.
+        let card_path = canvas::Path::rounded_rectangle(
+            card.position(),
+            card.size(),
+            border::Radius::from(8.0),
+        );
+        frame.fill(
+            &card_path,
+            Color {
+                a: 0.94,
+                ..self.card_bg
+            },
+        );
+        frame.stroke(
+            &card_path,
+            canvas::Stroke::default()
+                .with_color(self.accent)
+                .with_width(1.5),
+        );
+
+        // Status indicator dot on the left.
+        let dot_center = Point::new(card.x + 14.0, card.y + card.height * 0.5);
+        frame.fill(&canvas::Path::circle(dot_center, 4.0), self.status_color);
+
+        // Truncated tab title.
+        frame.fill_text(canvas::Text {
+            content: truncate_ellipsis(&self.title, 20),
+            position: Point::new(card.x + 26.0, card.y + card.height * 0.5),
+            color: self.card_fg,
+            size: iced::Pixels(12.5),
+            font: FONT_SEMIBOLD,
+            align_x: iced::alignment::Horizontal::Left.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+
+        // Right-side split / grip glyph.
+        let grip_x = card.x + card.width - 18.0;
+        let grip_y = card.y + card.height * 0.5;
+        let grip_color = Color {
+            a: 0.72,
+            ..self.card_fg
+        };
+        if self.is_split {
+            let rect_path = canvas::Path::rounded_rectangle(
+                Point::new(grip_x - 4.0, grip_y - 5.0),
+                Size::new(11.0, 10.0),
+                border::Radius::from(2.0),
+            );
+            frame.stroke(
+                &rect_path,
+                canvas::Stroke::default()
+                    .with_color(grip_color)
+                    .with_width(1.2),
+            );
+            frame.stroke(
+                &canvas::Path::line(
+                    Point::new(grip_x + 1.5, grip_y - 5.0),
+                    Point::new(grip_x + 1.5, grip_y + 5.0),
+                ),
+                canvas::Stroke::default()
+                    .with_color(grip_color)
+                    .with_width(1.2),
+            );
+        } else {
+            for dy in [-3.5_f32, 0.0, 3.5] {
+                for dx in [-2.0_f32, 2.5] {
+                    frame.fill(
+                        &canvas::Path::circle(Point::new(grip_x + dx, grip_y + dy), 1.0),
+                        grip_color,
+                    );
+                }
+            }
+        }
+
+        // Smooth spring-load progress bar when hovering over another tab.
+        let progress = self.spring_load_progress.clamp(0.0, 1.0);
+        if progress > 0.0 {
+            let bar_w = (card.width - 12.0) * progress;
+            let bar_path = canvas::Path::rounded_rectangle(
+                Point::new(card.x + 6.0, card.y + card.height - 4.5),
+                Size::new(bar_w.max(2.0), 2.5),
+                border::Radius::from(1.25),
+            );
+            frame.fill(&bar_path, self.accent);
+        }
+
+        // Live action pill right below the ghost card.
+        let badge_w = ((self.badge.label.chars().count() as f32) * 6.7 + 22.0)
+            .clamp(92.0, (bounds.width - 16.0).max(92.0));
+        let badge_h = 24.0;
+        let badge_x = (card.x + (card.width - badge_w) * 0.5)
+            .clamp(8.0, (bounds.width - badge_w - 8.0).max(8.0));
+        let badge_y =
+            (card.y + card.height + 6.0).clamp(8.0, (bounds.height - badge_h - 8.0).max(8.0));
+        let badge_path = canvas::Path::rounded_rectangle(
+            Point::new(badge_x, badge_y),
+            Size::new(badge_w, badge_h),
+            border::Radius::from(12.0),
+        );
+        let badge_shadow = canvas::Path::rounded_rectangle(
+            Point::new(badge_x, badge_y + 2.0),
+            Size::new(badge_w, badge_h),
+            border::Radius::from(12.0),
+        );
+        frame.fill(&badge_shadow, Color::from_rgba(0.0, 0.0, 0.0, 0.25));
+        if self.badge.highlight {
+            frame.fill(&badge_path, self.accent);
+        } else {
+            frame.fill(&badge_path, self.muted_bg);
+            frame.stroke(
+                &badge_path,
+                canvas::Stroke::default()
+                    .with_color(self.muted_border)
+                    .with_width(1.0),
+            );
+        }
+        frame.fill_text(canvas::Text {
+            content: self.badge.label.clone(),
+            position: Point::new(badge_x + badge_w * 0.5, badge_y + badge_h * 0.5),
+            color: Color::WHITE,
+            size: iced::Pixels(11.0),
+            font: if self.badge.highlight {
+                FONT_SEMIBOLD
+            } else {
+                FONT_MEDIUM
+            },
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn view_tab_drag_ghost_overlay<'a>(
+    app: &'a GemaApp,
+    drag: &'a TabDragState,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let source = app.sessions.iter().find(|s| s.id == drag.source_tab_id);
+    let (title, status_color, is_split) = if let Some(session) = source {
+        (
+            session.title.clone(),
+            session.status_color(palette),
+            session.is_split(),
+        )
+    } else {
+        ("Terminal".to_string(), palette.ok, false)
+    };
+    let badge = describe_tab_drag_action(drag, &app.sessions);
+    let spring_load_progress = drag
+        .hover_started_at
+        .map(|(_, started)| (started.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+
+    canvas(TabDragGhostCanvas {
+        title,
+        status_color,
+        is_split,
+        cursor_pos: drag.current_pos,
+        badge,
+        spring_load_progress,
+        card_bg: palette.titlebar_tab_active,
+        card_fg: palette.titlebar_fg,
+        accent: palette.accent,
+        muted_bg: Color::from_rgba(0.09, 0.11, 0.16, 0.92),
+        muted_border: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
     })
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(effective_bg)),
-        border,
-        ..container::Style::default()
-    })
+    .width(Length::Fill)
+    .height(Length::Fill)
     .into()
 }
 
@@ -1864,6 +2485,54 @@ pub fn view_detached_terminal_window<'a>(
         .align_y(Alignment::Center)
         .push(tabs_and_drag);
 
+    if let Some(focused_pane) = app
+        .sessions
+        .iter()
+        .find(|t| t.id == win.active_session_id)
+        .map(|t| t.focused_pane)
+    {
+        let active_tab_id = win.active_session_id;
+        let split_v_active = app
+            .split_menu
+            .is_some_and(|(t, _, a)| t == active_tab_id && a == Axis::Vertical);
+        let split_h_active = app
+            .split_menu
+            .is_some_and(|(t, _, a)| t == active_tab_id && a == Axis::Horizontal);
+        bar = bar
+            .push(titlebar_action_btn(
+                icons::COLUMNS,
+                15.0,
+                split_v_active,
+                true,
+                palette,
+                Some(Message::OpenSplitTargetMenu(
+                    active_tab_id,
+                    focused_pane,
+                    Axis::Vertical,
+                )),
+            ))
+            .push(titlebar_action_btn(
+                icons::ROWS,
+                15.0,
+                split_h_active,
+                true,
+                palette,
+                Some(Message::OpenSplitTargetMenu(
+                    active_tab_id,
+                    focused_pane,
+                    Axis::Horizontal,
+                )),
+            ))
+            .push(titlebar_action_btn(
+                icons::PANEL_RIGHT,
+                15.0,
+                app.terminal_drawer_open,
+                true,
+                palette,
+                Some(Message::ToggleTerminalDrawer),
+            ));
+    }
+
     if !is_macos {
         let win_min = icon_btn(
             icons::MINUS,
@@ -1942,7 +2611,16 @@ pub fn view_detached_terminal_window<'a>(
         ..container::Style::default()
     });
 
-    let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+    let is_dragging_tab = app.tab_drag.as_ref().is_some_and(|d| d.active);
+    let base_el: Element<'_, Message> = if is_dragging_tab {
+        mouse_area(base)
+            .interaction(mouse::Interaction::Grabbing)
+            .into()
+    } else {
+        base.into()
+    };
+
+    let mut layers: Vec<Element<'_, Message>> = vec![base_el];
     if let Some(menu_state) = &app.context_menu {
         if menu_state.window_id == Some(win_id) {
             layers.push(context_menu_overlay(app, palette, menu_state));
@@ -1951,6 +2629,9 @@ pub fn view_detached_terminal_window<'a>(
     if let Some(drag) = &app.tab_drag {
         if drag.active && drag.cursor_outside_window && drag.source_window == Some(win_id) {
             layers.push(view_tab_detach_hint(palette));
+        } else if drag.active && !drag.cursor_outside_window && drag.current_window == Some(win_id)
+        {
+            layers.push(view_tab_drag_ghost_overlay(app, drag, palette));
         }
     }
     stack(layers)
@@ -4067,5 +4748,94 @@ mod tests {
             "Non-modern scrollable(s) found:\n{}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn drag_ghost_rect_offsets_from_cursor_and_clamps_to_window_bounds() {
+        use super::{compute_drag_ghost_rect, Point, Size};
+        let card = Size::new(204.0, 34.0);
+        let bounds = Size::new(1000.0, 700.0);
+
+        let mid = compute_drag_ghost_rect(Point::new(500.0, 200.0), bounds, card);
+        assert!((mid.x - (500.0 - 204.0 * 0.42)).abs() < 0.01);
+        assert!((mid.y - 216.0).abs() < 0.01);
+
+        let top_left = compute_drag_ghost_rect(Point::new(0.0, 0.0), bounds, card);
+        assert_eq!(top_left.x, 8.0);
+        assert_eq!(top_left.y, 16.0);
+
+        let bottom_right = compute_drag_ghost_rect(Point::new(995.0, 695.0), bounds, card);
+        assert_eq!(bottom_right.x, bounds.width - card.width - 8.0);
+        assert_eq!(bottom_right.y, bounds.height - card.height - 8.0);
+    }
+
+    #[test]
+    fn describe_tab_drag_action_reflects_pane_merge_reorder_detach_and_idle_states() {
+        use super::{describe_tab_drag_action, Point, SessionTab, TabDragState, TabDropKind};
+        use crate::state::{PaneSession, PaneStatus, SessionTarget, SplitDropZone};
+        use iced::widget::pane_grid;
+
+        let make_tab = |id: u64, title: &str| {
+            let pane = PaneSession::new(
+                id,
+                title.to_string(),
+                SessionTarget::Local,
+                PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = pane_grid::State::new(pane);
+            SessionTab {
+                id,
+                title: title.to_string(),
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            }
+        };
+
+        let one_tab = vec![make_tab(1, "web")];
+        let two_tabs = vec![make_tab(1, "web"), make_tab(2, "db-prod")];
+
+        let mut drag = TabDragState {
+            source_tab_id: 1,
+            source_window: None,
+            press_pos: Point::ORIGIN,
+            current_pos: Point::new(100.0, 100.0),
+            current_window: None,
+            active: true,
+            hovered_tab: None,
+            hover_started_at: None,
+            hovered_pane: None,
+            cursor_outside_window: false,
+        };
+
+        let idle_single = describe_tab_drag_action(&drag, &one_tab);
+        assert!(!idle_single.highlight);
+        assert_eq!(idle_single.label, "Drag outside to open in new window");
+
+        let idle_multi = describe_tab_drag_action(&drag, &two_tabs);
+        assert!(!idle_multi.highlight);
+        assert!(idle_multi.label.contains("Drop on a tab to split"));
+
+        drag.cursor_outside_window = true;
+        let detach = describe_tab_drag_action(&drag, &two_tabs);
+        assert!(detach.highlight);
+        assert_eq!(detach.label, "Release to open in new window");
+        drag.cursor_outside_window = false;
+
+        drag.hovered_tab = Some((2, TabDropKind::ReorderBefore));
+        let reorder = describe_tab_drag_action(&drag, &two_tabs);
+        assert!(reorder.highlight);
+        assert_eq!(reorder.label, "Move tab here");
+
+        drag.hovered_tab = Some((2, TabDropKind::MergeSplit));
+        let merge = describe_tab_drag_action(&drag, &two_tabs);
+        assert!(merge.highlight);
+        assert_eq!(merge.label, "Split with db-prod");
+
+        drag.hovered_pane = Some((2, two_tabs[1].focused_pane, SplitDropZone::Left));
+        let pane_split = describe_tab_drag_action(&drag, &two_tabs);
+        assert!(pane_split.highlight);
+        assert_eq!(pane_split.label, "Split Left");
     }
 }

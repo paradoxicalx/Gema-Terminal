@@ -479,6 +479,28 @@ pub struct SshTransportGuard {
 }
 
 impl SshTransportGuard {
+    /// Opens a `direct-tcpip` channel to `remote_host:remote_port` over this transport.
+    pub async fn open_tcp_channel(
+        &self,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<ChannelStream<Msg>, GemaError> {
+        self.handle
+            .channel_open_direct_tcpip(
+                remote_host.to_string(),
+                u32::from(remote_port),
+                "127.0.0.1".to_string(),
+                0,
+            )
+            .await
+            .map(|channel| channel.into_stream())
+            .map_err(|err| {
+                GemaError::Ssh(format!(
+                    "failed to open SSH tunnel to {remote_host}:{remote_port}: {err}"
+                ))
+            })
+    }
+
     /// Closes the SSH transport session and any intermediate jump-host connections.
     pub async fn close(mut self) -> Result<(), GemaError> {
         let res = self
@@ -531,6 +553,43 @@ pub async fn open_sftp_stream(
             jump_handles,
         },
     ))
+}
+
+/// Opens a dedicated SSH connection (optionally via multi-hop jump hosts) that
+/// can carry any number of `direct-tcpip` channels (see
+/// [`SshTransportGuard::open_tcp_channel`]). Host keys and authentication follow
+/// the same fail-closed path as interactive sessions.
+pub async fn connect_transport(
+    jumps: &[SshHopConfig],
+    target: &SshInteractiveConfig,
+    target_prompter: &Arc<dyn SshPrompter>,
+) -> Result<SshTransportGuard, GemaError> {
+    let (handle, jump_handles, _remote_forwards) =
+        connect_handle_via_jumps(jumps, target, target_prompter).await?;
+    Ok(SshTransportGuard {
+        handle,
+        jump_handles,
+    })
+}
+
+/// Opens a transport (see [`connect_transport`]) plus one `direct-tcpip` channel to
+/// `remote_host:remote_port`, as seen from the SSH server. Keep the returned
+/// guard alive for the stream's lifetime.
+pub async fn open_tcp_stream(
+    jumps: &[SshHopConfig],
+    target: &SshInteractiveConfig,
+    target_prompter: &Arc<dyn SshPrompter>,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<(ChannelStream<Msg>, SshTransportGuard), GemaError> {
+    let guard = connect_transport(jumps, target, target_prompter).await?;
+    match guard.open_tcp_channel(remote_host, remote_port).await {
+        Ok(stream) => Ok((stream, guard)),
+        Err(err) => {
+            let _ = guard.close().await;
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn disconnect_jump_handles(jump_handles: &mut Vec<Handle<ClientHandler>>) {

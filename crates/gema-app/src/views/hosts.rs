@@ -1174,6 +1174,27 @@ pub fn view_remove_confirm_modal<'a>(
                 confirm_preview_card(icons::ARROWS_LR, label, sub, palette),
             )
         }
+        RemoveConfirmModal::RemoteDesktop(id) => {
+            let desktop = app.remote_desktops.iter().find(|d| &d.id == id);
+            let label = desktop
+                .map_or("Remote desktop", |d| d.label.as_str())
+                .to_string();
+            let sub = desktop
+                .map(|d| {
+                    format!(
+                        "{} · {}:{}",
+                        d.protocol.label(),
+                        d.address,
+                        d.effective_port()
+                    )
+                })
+                .unwrap_or_default();
+            (
+                "Remove remote desktop",
+                "This connection and its saved password will be permanently removed.",
+                confirm_preview_card(icons::MONITOR, label, sub, palette),
+            )
+        }
     };
 
     let body = column![text(prompt).size(13.5).color(palette.fg_muted), preview,]

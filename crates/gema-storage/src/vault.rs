@@ -12,9 +12,10 @@ use gema_core::credentials::{
 use gema_core::domain::{
     BackspaceMode, BrowserProfile, BrowserProfileInput, Group, GroupInput, Host, HostInput, Id,
     Identity, IdentityInput, KeyType, KnownHost, KnownHostEntry, Note, NoteInput, PortForward,
-    PortForwardInput, PortForwardType, ProxyType, SecretUpdate, SessionLog, SessionLogInput,
-    SessionLogPruneResult, SessionLogType, Settings, Snippet, SnippetInput, SshKey, SshKeyInput,
-    SyncTombstone, TeamConfig, TeamVault,
+    PortForwardInput, PortForwardType, ProxyType, RemoteDesktop, RemoteDesktopInput,
+    RemoteProtocol, SecretUpdate, SessionLog, SessionLogInput, SessionLogPruneResult,
+    SessionLogType, Settings, Snippet, SnippetInput, SshKey, SshKeyInput, SyncTombstone,
+    TeamConfig, TeamVault,
 };
 use gema_core::host_key::{check_host_key, HostKeyCheck};
 use gema_core::quick_connect::normalize_host_address;
@@ -26,7 +27,8 @@ use zeroize::Zeroizing;
 use crate::migrations::initialize_and_migrate;
 use crate::secrets::{
     host_password_key, host_proxy_password_key, host_telnet_password_key, identity_password_key,
-    key_passphrase_key, key_private_key, SecretStore,
+    key_passphrase_key, key_private_key, legacy_remote_desktop_password_key,
+    remote_desktop_password_key, SecretStore,
 };
 
 const AI_API_KEY_SECRET: &str = "gema:ai:api_key";
@@ -1023,6 +1025,163 @@ impl VaultStore {
     // -------------------------------------------------------------------------
     // Port Forwards
     // -------------------------------------------------------------------------
+
+    pub fn list_remote_desktops(&self) -> Result<Vec<RemoteDesktop>, GemaError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM remote_desktops ORDER BY label COLLATE NOCASE")
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], row_to_remote_desktop)
+            .map_err(map_sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+    }
+
+    pub fn get_remote_desktop(&self, id: &str) -> Result<Option<RemoteDesktop>, GemaError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT * FROM remote_desktops WHERE id = ?1",
+                [id],
+                row_to_remote_desktop,
+            )
+            .optional()
+            .map_err(map_sql_err)
+    }
+
+    /// Creates or updates a remote desktop. The password goes to the OS
+    /// keychain first, so nothing is saved when the keychain is unavailable.
+    pub fn save_remote_desktop(
+        &self,
+        input: RemoteDesktopInput,
+    ) -> Result<RemoteDesktop, GemaError> {
+        let address = input.address.trim().to_string();
+        if address.is_empty() {
+            return Err(GemaError::Validation("Address is required".to_string()));
+        }
+        let port = validate_port(input.port)?;
+        let is_rdp = input.protocol == RemoteProtocol::Rdp;
+        let username = empty_to_null(input.username).filter(|_| is_rdp);
+        if is_rdp && username.is_none() {
+            return Err(GemaError::Validation(
+                "Username is required for Remote Desktop (RDP)".to_string(),
+            ));
+        }
+        let label = empty_to_null(Some(input.label)).unwrap_or_else(|| address.clone());
+        let id = input.id.unwrap_or_else(new_id);
+        let existing = self.get_remote_desktop(&id)?;
+        let had_password = existing.as_ref().is_some_and(|d| d.has_password);
+        let has_password = apply_secret_update(
+            self.secrets.as_ref(),
+            &remote_desktop_password_key(&id),
+            had_password,
+            &input.password,
+        )?;
+        if had_password && !matches!(input.password, SecretUpdate::Keep) {
+            self.delete_legacy_remote_password(&id)?;
+        }
+        let timestamp = now_iso();
+        let created_at = existing.map_or_else(|| timestamp.clone(), |d| d.created_at);
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO remote_desktops (
+                    id, label, protocol, address, port, username, domain, nla,
+                    via_host_id, has_password, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    label = excluded.label,
+                    protocol = excluded.protocol,
+                    address = excluded.address,
+                    port = excluded.port,
+                    username = excluded.username,
+                    domain = excluded.domain,
+                    nla = excluded.nla,
+                    via_host_id = excluded.via_host_id,
+                    has_password = excluded.has_password,
+                    updated_at = excluded.updated_at",
+                params![
+                    id,
+                    label,
+                    input.protocol.as_str(),
+                    address,
+                    port.map(i64::from),
+                    username,
+                    empty_to_null(input.domain).filter(|_| is_rdp),
+                    bool_to_i64(input.nla),
+                    empty_to_null(input.via_host_id),
+                    bool_to_i64(has_password),
+                    created_at,
+                    timestamp,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        self.get_remote_desktop(&id)?
+            .ok_or_else(|| GemaError::Storage("remote desktop was not saved".to_string()))
+    }
+
+    pub fn delete_remote_desktop(&self, id: &str) -> Result<(), GemaError> {
+        if self.get_remote_desktop(id)?.is_some_and(|d| d.has_password) {
+            self.secrets
+                .delete_secret(&remote_desktop_password_key(id))?;
+            self.delete_legacy_remote_password(id)?;
+        }
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM rdp_certificates WHERE remote_id = ?1", [id])
+            .map_err(map_sql_err)?;
+        conn.execute("DELETE FROM remote_desktops WHERE id = ?1", [id])
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    /// The saved password, read from the OS keychain.
+    pub fn get_remote_desktop_password(
+        &self,
+        id: &str,
+    ) -> Result<Option<Zeroizing<String>>, GemaError> {
+        if !self.get_remote_desktop(id)?.is_some_and(|d| d.has_password) {
+            return Ok(None);
+        }
+        if let Some(password) = self.secrets.get_secret(&remote_desktop_password_key(id))? {
+            return Ok(Some(password));
+        }
+        match legacy_remote_desktop_password_key(id) {
+            Some(key) => self.secrets.get_secret(&key),
+            None => Ok(None),
+        }
+    }
+
+    fn delete_legacy_remote_password(&self, id: &str) -> Result<(), GemaError> {
+        match legacy_remote_desktop_password_key(id) {
+            Some(key) => self.secrets.delete_secret(&key),
+            None => Ok(()),
+        }
+    }
+
+    /// SHA-256 fingerprint of the RDP certificate trusted for this connection.
+    pub fn rdp_certificate(&self, remote_id: &str) -> Result<Option<String>, GemaError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT fingerprint FROM rdp_certificates WHERE remote_id = ?1",
+                [remote_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)
+    }
+
+    /// Trusts `fingerprint` for this connection, replacing any previous one.
+    /// Call it only after the user has explicitly approved the certificate.
+    pub fn pin_rdp_certificate(&self, remote_id: &str, fingerprint: &str) -> Result<(), GemaError> {
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO rdp_certificates (remote_id, fingerprint, pinned_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(remote_id) DO UPDATE SET
+                    fingerprint = excluded.fingerprint, pinned_at = excluded.pinned_at",
+                params![remote_id, fingerprint, now_iso()],
+            )
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
 
     pub fn list_port_forwards(&self) -> Result<Vec<PortForward>, GemaError> {
         let conn = self.lock_conn()?;
@@ -2159,6 +2318,25 @@ fn row_to_snippet(row: &Row<'_>) -> rusqlite::Result<Snippet> {
         text: row.get("text")?,
         tags,
         vault_id: row.get("vault_id")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_remote_desktop(row: &Row<'_>) -> rusqlite::Result<RemoteDesktop> {
+    let protocol: String = row.get("protocol")?;
+    let port: Option<i64> = row.get("port")?;
+    Ok(RemoteDesktop {
+        id: row.get("id")?,
+        label: row.get("label")?,
+        protocol: RemoteProtocol::parse(&protocol).unwrap_or_default(),
+        address: row.get("address")?,
+        port: port.and_then(|p| u16::try_from(p).ok()),
+        username: row.get("username")?,
+        domain: row.get("domain")?,
+        nla: row.get::<_, i64>("nla")? == 1,
+        via_host_id: row.get("via_host_id")?,
+        has_password: row.get::<_, i64>("has_password")? == 1,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

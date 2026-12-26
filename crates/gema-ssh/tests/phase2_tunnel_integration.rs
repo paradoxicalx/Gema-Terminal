@@ -5,8 +5,9 @@ use gema_core::domain::{BackspaceMode, KnownHostEntry, PortForwardType};
 use gema_core::{HostKeyDecision, SessionEvent, TermSize};
 use gema_ssh::test_server::{TestSshServer, TestSshServerConfig};
 use gema_ssh::{
-    start_port_forward, BoxFuture, HostKeyPrompt, KbdPrompt, PortForwardRequest, SavedSecretKind,
-    SecretPromptAnswer, SshHopConfig, SshInteractiveConfig, SshPrompter, SshSession,
+    connect_transport, open_tcp_stream, start_port_forward, BoxFuture, HostKeyPrompt, KbdPrompt,
+    PortForwardRequest, SavedSecretKind, SecretPromptAnswer, SshHopConfig, SshInteractiveConfig,
+    SshPrompter, SshSession,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -480,6 +481,99 @@ async fn remote_port_forward_tunnels_connections_back_to_local_service() {
         "remote listener must close on stop"
     );
 
+    server.shutdown().await;
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn open_tcp_stream_tunnels_raw_bytes_to_a_remote_port() {
+    let (echo_port, echo_task) = spawn_echo_server().await;
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "tester".into(),
+        password: Some("secret".into()),
+        ..Default::default()
+    })
+    .await
+    .expect("start SSH server");
+
+    let (prompter, seen) = StaticAcceptPrompter::new(HostKeyDecision::Accept);
+    let target = interactive_config("srv", "127.0.0.1", server.addr().port(), "tester", "secret");
+    let (mut stream, guard) =
+        open_tcp_stream(&[], &target, &(prompter as _), "127.0.0.1", echo_port)
+            .await
+            .expect("open tunnel stream");
+
+    // The host key of the SSH server was verified before any data flowed.
+    assert_eq!(seen.lock().await.len(), 1);
+
+    stream.write_all(b"RFB 003.008\n").await.expect("write");
+    let mut buf = [0u8; 32];
+    let n = timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert_eq!(&buf[..n], b"RFB 003.008\n");
+
+    drop(stream);
+    guard.close().await.expect("close transport");
+    server.shutdown().await;
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn open_tcp_stream_refuses_when_host_key_is_rejected() {
+    let (echo_port, echo_task) = spawn_echo_server().await;
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "tester".into(),
+        password: Some("secret".into()),
+        ..Default::default()
+    })
+    .await
+    .expect("start SSH server");
+
+    let (prompter, _) = StaticAcceptPrompter::new(HostKeyDecision::Reject);
+    let target = interactive_config("srv", "127.0.0.1", server.addr().port(), "tester", "secret");
+    let result = open_tcp_stream(&[], &target, &(prompter as _), "127.0.0.1", echo_port).await;
+    assert!(result.is_err(), "rejected host key must not open a tunnel");
+
+    server.shutdown().await;
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn one_transport_serves_several_tcp_channels() {
+    let (echo_port, echo_task) = spawn_echo_server().await;
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "tester".into(),
+        password: Some("secret".into()),
+        ..Default::default()
+    })
+    .await
+    .expect("start SSH server");
+
+    let (prompter, seen) = StaticAcceptPrompter::new(HostKeyDecision::Accept);
+    let target = interactive_config("srv", "127.0.0.1", server.addr().port(), "tester", "secret");
+    let guard = connect_transport(&[], &target, &(prompter as _))
+        .await
+        .expect("connect transport");
+
+    for round in 0..3u8 {
+        let mut stream = guard
+            .open_tcp_channel("127.0.0.1", echo_port)
+            .await
+            .expect("open channel");
+        stream.write_all(&[round; 4]).await.expect("write");
+        let mut buf = [0u8; 4];
+        timeout(Duration::from_secs(3), stream.read_exact(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        assert_eq!(buf, [round; 4]);
+    }
+    // Three channels, still one SSH login and one host-key check.
+    assert_eq!(seen.lock().await.len(), 1);
+
+    guard.close().await.expect("close");
     server.shutdown().await;
     echo_task.abort();
 }
