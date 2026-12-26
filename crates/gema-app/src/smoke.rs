@@ -94,12 +94,14 @@ fn steps() -> Vec<Step> {
 /// Whether nearly every pixel has the same colour, as in a window that opened
 /// but was never drawn.
 fn is_blank(rgba: &[u8]) -> bool {
-    let pixels = rgba.chunks_exact(4);
-    let total = pixels.len();
-    let first = rgba.get(..4);
-    let different = pixels.filter(|pixel| Some(*pixel) != first).count();
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let different = pixels
+        .iter()
+        .filter(|pixel| Some(*pixel) != pixels.first())
+        .count();
     // The corner pixel may itself be the odd one out, so check both ways.
-    different * 200 < total.max(1) || (total - different) * 200 < total
+    let few = |count: usize| count * 200 < pixels.len().max(1);
+    few(different) || few(pixels.len() - different)
 }
 
 /// The folder for the pictures. Without a data folder of its own the test would
