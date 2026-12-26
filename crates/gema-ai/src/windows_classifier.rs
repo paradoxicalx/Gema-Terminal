@@ -85,6 +85,25 @@ const READ: &[&str] = &[
     "whoami",
 ];
 
+/// Allowed after `|` and `&`. Nobody has checked what comes through a pipe, and other
+/// programs use it: PowerShell fills parameters such as `-ComputerName` and `-Path` from
+/// it, and `nslookup -` sends it to a server.
+const AFTER_ANOTHER: &[&str] = &[
+    "echo",
+    "find",
+    "findstr",
+    "format-list",
+    "format-table",
+    "hostname",
+    "measure-object",
+    "out-string",
+    "select-object",
+    "sort",
+    "sort-object",
+    "ver",
+    "whoami",
+];
+
 /// Read the contents of files, so they must name each file.
 const READ_CONTENTS: &[&str] = &["find", "findstr", "get-content", "select-string", "type"];
 
@@ -211,13 +230,7 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
     if !args.iter().all(|arg| argument_is_plain(arg)) {
         return unknown;
     }
-    // PowerShell fills parameters such as `-ComputerName` and `-Path` from the pipe, with
-    // values that nobody has checked.
-    let binds_input = ["get-", "test-", "resolve-"]
-        .iter()
-        .any(|verb| name.starts_with(verb))
-        || matches!(name, "dir" | "md" | "mkdir");
-    if binds_input && !first {
+    if !first && !AFTER_ANOTHER.contains(&name) {
         return unknown;
     }
     let arg = |idx: usize| args.get(idx).map_or("", String::as_str);
@@ -229,7 +242,8 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
         // `-IPAddress` and `-__Server` are other names of `-ComputerName`.
         "get-hotfix" => !args.iter().any(|a| a.starts_with('-') && a != "-id"),
         "ipconfig" => args.is_empty() || (args.len() == 1 && arg(0) == "/all"),
-        "nslookup" => !args.is_empty(),
+        // `-` alone starts a dialog that can also write files.
+        "nslookup" => !args.is_empty() && !args.iter().any(|a| a == "-"),
         "ping" => !args.iter().any(|a| matches!(a.as_str(), "-t" | "/t")),
         "route" => {
             arg(0) == "print"
@@ -242,16 +256,14 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
         "md" | "mkdir" => return ok(CommandTier::Change),
         _ if READ_CONTENTS.contains(&name) => {
             let filters_only = matches!(name, "find" | "findstr");
-            // In PowerShell `dir | type` reads every listed file.
-            (first || filters_only)
-                && !args.iter().any(|a| {
-                    a.contains(['*', '?'])
-                        || (a.starts_with("-r") && a != "-raw")
-                        || (filters_only
-                            && a.starts_with(['/', '-'])
-                            && !matches!(a.as_str(), "/i" | "/n" | "/v" | "/c")
-                            && !a.starts_with("/c:"))
-                })
+            !args.iter().any(|a| {
+                a.contains(['*', '?'])
+                    || (a.starts_with("-r") && a != "-raw")
+                    || (filters_only
+                        && a.starts_with(['/', '-'])
+                        && !matches!(a.as_str(), "/i" | "/n" | "/v" | "/c")
+                        && !a.starts_with("/c:"))
+            })
         }
         // `/s` names another computer, which then receives a sign-in attempt.
         "driverquery" | "getmac" | "systeminfo" | "tasklist" => !args

@@ -2764,10 +2764,12 @@ impl CaptureTracker {
             }
             // The closing line is separate, because `if`, `for`, `rem` and an open quote
             // would take the rest of the first line with them. `(call )` clears the exit
-            // code of an earlier command.
+            // code of an earlier command. The variable keeps programs of the current folder
+            // from taking the place of system programs.
             ExecShellKind::Cmd => format!(
-                "echo __GEMA_CAP_{nonce}_BEGIN__& (call ) & {}\r\
-                 echo __GEMA_CAP_{nonce}_%errorlevel%__\r",
+                "echo __GEMA_CAP_{nonce}_BEGIN__& set \"NoDefaultCurrentDirectoryInExePath=1\"& \
+                 (call ) & {}\r\
+                 echo __GEMA_CAP_{nonce}_%errorlevel%__& set \"NoDefaultCurrentDirectoryInExePath=\"\r",
                 typed_text(command)
             ),
             // A line with a syntax error does not run at all and can leave `$?` true, so
@@ -3200,6 +3202,29 @@ mod tests {
         assert_eq!(results[10], done("C:\\", 0));
     }
 
+    /// `cmd.exe` prefers programs in the current folder, which can come from anybody.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmd_does_not_run_programs_of_the_current_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("whoami.bat"), "@echo planted\r\n").expect("write");
+        let results = capture_in(
+            "cmd.exe",
+            &["/D"],
+            TermSize::default(),
+            ExecShellKind::Cmd,
+            &[
+                &format!("cd /d \"{}\"", dir.path().display()),
+                "whoami",
+                r".\whoami",
+            ],
+        )
+        .await;
+        assert_eq!(results[1].exit_code, Some(0), "{results:?}");
+        assert!(!results[1].output.contains("planted"), "{results:?}");
+        assert_eq!(results[2], done("planted", 0));
+    }
+
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread")]
     async fn cmd_works_in_a_narrow_window() {
@@ -3248,8 +3273,9 @@ mod tests {
         let wrap = CaptureTracker::wrap_command_for_shell;
         assert_eq!(
             wrap("dir\t/b\u{1b}\r\nver", "7_1", ExecShellKind::Cmd),
-            "echo __GEMA_CAP_7_1_BEGIN__& (call ) & dir /b\rver\r\
-             echo __GEMA_CAP_7_1_%errorlevel%__\r"
+            "echo __GEMA_CAP_7_1_BEGIN__& set \"NoDefaultCurrentDirectoryInExePath=1\"& \
+             (call ) & dir /b\rver\r\
+             echo __GEMA_CAP_7_1_%errorlevel%__& set \"NoDefaultCurrentDirectoryInExePath=\"\r"
         );
         let typed = wrap("Get-Date", "7_1", ExecShellKind::PowerShell);
         assert_eq!(typed.matches('\r').count(), 2);

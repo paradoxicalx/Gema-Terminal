@@ -652,7 +652,7 @@ pub fn build_agent_system_prompt(
     if env.dialect == CommandDialect::Windows {
         let shell = env.shell_name.as_deref().unwrap_or("a Windows shell");
         tool_guidance.push(format!(
-            "PLATFORM RULE (Windows): This session runs {shell}. Use only commands of that shell (e.g., `dir`, `type`, `ipconfig /all`, `tasklist`, `netstat -ano`), never Linux commands. Commands with variables, escapes, blocks or output redirection always wait for confirmation, so use full paths and simple pipes."
+            "PLATFORM RULE (Windows): This session runs {shell}. Use only commands of that shell (e.g., `dir`, `type`, `ipconfig /all`, `tasklist`, `netstat -ano`), never Linux commands. Commands with variables, escapes, blocks or output redirection always wait for confirmation, so use full paths and simple pipes. Start a program of the current folder with `.\\` in front."
         ));
     }
 

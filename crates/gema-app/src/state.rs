@@ -13429,7 +13429,7 @@ impl GemaApp {
             }
         }
 
-        env.dialect = ai_command_dialect(&pane.target);
+        env.dialect = self.pane_command_dialect(pane);
         let prompt = scrollback.lines().last().unwrap_or_default();
         // A Windows prompt is stronger than old text of a router on the screen.
         let at_windows_prompt =
@@ -13456,8 +13456,33 @@ impl GemaApp {
         };
         tab.and_then(|tab| tab.panes.get(tab.focused_pane))
             .map_or(CommandDialect::Posix, |pane| {
-                ai_command_dialect(&pane.target)
+                self.pane_command_dialect(pane)
             })
+    }
+
+    /// Rules for commands in a pane. A remote computer counts as Windows when its saved
+    /// details say so or when it shows a Windows prompt.
+    fn pane_command_dialect(&self, pane: &PaneSession) -> CommandDialect {
+        if matches!(pane.target, SessionTarget::Local) {
+            return local_dialect();
+        }
+        let screen = pane.engine.scrollback_text(300);
+        let prompt = screen.lines().last().unwrap_or_default();
+        if ExecShellKind::from_windows_prompt(prompt).is_some() {
+            return CommandDialect::Windows;
+        }
+        match &pane.target {
+            SessionTarget::SavedHost(id) => self.hosts.iter().find(|host| &host.id == id),
+            _ => None,
+        }
+        .map_or(CommandDialect::Posix, |host| {
+            remote_dialect(
+                host.os_hint.as_deref(),
+                &host.label,
+                &host.address,
+                &host.tags,
+            )
+        })
     }
 
     fn collect_workspace_docs(&self) -> (Vec<WorkspaceDocEntry>, usize) {
@@ -18955,13 +18980,25 @@ pub fn replay_ansi_log_lines(raw: &str) -> Vec<Vec<RenderedLogSpan>> {
     lines
 }
 
-/// Rules for commands in a session. Every local session on Windows is strict, whatever
-/// shell runs in it, because the screen that would tell is not trustworthy.
-fn ai_command_dialect(target: &SessionTarget) -> CommandDialect {
+fn remote_dialect(
+    os_hint: Option<&str>,
+    label: &str,
+    address: &str,
+    tags: &[String],
+) -> CommandDialect {
+    match crate::os_badge::resolve_host_os(os_hint, label, address, tags) {
+        Some(os) if os.key == "windows" => CommandDialect::Windows,
+        _ => CommandDialect::Posix,
+    }
+}
+
+/// Every local session on Windows is strict, whatever shell runs in it, because the
+/// screen that would tell is not trustworthy.
+fn local_dialect() -> CommandDialect {
     let windows = cfg!(windows)
         || ExecShellKind::for_local(&default_shell_program(), false, "")
             == ExecShellKind::PowerShell;
-    if matches!(target, SessionTarget::Local) && windows {
+    if windows {
         CommandDialect::Windows
     } else {
         CommandDialect::Posix
@@ -21502,6 +21539,28 @@ mod tests {
         };
         let _ = app.update(Message::AiRunProposedCommand(0, 0));
         assert!(rx.try_recv().is_err(), "it must be confirmed first");
+    }
+
+    #[test]
+    fn a_remote_windows_computer_uses_windows_rules() {
+        let app = test_app();
+        let quick = || SessionTarget::QuickSsh {
+            host: "10.0.0.5".into(),
+            port: 22,
+            username: None,
+        };
+        let mut pane = PaneSession::new(9, "box".into(), quick(), PaneStatus::Connected);
+        pane.engine.feed(b"user@box:~$ ");
+        assert_eq!(app.pane_command_dialect(&pane), CommandDialect::Posix);
+        pane.engine.feed(b"\r\nPS C:\\Users\\u> ");
+        assert_eq!(app.pane_command_dialect(&pane), CommandDialect::Windows);
+
+        for (hint, expected) in [
+            ("Windows Server 2022", CommandDialect::Windows),
+            ("ubuntu", CommandDialect::Posix),
+        ] {
+            assert_eq!(remote_dialect(Some(hint), "box", "10.0.0.5", &[]), expected);
+        }
     }
 
     #[test]

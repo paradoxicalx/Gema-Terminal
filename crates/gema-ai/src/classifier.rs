@@ -1399,6 +1399,7 @@ mod tests {
             "tasklist 2>nul",
             "systeminfo >nul 2>&1",
             "hostname & ver",
+            "nslookup -type=mx example.com",
             "hostname && ver || whoami",
             "ping -n 2 127.0.0.1",
             r"type C:\logs\app.log",
@@ -1538,6 +1539,11 @@ mod tests {
             r"type C:\a.txt | dir",
             r"type C:\a.txt | Test-Path",
             r"type C:\a.txt | mkdir",
+            // `nslookup -` reads questions from the pipe and sends them to that server.
+            r"type C:\a.txt | nslookup - host",
+            "nslookup - host",
+            r"type C:\a.txt | git log",
+            "echo x | nslookup host",
             // Other spellings of a protected folder.
             r"type C:\Users\u\AppData\Roaming\Microsoft\.\Protect\x",
             r"type C:\Users\u\AppData\Roaming\Microsoft\x\..\Protect\y",
