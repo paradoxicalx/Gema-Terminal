@@ -33,7 +33,7 @@ fn main() {
     }
 
     let mtm = MainThreadMarker::new().expect("main thread");
-    let _app = NSApplication::sharedApplication(mtm);
+    let app = NSApplication::sharedApplication(mtm);
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
@@ -57,6 +57,8 @@ fn main() {
 
     let centred = |when: &str| {
         window.layoutIfNeeded();
+        // The event loop of an app does this before it waits for the next event.
+        app.updateWindows();
         let middles = middles(&window);
         println!("{when}: {middles:?}");
         assert!(
@@ -72,7 +74,7 @@ fn main() {
     let raw = AppKitWindowHandle::new(NonNull::from(&*view).cast());
     // SAFETY: `view` outlives the handle.
     let handle = unsafe { WindowHandle::borrow_raw(RawWindowHandle::AppKit(raw)) };
-    assert!(gema_macos::center_window_buttons(handle, BAR));
+    assert!(gema_macos::use_own_title_bar(handle, BAR));
 
     centred("at first");
     window.setContentSize(NSSize::new(1000.0, 700.0));

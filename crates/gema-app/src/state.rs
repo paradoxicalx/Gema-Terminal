@@ -3752,11 +3752,11 @@ fn open_one_bar_window(size: Size, min_size: Size) -> (window::Id, Task<window::
     let open = open.then(|id| {
         window::run(id, move |window| {
             let height = f64::from(views::TITLEBAR_HEIGHT);
-            let centred = window
+            let ready = window
                 .window_handle()
-                .is_ok_and(|handle| gema_macos::center_window_buttons(handle, height));
-            if !centred {
-                tracing::warn!("could not centre the window buttons");
+                .is_ok_and(|handle| gema_macos::use_own_title_bar(handle, height));
+            if !ready {
+                tracing::warn!("could not prepare the title bar");
             }
             id
         })

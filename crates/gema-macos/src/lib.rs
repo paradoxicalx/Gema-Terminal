@@ -15,12 +15,15 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
-/// Keeps the close, minimize and zoom buttons vertically centred in a bar of
-/// `bar_height` points at the top of the window. Call it once per window.
+/// Prepares a window whose content fills the title bar for a bar of its own, which is
+/// `bar_height` points high: keeps the close, minimize and zoom buttons vertically
+/// centred in it, and stops macOS from moving the window when something in the bar,
+/// such as a tab, is dragged. The bar has to start window drags itself. Call this
+/// once per window.
 ///
 /// Returns `false` if the window has no such buttons or if this is not the main
-/// thread; the buttons then stay where macOS puts them.
-pub fn center_window_buttons(handle: WindowHandle<'_>, bar_height: f64) -> bool {
+/// thread; the window then stays as it is.
+pub fn use_own_title_bar(handle: WindowHandle<'_>, bar_height: f64) -> bool {
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return false;
     };
@@ -36,6 +39,7 @@ pub fn center_window_buttons(handle: WindowHandle<'_>, bar_height: f64) -> bool 
     let Some(title_bar) = TitleBar::of(&window) else {
         return false;
     };
+    window.setMovable(false);
     title_bar.layout(&window, bar_height);
     keep_centred(&window, &title_bar, bar_height);
     true
@@ -95,23 +99,14 @@ impl TitleBar {
 fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
     let weak = Weak::new(window);
     let busy = Cell::new(false);
-    let moved_meanwhile = Cell::new(false);
     let again = RcBlock::new(move |_: NonNull<NSNotification>| {
-        // Moving one button sends this notification again, and macOS may then put
-        // another one back. The limit keeps the two from taking turns forever.
+        // Moving a view sends the same notification again.
         if busy.replace(true) {
-            moved_meanwhile.set(true);
             return;
         }
         if let Some(window) = weak.load() {
-            for _ in 0..4 {
-                moved_meanwhile.set(false);
-                if let Some(title_bar) = TitleBar::of(&window) {
-                    title_bar.layout(&window, bar_height);
-                }
-                if !moved_meanwhile.get() {
-                    break;
-                }
+            if let Some(title_bar) = TitleBar::of(&window) {
+                title_bar.layout(&window, bar_height);
             }
         }
         busy.set(false);
@@ -124,7 +119,8 @@ fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
         for name in [
             NSWindowDidResizeNotification,
             NSWindowDidExitFullScreenNotification,
-            // Sent after every event: catches a move that sent nothing.
+            // Sent before each wait for an event. A new title moves the zoom button
+            // once more after its own notification, and only this one sees that.
             NSWindowDidUpdateNotification,
         ] {
             center.addObserverForName_object_queue_usingBlock(
