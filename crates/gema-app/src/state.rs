@@ -56,10 +56,10 @@ use gema_protocols::{
 };
 use gema_remote::{RemoteEvent, RemoteInput, VncConfig};
 use gema_sftp::{
-    assert_local_read_allowed, assert_local_write_allowed, list_local_dir, local_chmod,
-    local_delete, local_mkdir, local_read_text, local_rename, local_write_text, resolve_local_path,
-    validate_single_name, EntryKind, FileEntry, PathPolicyContext, TransferDirection,
-    TransferProgress, TransferState,
+    assert_local_read_allowed, assert_local_write_allowed, download_target, list_local_dir,
+    local_chmod, local_delete, local_mkdir, local_read_text, local_rename, local_write_text,
+    resolve_local_path, validate_single_name, EntryKind, FileEntry, PathPolicyContext,
+    TransferDirection, TransferProgress, TransferState,
 };
 use gema_ssh::{
     AgentKeyEntry, ConnectionProgress, ConnectionStep, GemaSshAgent, ProxyConfig,
@@ -17668,12 +17668,21 @@ impl GemaApp {
                 PathBuf::from(&entry.path),
                 join_posix_path(&dst_dir, &entry.name),
             ),
-            (SftpPaneMode::Remote { .. }, SftpPaneMode::Local) => (
-                TransferDirection::Download,
-                src_side,
-                PathBuf::from(&dst_dir).join(&entry.name),
-                entry.path.clone(),
-            ),
+            (SftpPaneMode::Remote { .. }, SftpPaneMode::Local) => {
+                let target = match download_target(Path::new(&dst_dir), &entry.name) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.set_toast(ToastTone::Danger, err.to_string());
+                        return;
+                    }
+                };
+                (
+                    TransferDirection::Download,
+                    src_side,
+                    target,
+                    entry.path.clone(),
+                )
+            }
             _ => {
                 self.set_toast(
                     ToastTone::Warning,

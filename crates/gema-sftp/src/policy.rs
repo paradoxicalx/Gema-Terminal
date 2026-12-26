@@ -23,20 +23,22 @@ impl PathPolicyContext {
     }
 }
 
-/// Expands `~` / `~/...` and resolves relative paths against `home`.
+/// Expands `~` / `~/...` in typed text and resolves relative paths against `home`.
 pub fn resolve_local_path(raw: &str, home: &Path) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "~" {
+    resolve_exact(raw.trim(), home)
+}
+
+/// Like [`resolve_local_path`], for a path that is not typed: spaces around it
+/// are part of the name.
+fn resolve_exact(raw: &str, home: &Path) -> PathBuf {
+    if raw.is_empty() || raw == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         // `join` would drop `home` for a rest that starts at a root.
         return home.join(rest.trim_start_matches(['/', '\\']));
     }
-    let path = PathBuf::from(trimmed);
+    let path = PathBuf::from(raw);
     if path.is_absolute() {
         path
     } else {
@@ -135,7 +137,7 @@ pub(crate) fn rule_form(path: &str, os: Os) -> String {
     match os {
         Os::Linux => path.to_string(),
         Os::Mac => {
-            let path = path.to_lowercase();
+            let path = fold_mac_case(path);
             // The same files have a second name on the data volume.
             let path = after_dir(&path, "/system/volumes/data").unwrap_or(&path);
             // `/etc` is a link to this directory.
@@ -146,6 +148,24 @@ pub(crate) fn rule_form(path: &str, os: Os) -> String {
         }
         Os::Windows => plain_windows_path(path).replace('\\', "/").to_lowercase(),
     }
+}
+
+/// Lower case, plus the letters that the macOS disk treats as equal to ASCII ones.
+fn fold_mac_case(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars().flat_map(char::to_lowercase) {
+        match c {
+            'ſ' => out.push('s'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether `path` is `dir` or in it. Both are in [`rule_form`].
@@ -165,7 +185,7 @@ const HIDDEN_TARGET: &str = "This path is not a plain file or folder name";
 /// Why a path typed on Windows must not be used at all. Looks only at the text:
 /// just opening a network path can send the user's login to that server.
 pub(crate) fn windows_refusal(raw: &str, home: &str) -> Option<&'static str> {
-    let path = raw.trim().replace('\\', "/");
+    let path = raw.trim_start().replace('\\', "/");
     if path.starts_with("//") || path.starts_with("/??/") {
         let device = path.starts_with("//?/") || path.starts_with("//./");
         let in_home = is_inside(
@@ -430,8 +450,14 @@ pub(crate) struct Resolved {
 /// Resolves `path` against `home`. Refuses paths that must not be touched at all
 /// before the file system sees them.
 pub(crate) fn resolve_checked(path: &Path, home: &Path) -> Result<Resolved, GemaError> {
+    let typed = absolute_checked(path, home)?;
+    resolve_links(&typed)
+}
+
+/// The absolute form of `path`, if its text may be used at all.
+fn absolute_checked(path: &Path, home: &Path) -> Result<PathBuf, GemaError> {
     let raw = path.to_string_lossy();
-    let typed = resolve_local_path(&raw, home);
+    let typed = resolve_exact(&raw, home);
     if Os::current() == Os::Windows {
         // Both, because joining with `home` can change what the text means.
         let home = home.to_string_lossy();
@@ -441,19 +467,23 @@ pub(crate) fn resolve_checked(path: &Path, home: &Path) -> Result<Resolved, Gema
             return Err(GemaError::Permission(reason.to_string()));
         }
     }
+    Ok(typed)
+}
+
+fn resolve_links(typed: &Path) -> Result<Resolved, GemaError> {
     // Nobody can check where such a link leads, but writing to it creates that file.
-    if has_broken_link(&typed) {
+    if has_broken_link(typed) {
         return Err(GemaError::Permission(
             "This path contains a link to something that does not exist".to_string(),
         ));
     }
-    let canon = canonicalize_with_ancestor(&typed);
+    let canon = canonicalize_with_ancestor(typed);
     if Os::current() != Os::Windows {
         let names = vec![canon.to_string_lossy().into_owned()];
         return Ok(Resolved { path: canon, names });
     }
     let plain = plain_windows_path(&canon.to_string_lossy());
-    let typed = normalize_lexically(&typed);
+    let typed = normalize_lexically(typed);
     // A drive letter for a network folder resolves to `\\server\share`, which
     // would be refused when it comes back from the interface.
     if plain.starts_with(r"\\") && !typed.to_string_lossy().starts_with(r"\\") {
@@ -472,6 +502,31 @@ fn rules(ctx: &PathPolicyContext) -> Rules {
         &canonicalize_with_ancestor(&ctx.user_data).to_string_lossy(),
         Os::current(),
     )
+}
+
+/// Checks a path that is about to be deleted, renamed or replaced. Unlike the
+/// other checks this does not follow a link at the end of the path, because
+/// these actions change the link and not what it leads to.
+pub(crate) fn assert_local_entry_allowed(
+    path: &Path,
+    ctx: &PathPolicyContext,
+) -> Result<PathBuf, GemaError> {
+    let entry = normalize_lexically(&absolute_checked(path, &ctx.home)?);
+    let is_link = fs::symlink_metadata(&entry).is_ok_and(|meta| meta.is_symlink());
+    let (true, Some(parent), Some(name)) = (is_link, entry.parent(), entry.file_name()) else {
+        return assert_local_write_allowed(path, ctx);
+    };
+    let parent = resolve_links(parent)?;
+    let rules = rules(ctx);
+    let name_text = name.to_string_lossy();
+    if parent
+        .names
+        .iter()
+        .any(|dir| rules.blocks_write(&format!("{}/{name_text}", dir.trim_end_matches('/'))))
+    {
+        return Err(blocked_error());
+    }
+    Ok(parent.path.join(name))
 }
 
 /// Validates that `path` may be read/uploaded locally, returning its canonical path.
@@ -552,6 +607,9 @@ mod tests {
             (MAC, "/Library/LaunchDaemons/x.plist", read_only),
             (MAC, "/Library/LaunchAgents/x.plist", read_only),
             (MAC, "/Users/u/.ZSHRC", read_only),
+            // The disk treats these as `.zshenv` and `.config/fish/x`.
+            (MAC, "/Users/u/.z\u{17f}henv", read_only),
+            (MAC, "/Users/u/.con\u{fb01}g/fish/x", read_only),
             (MAC, "/Users/u/Library/Keychains/login.keychain-db", none),
             (MAC, "/Users/u/Documents/notes.txt", free),
             (MAC, "/System/Volumes/Data/Users/u/.aws/credentials", none),
@@ -625,6 +683,7 @@ mod tests {
             r"C:\a\id_rsa::$DATA",
             r"C:\a\.bashrc.",
             r"C:\a \b",
+            "C:/a/.zshrc ",
             r"C:\a\NUL",
             r"C:\a\com1.txt",
             r"notes\x:y",

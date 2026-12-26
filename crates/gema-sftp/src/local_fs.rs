@@ -1,13 +1,14 @@
 //! Safe local filesystem listing and mutations guarded by [`crate::policy`].
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use gema_core::GemaError;
 
 use crate::policy::{
-    assert_local_read_allowed, assert_local_write_allowed, resolve_checked, PathPolicyContext,
+    assert_local_entry_allowed, assert_local_read_allowed, assert_local_write_allowed,
+    resolve_checked, PathPolicyContext,
 };
 
 /// Maximum file size opened by the in-app SFTP file editor (2 MiB).
@@ -47,6 +48,13 @@ pub fn validate_single_name(name: &str) -> Result<&str, GemaError> {
         ));
     }
     Ok(trimmed)
+}
+
+/// Where to save a downloaded file in `dir`. The server chooses `name`, so it
+/// must not lead to another folder.
+pub fn download_target(dir: &Path, name: &str) -> Result<PathBuf, GemaError> {
+    validate_single_name(name)?;
+    Ok(dir.join(name))
 }
 
 /// Sorts directories first, then case-insensitive alphabetical by name.
@@ -140,18 +148,21 @@ pub fn local_rename(
         .parent()
         .ok_or_else(|| GemaError::Validation("Cannot rename root directory".to_string()))?;
     let new_path = parent.join(clean);
-    let safe_old = assert_local_write_allowed(old_path, ctx)?;
-    let safe_new = assert_local_write_allowed(&new_path, ctx)?;
+    let safe_old = assert_local_entry_allowed(old_path, ctx)?;
+    let safe_new = assert_local_entry_allowed(&new_path, ctx)?;
     fs::rename(&safe_old, &safe_new)
         .map_err(|err| GemaError::Io(format!("Failed to rename: {err}")))
 }
 
 pub fn local_delete(path: &Path, ctx: &PathPolicyContext) -> Result<(), GemaError> {
-    let safe = assert_local_write_allowed(path, ctx)?;
+    let safe = assert_local_entry_allowed(path, ctx)?;
     let meta = fs::symlink_metadata(&safe)
         .map_err(|err| GemaError::Io(format!("Failed to inspect {}: {err}", safe.display())))?;
     if meta.is_dir() {
         fs::remove_dir_all(&safe)
+    } else if meta.is_symlink() {
+        // Windows removes a link to a folder like an empty folder.
+        fs::remove_file(&safe).or_else(|err| fs::remove_dir(&safe).map_err(|_| err))
     } else {
         fs::remove_file(&safe)
     }
@@ -224,6 +235,66 @@ mod tests {
 
         #[cfg(windows)]
         assert_eq!(list_local_dir(Path::new(r"C:\"), home).unwrap().0, r"C:\");
+    }
+
+    fn home_with_folder() -> (tempfile::TempDir, PathPolicyContext) {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("home/real")).unwrap();
+        fs::write(temp.path().join("home/real/file"), "keep").unwrap();
+        let ctx = PathPolicyContext::new(temp.path().join("home"), temp.path().join("data"));
+        (temp, ctx)
+    }
+
+    #[cfg(unix)] // Making links on Windows needs extra rights.
+    #[test]
+    fn deleting_or_renaming_a_link_leaves_its_target_alone() {
+        use std::os::unix::fs::symlink;
+        let (_temp, ctx) = home_with_folder();
+        let file = ctx.home.join("real/file");
+        let link = ctx.home.join("link");
+
+        symlink(ctx.home.join("real"), &link).unwrap();
+        local_rename(&link, "moved", &ctx).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err() && file.exists());
+        local_delete(&ctx.home.join("moved"), &ctx).unwrap();
+        assert!(fs::symlink_metadata(ctx.home.join("moved")).is_err() && file.exists());
+
+        symlink(ctx.home.join("nowhere"), &link).unwrap();
+        local_delete(&link, &ctx).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+
+        // The link itself is still subject to the rules.
+        fs::create_dir(ctx.home.join(".ssh")).unwrap();
+        symlink(&file, ctx.home.join(".ssh/config")).unwrap();
+        assert!(local_delete(&ctx.home.join(".ssh/config"), &ctx).is_err());
+        assert!(local_delete(&ctx.home.join(".ssh"), &ctx).is_err());
+    }
+
+    #[cfg(unix)] // Windows has no such names; the policy refuses them there.
+    #[test]
+    fn spaces_around_a_name_are_part_of_it() {
+        let (_temp, ctx) = home_with_folder();
+        for name in ["notes", "notes ", " notes"] {
+            fs::write(ctx.home.join(name), name).unwrap();
+        }
+        local_delete(&ctx.home.join("notes "), &ctx).unwrap();
+        assert!(ctx.home.join("notes").exists() && !ctx.home.join("notes ").exists());
+        assert_eq!(
+            local_read_text(&ctx.home.join(" notes"), &ctx).unwrap(),
+            " notes"
+        );
+    }
+
+    #[test]
+    fn a_server_cannot_choose_the_download_folder() {
+        let dir = Path::new("downloads");
+        assert_eq!(
+            download_target(dir, "a b.txt").unwrap(),
+            dir.join("a b.txt")
+        );
+        for name in ["../.local/bin/ls", r"..\..\x.exe", "/etc/x", "..", ".", ""] {
+            assert!(download_target(dir, name).is_err(), "{name}");
+        }
     }
 
     #[test]
