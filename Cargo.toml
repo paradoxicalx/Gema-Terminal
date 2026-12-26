@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/gema-core",
     "crates/gema-fs",
+    "crates/gema-macos",
     "crates/gema-crypto",
     "crates/gema-storage",
     "crates/gema-term",
@@ -23,6 +24,7 @@ members = [
 default-members = [
     "crates/gema-core",
     "crates/gema-fs",
+    "crates/gema-macos",
     "crates/gema-crypto",
     "crates/gema-storage",
     "crates/gema-term",
@@ -49,6 +51,7 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 gema-core = { path = "crates/gema-core" }
 gema-fs = { path = "crates/gema-fs" }
+gema-macos = { path = "crates/gema-macos" }
 gema-crypto = { path = "crates/gema-crypto" }
 gema-storage = { path = "crates/gema-storage" }
 gema-term = { path = "crates/gema-term" }

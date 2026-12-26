@@ -8,7 +8,26 @@ use gema_core::GemaError;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 
-pub const HERMES_INSTALL_CMD: &str = "curl -fsSL https://hermes.nousresearch.com/install.sh | bash";
+/// How to install Hermes Agent, as its own documentation describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HermesInstall {
+    pub hint: &'static str,
+    pub command: &'static str,
+}
+
+pub fn hermes_install(is_windows: bool) -> HermesInstall {
+    if is_windows {
+        HermesInstall {
+            hint: "Run this command in PowerShell. It does not work in Command Prompt.",
+            command: "iex (irm https://hermesagent.com/install.ps1)",
+        }
+    } else {
+        HermesInstall {
+            hint: "Run this command in a terminal.",
+            command: "curl -fsSL https://hermesagent.com/install.sh | bash",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HermesStatus {
@@ -117,6 +136,13 @@ impl HermesService {
         }
 
         let mut candidates = Vec::new();
+        if cfg!(windows) {
+            candidates.extend(
+                windows_data_dir()
+                    .iter()
+                    .flat_map(windows_binary_candidates),
+            );
+        }
         if let Some(home) = default_user_home() {
             candidates.push(home.join(".local/bin/hermes"));
             candidates.push(home.join("bin/hermes"));
@@ -132,8 +158,9 @@ impl HermesService {
         if let Some(ref custom) = self.home_dir_override {
             return custom.is_dir().then(|| custom.clone());
         }
-        let candidate = default_user_home()?.join(".hermes");
-        candidate.is_dir().then_some(candidate)
+        let native = windows_data_dir().filter(|_| cfg!(windows));
+        let shared = default_user_home().map(|home| home.join(".hermes"));
+        native.into_iter().chain(shared).find(|dir| dir.is_dir())
     }
 
     pub fn get_status(&self) -> HermesStatus {
@@ -266,6 +293,19 @@ impl HermesService {
         }
         Ok(())
     }
+}
+
+/// Where the Windows installer puts both the program and its data.
+fn windows_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("hermes"))
+}
+
+/// The launcher is a `.exe`, or a `.cmd` when the installer could not build one.
+fn windows_binary_candidates(data_dir: &PathBuf) -> impl Iterator<Item = PathBuf> {
+    let bin = data_dir.join("bin");
+    ["hermes.exe", "hermes.cmd"]
+        .map(|name| bin.join(name))
+        .into_iter()
 }
 
 fn default_user_home() -> Option<PathBuf> {
@@ -436,6 +476,41 @@ mod tests {
         // Safe validation on delete_session rejects path/flag injection
         assert!(svc.delete_session("--help").is_err());
         assert!(svc.delete_session("../bad").is_err());
+    }
+
+    #[test]
+    fn install_command_fits_the_shell_of_the_system() {
+        let windows = hermes_install(true);
+        assert_eq!(
+            windows.command,
+            "iex (irm https://hermesagent.com/install.ps1)"
+        );
+        assert!(windows.hint.contains("PowerShell"));
+
+        let others = hermes_install(false);
+        assert_eq!(
+            others.command,
+            "curl -fsSL https://hermesagent.com/install.sh | bash"
+        );
+        assert!(!others.hint.contains("PowerShell"));
+    }
+
+    #[test]
+    fn finds_an_installation_in_the_windows_data_folder() {
+        // The installer extends PATH only for programs that start later, so a
+        // running Gema has to look into the folder itself.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("hermes");
+        assert_eq!(windows_binary_candidates(&home).find(|p| p.is_file()), None);
+        for name in ["hermes.cmd", "hermes.exe"] {
+            let launcher = home.join("bin").join(name);
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, "").unwrap();
+            assert_eq!(
+                windows_binary_candidates(&home).find(|p| p.is_file()),
+                Some(launcher)
+            );
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use gema_ai::client::{
     AiRequestConfig, AiRole,
 };
 use gema_ai::hermes::{
-    HermesLaunchMode, HermesService, HermesSession, HermesStatus, HERMES_INSTALL_CMD,
+    hermes_install, HermesLaunchMode, HermesService, HermesSession, HermesStatus,
 };
 use gema_ai::tools::{
     compute_unified_diff, AgentEnvironmentContext, AgentStepRecord, AgentToolCall, AgentToolOutput,
@@ -103,8 +103,8 @@ use zeroize::Zeroizing;
 use crate::ai_files::{describe_error, read_local, write_local};
 use crate::icons;
 use crate::input::{
-    is_broadcast_shortcut, is_command_palette_shortcut, match_terminal_shortcut, shortcut_hint,
-    ShortcutHint, TerminalShortcut,
+    is_app_shortcut, is_broadcast_shortcut, is_command_palette_shortcut, is_settings_shortcut,
+    match_terminal_shortcut, shortcut_hint, ShortcutHint, TerminalShortcut,
 };
 use crate::paths::{
     default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, other_home_dir,
@@ -3745,6 +3745,45 @@ fn gema_window_platform_specific() -> window::settings::PlatformSpecific {
     }
 }
 
+/// Opens a window whose only bar is the one that Gema draws. macOS puts its window
+/// buttons on top of that bar; elsewhere Gema draws the buttons as well.
+fn open_one_bar_window(size: Size, min_size: Size) -> (window::Id, Task<window::Id>) {
+    let (id, open) = window::open(one_bar_window(size, min_size));
+    #[cfg(target_os = "macos")]
+    let open = open.then(|id| {
+        window::run(id, move |window| {
+            let height = f64::from(views::TITLEBAR_HEIGHT);
+            let centred = window
+                .window_handle()
+                .is_ok_and(|handle| gema_macos::center_window_buttons(handle, height));
+            if !centred {
+                tracing::warn!("could not centre the window buttons");
+            }
+            id
+        })
+    });
+    (id, open)
+}
+
+fn one_bar_window(size: Size, min_size: Size) -> window::Settings {
+    let platform_specific = gema_window_platform_specific();
+    #[cfg(target_os = "macos")]
+    let platform_specific = window::settings::PlatformSpecific {
+        title_hidden: true,
+        titlebar_transparent: true,
+        fullsize_content_view: true,
+        ..platform_specific
+    };
+    window::Settings {
+        size,
+        min_size: Some(min_size),
+        decorations: cfg!(target_os = "macos"),
+        icon: crate::icons::app_window_icon(),
+        platform_specific,
+        ..window::Settings::default()
+    }
+}
+
 fn unfocus_all_inputs() -> Task<Message> {
     operation::focus(WidgetId::new("__gema_terminal_focus_sink__"))
 }
@@ -3780,14 +3819,7 @@ impl GemaApp {
     }
 
     fn open_main_window(&mut self) -> Task<Message> {
-        let (id, task) = window::open(window::Settings {
-            size: Size::new(1280.0, 820.0),
-            min_size: Some(Size::new(760.0, 480.0)),
-            decorations: cfg!(target_os = "macos"),
-            icon: crate::icons::app_window_icon(),
-            platform_specific: gema_window_platform_specific(),
-            ..window::Settings::default()
-        });
+        let (id, task) = open_one_bar_window(Size::new(1280.0, 820.0), Size::new(760.0, 480.0));
         self.main_window_id = Some(id);
         task.discard()
     }
@@ -4086,9 +4118,7 @@ impl GemaApp {
                 };
                 if is_editor_shortcut
                     || is_sftp_hidden_shortcut
-                    || is_command_palette_shortcut(&key, modifiers, is_macos)
-                    || is_broadcast_shortcut(&key, modifiers, is_macos)
-                    || match_terminal_shortcut(&key, modifiers, is_macos).is_some()
+                    || is_app_shortcut(&key, modifiers, is_macos)
                 {
                     Some(Message::WindowKeyPressed(win_id, key, modifiers))
                 } else if handled_nav {
@@ -8269,15 +8299,8 @@ impl GemaApp {
         if !self.sessions.iter().any(|t| t.id == tab_id) {
             return Task::none();
         }
-        let (window_id, open_task) = window::open(window::Settings {
-            size: Size::new(1120.0, 720.0),
-            min_size: Some(Size::new(640.0, 420.0)),
-            decorations: false,
-            resizable: true,
-            icon: crate::icons::app_window_icon(),
-            platform_specific: gema_window_platform_specific(),
-            ..window::Settings::default()
-        });
+        let (window_id, open_task) =
+            open_one_bar_window(Size::new(1120.0, 720.0), Size::new(640.0, 420.0));
         let origin_win = {
             let tab = self
                 .sessions
@@ -12378,6 +12401,19 @@ impl GemaApp {
                 return operation::focus(WidgetId::new(COMMAND_PALETTE_INPUT_ID));
             }
         }
+        // A remote desktop gets this shortcut itself. Leaving its tab here would also
+        // keep the release of Ctrl from it.
+        let remote_has_keyboard =
+            matches!(self.active_tab, ActiveTab::Remote(_)) && self.remote_receives_keyboard();
+        if is_settings_shortcut(&key, modifiers, is_macos) && !remote_has_keyboard {
+            self.command_palette.open = false;
+            let open = self.update(Message::ActivateTab(ActiveTab::Settings));
+            // Settings are shown in the main window only.
+            return match self.main_window_id {
+                Some(main) if main != win_id => Task::batch([open, window::gain_focus(main)]),
+                _ => open,
+            };
+        }
         if self.renaming_tab.is_none()
             && !self.command_palette.open
             && self.active_prompt.is_none()
@@ -14730,7 +14766,7 @@ impl GemaApp {
             }
             Message::HermesCopyInstallCmd => {
                 self.set_toast(ToastTone::Success, "Install command copied");
-                return clipboard::write(HERMES_INSTALL_CMD.to_string());
+                return clipboard::write(hermes_install(cfg!(windows)).command.to_string());
             }
             Message::HermesSessionRowClick(id, title) => {
                 let now = Instant::now();
@@ -21145,6 +21181,57 @@ mod tests {
             primary | keyboard::Modifiers::SHIFT,
         ));
         assert!(!app.broadcast.enabled);
+    }
+
+    fn press_settings_shortcut(app: &mut GemaApp) {
+        let primary = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL
+        };
+        let comma = keyboard::Key::Character(",".into());
+        let _ = app.update(Message::GlobalKeyPressed(comma, primary));
+    }
+
+    #[test]
+    fn settings_shortcut_opens_settings() {
+        let mut app = test_app();
+        assert_ne!(app.active_tab, ActiveTab::Settings);
+        press_settings_shortcut(&mut app);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+
+        // The command palette would cover the page.
+        let _ = app.update(Message::ActivateTab(ActiveTab::Vaults));
+        app.command_palette.open = true;
+        press_settings_shortcut(&mut app);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        assert!(!app.command_palette.open);
+    }
+
+    #[test]
+    fn settings_shortcut_belongs_to_the_remote_computer_while_it_has_the_keyboard() {
+        let mut app = test_app();
+        app.active_tab = ActiveTab::Remote(1);
+        assert!(app.remote_receives_keyboard());
+        press_settings_shortcut(&mut app);
+        assert_eq!(app.active_tab, ActiveTab::Remote(1));
+
+        app.vault_switcher_open = true;
+        press_settings_shortcut(&mut app);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+    }
+
+    #[test]
+    fn windows_with_gemas_bar_have_no_second_bar() {
+        let settings = one_bar_window(Size::new(800.0, 600.0), Size::new(400.0, 300.0));
+        // macOS needs its own frame for the window buttons and round corners.
+        assert_eq!(settings.decorations, cfg!(target_os = "macos"));
+        #[cfg(target_os = "macos")]
+        {
+            let macos = settings.platform_specific;
+            assert!(macos.title_hidden && macos.titlebar_transparent);
+            assert!(macos.fullsize_content_view);
+        }
     }
 
     #[tokio::test]

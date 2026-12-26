@@ -9,6 +9,7 @@ use iced::widget::{button, column, container, rich_text, row, space, span, text,
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
+use crate::input::{shortcut_hint, ShortcutHint};
 use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
@@ -1304,7 +1305,7 @@ fn view_shortcuts_settings<'a>(palette: Palette) -> Element<'a, Message> {
             ("Go to tab 1–9", "⌘1 … ⌘9"),
             ("Find in terminal", "⌘F"),
             ("Copy / paste in terminal", "⌘C / ⌘V"),
-            ("Settings", "⌘,"),
+            ("Settings", shortcut_hint(ShortcutHint::Settings, true)),
         ]
     } else {
         [
@@ -1320,7 +1321,7 @@ fn view_shortcuts_settings<'a>(palette: Palette) -> Element<'a, Message> {
             ("Go to tab 1–9", "Alt+1 … Alt+9"),
             ("Find in terminal", "Ctrl+Shift+F"),
             ("Copy / paste in terminal", "Ctrl+Shift+C / Ctrl+Shift+V"),
-            ("Settings", "Ctrl+,"),
+            ("Settings", shortcut_hint(ShortcutHint::Settings, false)),
         ]
     };
 

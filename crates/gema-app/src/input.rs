@@ -24,6 +24,7 @@ pub enum TerminalShortcut {
 /// Shortcuts named in the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutHint {
+    Settings,
     Broadcast,
     SplitRight,
     SplitDown,
@@ -35,6 +36,7 @@ pub enum ShortcutHint {
 /// The keys to show for `hint` on this system.
 pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
     let (macos, others) = match hint {
+        ShortcutHint::Settings => ("⌘,", "Ctrl+,"),
         ShortcutHint::Broadcast => ("⌘⇧B", "Ctrl+Shift+B"),
         ShortcutHint::SplitRight => ("⌘D", "Ctrl+Shift+D"),
         ShortcutHint::SplitDown => ("⌘⇧D", "Ctrl+Shift+E"),
@@ -148,6 +150,25 @@ pub fn is_broadcast_shortcut(key: &Key, modifiers: Modifiers, is_macos: bool) ->
     }
 }
 
+/// Returns `true` when `key` + `modifiers` opens Settings
+/// (`Ctrl+,` on Linux/Windows, `Cmd+,` on macOS).
+pub fn is_settings_shortcut(key: &Key, modifiers: Modifiers, is_macos: bool) -> bool {
+    let primary = if is_macos {
+        Modifiers::LOGO
+    } else {
+        Modifiers::CTRL
+    };
+    modifiers == primary && matches!(key.as_ref(), Key::Character(","))
+}
+
+/// Shortcuts that work in the whole window and never reach a terminal.
+pub fn is_app_shortcut(key: &Key, modifiers: Modifiers, is_macos: bool) -> bool {
+    is_command_palette_shortcut(key, modifiers, is_macos)
+        || is_settings_shortcut(key, modifiers, is_macos)
+        || is_broadcast_shortcut(key, modifiers, is_macos)
+        || match_terminal_shortcut(key, modifiers, is_macos).is_some()
+}
+
 /// Translates an Iced key press into PTY bytes or a clipboard action, honoring per-host
 /// backspace remapping (`Default` / `Ascii127` -> `0x7F`, `CtrlH` -> `0x08`).
 #[cfg(test)]
@@ -180,10 +201,7 @@ pub fn translate_key_event_full(
     is_macos: bool,
     backspace: BackspaceMode,
 ) -> KeyAction {
-    if is_command_palette_shortcut(key, modifiers, is_macos)
-        || is_broadcast_shortcut(key, modifiers, is_macos)
-        || match_terminal_shortcut(key, modifiers, is_macos).is_some()
-    {
+    if is_app_shortcut(key, modifiers, is_macos) {
         return KeyAction::Ignore;
     }
     if is_macos {
@@ -371,6 +389,39 @@ mod tests {
             false,
         );
         assert_eq!(paste, KeyAction::Paste);
+    }
+
+    #[test]
+    fn settings_shortcut_is_the_one_that_the_shortcuts_page_lists() {
+        let comma = Key::Character(",".into());
+        for (is_macos, modifier, other, hint) in [
+            (true, Modifiers::LOGO, Modifiers::CTRL, "⌘,"),
+            (false, Modifiers::CTRL, Modifiers::LOGO, "Ctrl+,"),
+        ] {
+            assert_eq!(shortcut_hint(ShortcutHint::Settings, is_macos), hint);
+            assert!(is_settings_shortcut(&comma, modifier, is_macos));
+            // The window only passes on keys that this function knows.
+            assert!(is_app_shortcut(&comma, modifier, is_macos));
+            assert_eq!(
+                translate_key_event(&comma, modifier, Some(","), is_macos),
+                KeyAction::Ignore
+            );
+            for wrong in [
+                Modifiers::NONE,
+                other,
+                modifier | Modifiers::SHIFT,
+                modifier | Modifiers::ALT,
+                modifier | other,
+            ] {
+                assert!(!is_settings_shortcut(&comma, wrong, is_macos), "{wrong:?}");
+            }
+            let dot = Key::Character(".".into());
+            assert!(!is_settings_shortcut(&dot, modifier, is_macos));
+        }
+        assert_eq!(
+            translate_key_event(&comma, Modifiers::NONE, Some(","), false),
+            KeyAction::Bytes(b",".to_vec())
+        );
     }
 
     #[test]
