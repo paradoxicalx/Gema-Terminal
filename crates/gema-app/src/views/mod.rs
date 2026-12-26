@@ -39,6 +39,7 @@ use crate::state::{
 use crate::theme::{Palette, ThemeMode};
 
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
+const SETTINGS_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-settings");
 pub const SIDEBAR_WIDTH: f32 = 211.0;
 pub const DRAWER_WIDTH: f32 = 396.0;
 pub const PF_DRAWER_WIDTH: f32 = 440.0;
@@ -216,7 +217,7 @@ pub const FONT_MEDIUM: Font = Font {
 
 pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
     let palette = Palette::for_mode(app.theme_mode);
-    let titlebar = view_titlebar(app, palette);
+    let titlebar = view_titlebar(app, palette, cfg!(target_os = "macos"));
 
     let body: Element<'_, Message> = match app.active_tab {
         ActiveTab::Vaults => view_vaults(app, palette),
@@ -329,8 +330,12 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         .into()
 }
 
-fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
-    let is_macos = cfg!(target_os = "macos");
+/// Leaves room for the window buttons that macOS draws over the bar.
+fn titlebar_padding(is_macos: bool) -> Padding {
+    Padding::from([0.0, 8.0]).left(if is_macos { 78.0 } else { 8.0 })
+}
+
+fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_, Message> {
     let settings_active = app.active_tab == ActiveTab::Settings;
     let settings_fg = if settings_active {
         Color::WHITE
@@ -791,10 +796,9 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
     );
 
     let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
-    if !is_macos {
-        bar = bar.push(settings_btn);
-    }
-    bar = bar.push(tabs_and_drag);
+    bar = bar
+        .push(container(settings_btn).id(SETTINGS_BUTTON))
+        .push(tabs_and_drag);
     if let ActiveTab::Session(tab_id) = app.active_tab {
         if let Some(focused_pane) = app
             .sessions
@@ -900,21 +904,10 @@ fn view_titlebar(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         );
     }
 
-    let padding = if is_macos {
-        Padding {
-            top: 0.0,
-            right: 8.0,
-            bottom: 0.0,
-            left: 78.0,
-        }
-    } else {
-        Padding::from([0.0, 8.0])
-    };
-
     container(bar)
         .width(Length::Fill)
         .height(Length::Fixed(TITLEBAR_HEIGHT))
-        .padding(padding)
+        .padding(titlebar_padding(is_macos))
         .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: Some(Background::Color(palette.titlebar_bg)),
@@ -2575,21 +2568,10 @@ pub fn view_detached_terminal_window<'a>(
         );
     }
 
-    let padding = if is_macos {
-        Padding {
-            top: 0.0,
-            right: 8.0,
-            bottom: 0.0,
-            left: 78.0,
-        }
-    } else {
-        Padding::from([0.0, 8.0])
-    };
-
     let titlebar = container(bar)
         .width(Length::Fill)
         .height(Length::Fixed(TITLEBAR_HEIGHT))
-        .padding(padding)
+        .padding(titlebar_padding(is_macos))
         .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: Some(Background::Color(palette.titlebar_bg)),
@@ -4385,9 +4367,15 @@ pub fn view_theme_preview_card<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::grid_column_count;
+    use super::*;
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+
+    use gema_storage::{InMemorySecretStore, VaultStore};
+    use iced_test::{selector::Bounded, Simulator};
+
+    use crate::theme::ThemeMode;
 
     #[test]
     fn responsive_grid_calculates_columns_like_css_auto_fill() {
@@ -4837,5 +4825,26 @@ mod tests {
         let pane_split = describe_tab_drag_action(&drag, &two_tabs);
         assert!(pane_split.highlight);
         assert_eq!(pane_split.label, "Split Left");
+    }
+
+    #[test]
+    fn settings_button_is_visible_and_works_on_every_system() {
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let store = VaultStore::open_in_memory(secrets).expect("in-memory vault");
+        let (app, _) = GemaApp::new_with_store(Arc::new(store));
+        for is_macos in [true, false] {
+            let bar = view_titlebar(&app, Palette::for_mode(ThemeMode::Dark), is_macos);
+            let mut ui = Simulator::with_size(iced::Settings::default(), [760.0, 480.0], bar);
+            let button = ui.click(SETTINGS_BUTTON).expect("a visible button");
+            let bounds = button.bounds();
+            // The window buttons of macOS cover the first 68 pixels.
+            assert_eq!(bounds.x, if is_macos { 78.0 } else { 8.0 });
+            assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= TITLEBAR_HEIGHT);
+            let messages: Vec<_> = ui.into_messages().collect();
+            assert!(
+                matches!(messages[..], [Message::ActivateTab(ActiveTab::Settings)]),
+                "{messages:?}"
+            );
+        }
     }
 }

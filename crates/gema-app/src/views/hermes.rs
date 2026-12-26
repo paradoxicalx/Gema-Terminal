@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gema_ai::hermes::{HermesLaunchMode, HermesSession, HERMES_INSTALL_CMD};
+use gema_ai::hermes::{hermes_install, HermesLaunchMode, HermesSession};
 use iced::widget::{button, column, container, row, space, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
@@ -185,6 +185,7 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
     );
 
     let body: Element<'a, Message> = if !installed && !app.hermes.loading {
+        let install = hermes_install(cfg!(windows));
         let empty_card = container(
             column![
                 icons::icon(icons::BOT, 44.0, palette.fg_muted),
@@ -195,8 +196,9 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 text("Install Hermes Agent to launch its interactive TUI/CLI, browse conversation lineage, and inspect installed skills.")
                     .size(13.0)
                     .color(palette.fg_muted),
+                text(install.hint).size(13.0).color(palette.fg_muted),
                 container(
-                    text(HERMES_INSTALL_CMD)
+                    text(install.command)
                         .size(12.5)
                         .font(Font::MONOSPACE)
                         .color(palette.fg),

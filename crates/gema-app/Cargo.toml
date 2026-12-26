@@ -33,6 +33,10 @@ tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gema-macos.workspace = true
+
 [dev-dependencies]
 gema-fs = { workspace = true, features = ["test-utils"] }
+iced_test = "0.14.0"
 tempfile.workspace = true
