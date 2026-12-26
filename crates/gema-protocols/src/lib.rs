@@ -250,109 +250,88 @@ mod tests {
     use gema_term::TerminalEngine;
     use tokio::time::{timeout, Duration};
 
-    #[tokio::test]
-    async fn executes_command_and_emits_output_and_exit_code() {
-        let mut session = LocalPtySession::spawn(LocalPtyConfig {
-            program: Some("/bin/sh".to_string()),
-            args: vec!["-c".to_string(), "printf 'hello-gema\\n'".to_string()],
+    /// Runs `script` in the plain system shell, or opens it when there is none.
+    fn shell(script: Option<&str>) -> LocalPtyConfig {
+        let (program, flags): (_, &[&str]) = if cfg!(windows) {
+            ("cmd.exe", &["/D", "/C"])
+        } else {
+            ("/bin/sh", &["-c"])
+        };
+        let args = script.map_or_else(Vec::new, |script| {
+            flags
+                .iter()
+                .copied()
+                .chain([script])
+                .map(String::from)
+                .collect()
+        });
+        LocalPtyConfig {
+            program: Some(program.to_string()),
+            args,
             ..LocalPtyConfig::default()
-        })
-        .expect("spawning /bin/sh should succeed");
+        }
+    }
 
-        let mut output = Vec::new();
-        let mut exit_code = None;
-
-        while let Some(event) = timeout(Duration::from_secs(5), session.recv_event())
-            .await
-            .expect("PTY event should arrive before timeout")
-        {
+    /// Feeds everything the session prints to a terminal until it ends. Windows
+    /// redraws output, so only the resulting screen can be compared.
+    async fn run_to_exit(mut session: LocalPtySession, size: TermSize) -> (String, Option<i32>) {
+        let mut engine = TerminalEngine::new(size, 1000);
+        loop {
+            let event = timeout(Duration::from_secs(10), session.recv_event())
+                .await
+                .unwrap_or_else(|_| panic!("no exit; screen:\n{}", engine.visible_text()))
+                .expect("the exit should be reported before the channel closes");
             match event {
-                SessionEvent::Output(bytes) => output.extend_from_slice(&bytes),
-                SessionEvent::Exited(code) => {
-                    exit_code = code;
-                    break;
-                }
+                SessionEvent::Output(bytes) => engine.feed(&bytes),
+                SessionEvent::Exited(code) => return (engine.visible_text(), code),
                 SessionEvent::Error(err) => panic!("unexpected PTY error: {err}"),
                 SessionEvent::TitleChanged(_) => {}
             }
         }
+    }
 
-        let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("hello-gema"), "unexpected output: {text:?}");
-        assert_eq!(exit_code, Some(0));
+    #[tokio::test]
+    async fn executes_command_and_emits_output_and_exit_code() {
+        let session = LocalPtySession::spawn(shell(Some("echo hello-gema"))).expect("spawn");
+        let (screen, code) = run_to_exit(session, TermSize::default()).await;
+        assert!(
+            screen.contains("hello-gema"),
+            "unexpected screen:\n{screen}"
+        );
+        assert_eq!(code, Some(0));
     }
 
     #[tokio::test]
     async fn interactive_shell_roundtrip_and_resize() {
-        let mut session = LocalPtySession::spawn(LocalPtyConfig {
-            program: Some("/bin/sh".to_string()),
-            ..LocalPtyConfig::default()
-        })
-        .expect("spawning interactive /bin/sh should succeed");
+        let session = LocalPtySession::spawn(shell(None)).expect("spawn");
+        let size = TermSize::new(100, 32).expect("valid term size");
+        session.resize(size).expect("resize should succeed");
+        let input: &[u8] = if cfg!(windows) {
+            b"echo ping-42\r\nexit\r\n"
+        } else {
+            b"echo ping-42\nexit\n"
+        };
+        session.write(input).expect("write should succeed");
 
-        session
-            .resize(TermSize::new(100, 32).expect("valid term size"))
-            .expect("resize should succeed");
-        session
-            .write(b"echo ping-42\nexit\n")
-            .expect("writing to PTY should succeed");
-
-        let mut output = Vec::new();
-        let mut exit_code = None;
-
-        while let Some(event) = timeout(Duration::from_secs(5), session.recv_event())
-            .await
-            .expect("interactive PTY should finish before timeout")
-        {
-            match event {
-                SessionEvent::Output(bytes) => output.extend_from_slice(&bytes),
-                SessionEvent::Exited(code) => {
-                    exit_code = code;
-                    break;
-                }
-                SessionEvent::Error(err) => panic!("unexpected PTY error: {err}"),
-                SessionEvent::TitleChanged(_) => {}
-            }
-        }
-
-        let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("ping-42"), "missing echo output: {text:?}");
-        assert_eq!(exit_code, Some(0));
+        let (screen, code) = run_to_exit(session, size).await;
+        assert!(screen.contains("ping-42"), "missing echo output:\n{screen}");
+        assert_eq!(code, Some(0));
     }
 
     #[tokio::test]
     async fn flood_backpressure_feeds_terminal_engine_cleanly() {
-        let mut session = LocalPtySession::spawn(LocalPtyConfig {
-            program: Some("/bin/sh".to_string()),
-            args: vec!["-c".to_string(), "seq 1 15000".to_string()],
+        let script = if cfg!(windows) {
+            "for /L %i in (1,1,15000) do @echo %i"
+        } else {
+            "seq 1 15000"
+        };
+        let session = LocalPtySession::spawn(LocalPtyConfig {
             channel_capacity: 16,
-            ..LocalPtyConfig::default()
+            ..shell(Some(script))
         })
-        .expect("spawning flood test should succeed");
-
-        let mut engine = TerminalEngine::new(TermSize::new(80, 24).expect("valid size"), 1000);
-        let mut exit_code = None;
-
-        while let Some(event) = timeout(Duration::from_secs(10), session.recv_event())
-            .await
-            .expect("flood PTY should finish before timeout")
-        {
-            match event {
-                SessionEvent::Output(bytes) => engine.feed(&bytes),
-                SessionEvent::Exited(code) => {
-                    exit_code = code;
-                    break;
-                }
-                SessionEvent::Error(err) => panic!("unexpected PTY error: {err}"),
-                SessionEvent::TitleChanged(_) => {}
-            }
-        }
-
-        let visible = engine.visible_text();
-        assert!(
-            visible.contains("15000"),
-            "expected final flood line 15000 in visible terminal:\n{visible}"
-        );
-        assert_eq!(exit_code, Some(0));
+        .expect("spawn");
+        let (screen, code) = run_to_exit(session, TermSize::default()).await;
+        assert!(screen.contains("15000"), "missing last line:\n{screen}");
+        assert_eq!(code, Some(0));
     }
 }

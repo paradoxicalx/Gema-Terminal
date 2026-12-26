@@ -405,8 +405,13 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let fake_bin = tmp.path().join("hermes");
-        fs::write(&fake_bin, "#!/bin/sh\necho 'Hermes Agent v0.9.4'\n").unwrap();
+        let (name, script) = if cfg!(windows) {
+            ("hermes.cmd", "@echo Hermes Agent v0.9.4\r\n")
+        } else {
+            ("hermes", "#!/bin/sh\necho 'Hermes Agent v0.9.4'\n")
+        };
+        let fake_bin = tmp.path().join(name);
+        fs::write(&fake_bin, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

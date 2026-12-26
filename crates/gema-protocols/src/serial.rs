@@ -402,6 +402,7 @@ impl Drop for SerialSession {
 mod tests {
     use super::*;
     use serialport::UsbPortInfo;
+    #[cfg(unix)]
     use tokio::time::timeout;
 
     #[test]

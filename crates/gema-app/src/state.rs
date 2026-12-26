@@ -21090,10 +21090,15 @@ mod tests {
         assert!(matches!(rx2.try_recv(), Ok(SessionCommand::Write(b)) if b == b"uptime\r"));
         assert!(matches!(rx3.try_recv(), Ok(SessionCommand::Write(b)) if b == b"uptime\r"));
 
-        // Toggle off via global Ctrl+Shift+B shortcut
+        // Toggle off via the global Ctrl+Shift+B (macOS: Cmd+Shift+B) shortcut
+        let primary = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL
+        };
         let _ = app.update(Message::GlobalKeyPressed(
             keyboard::Key::Character("b".into()),
-            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            primary | keyboard::Modifiers::SHIFT,
         ));
         assert!(!app.broadcast.enabled);
     }

@@ -1,6 +1,8 @@
 //! Non-blocking session transcript logger enforcing `0700` dirs and `0600` files.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(any(unix, test))]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
