@@ -283,7 +283,7 @@ pub async fn run_cdp_browser_session(
     mut cmd_rx: mpsc::UnboundedReceiver<BrowserCommand>,
     ev_tx: mpsc::UnboundedSender<BrowserEvent>,
 ) {
-    if let Err(err) = ensure_private_profile_dir(&profile_dir) {
+    if let Err(err) = gema_fs::ensure_private_dir(&profile_dir) {
         let _ = ev_tx.send(BrowserEvent::Error(format!(
             "Failed to create isolated browser profile: {err}"
         )));
@@ -1175,16 +1175,6 @@ pub async fn run_cdp_browser_session(
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-}
-
-fn ensure_private_profile_dir(dir: &PathBuf) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 async fn discover_devtools_port(stderr: tokio::process::ChildStderr) -> Result<u16, String> {

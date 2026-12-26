@@ -278,13 +278,12 @@ const MIGRATIONS: &[&str] = &[
 pub(crate) fn ensure_secure_parent_dir(db_path: &Path) -> Result<(), GemaError> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
+            gema_fs::ensure_private_dir(parent).map_err(|err| {
                 GemaError::Storage(format!(
                     "failed to create database directory {}: {err}",
                     parent.display()
                 ))
             })?;
-            set_unix_mode(parent, 0o700)?;
         }
     }
     Ok(())
@@ -292,7 +291,7 @@ pub(crate) fn ensure_secure_parent_dir(db_path: &Path) -> Result<(), GemaError> 
 
 pub(crate) fn enforce_secure_db_permissions(db_path: &Path) -> Result<(), GemaError> {
     if db_path.exists() {
-        set_unix_mode(db_path, 0o600)?;
+        restrict_file(db_path)?;
     }
     Ok(())
 }
@@ -333,7 +332,7 @@ pub(crate) fn initialize_and_migrate(
                         backup_path.display()
                     ))
                 })?;
-                set_unix_mode(&backup_path, 0o600)?;
+                restrict_file(&backup_path)?;
             }
         }
     }
@@ -366,21 +365,13 @@ pub(crate) fn initialize_and_migrate(
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_unix_mode(path: &Path, mode: u32) -> Result<(), GemaError> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, perms).map_err(|err| {
+fn restrict_file(path: &Path) -> Result<(), GemaError> {
+    gema_fs::restrict_file(path).map_err(|err| {
         GemaError::Storage(format!(
-            "failed to set permissions {mode:o} on {}: {err}",
+            "failed to restrict who can read {}: {err}",
             path.display()
         ))
     })
-}
-
-#[cfg(not(unix))]
-fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), GemaError> {
-    Ok(())
 }
 
 #[cfg(test)]

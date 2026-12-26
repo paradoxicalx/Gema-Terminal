@@ -73,12 +73,7 @@ async fn a_newer_signed_release_is_found_and_downloaded() {
         .download(&release, dir.path(), &progress)
         .await
         .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    gema_fs::assert_private(&path);
     assert_eq!(std::fs::read(path).unwrap(), b"package");
     assert_eq!(progress.load(Ordering::Relaxed), 7);
 

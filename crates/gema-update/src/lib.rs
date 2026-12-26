@@ -209,11 +209,8 @@ impl Updater {
         let mut response = response.error_for_status().map_err(network)?;
         // Start from a new file: an old one would keep its permissions.
         let _ = tokio::fs::remove_file(path).await;
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(path).await.map_err(storage)?;
+        let file = gema_fs::create_private_file(path, gema_fs::CreateMode::CreateNew);
+        let mut file = tokio::fs::File::from_std(file.map_err(storage)?);
         let mut hash = Sha256::new();
         let mut received = 0;
         progress.store(0, Ordering::Relaxed);

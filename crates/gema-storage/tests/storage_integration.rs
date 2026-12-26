@@ -20,22 +20,8 @@ fn file_backed_vault_enforces_secure_permissions_and_persists_settings() {
     let store = VaultStore::open(&db_path, Arc::new(InMemorySecretStore::new()))
         .expect("file vault should open");
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir_mode = fs::metadata(&db_dir)
-            .expect("db dir metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        let file_mode = fs::metadata(&db_path)
-            .expect("db file metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        assert_eq!(file_mode, 0o600);
-    }
+    gema_fs::assert_private(&db_dir);
+    gema_fs::assert_private(&db_path);
 
     assert_eq!(
         store.get_settings().expect("default settings"),

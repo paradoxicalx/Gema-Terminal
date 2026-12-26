@@ -8,6 +8,7 @@ license.workspace = true
 base64.workspace = true
 chrono.workspace = true
 gema-core.workspace = true
+gema-fs.workspace = true
 gema-crypto.workspace = true
 keyring.workspace = true
 rusqlite.workspace = true
@@ -25,4 +26,5 @@ hex.workspace = true
 pbkdf2.workspace = true
 poly1305.workspace = true
 salsa20.workspace = true
+gema-fs = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

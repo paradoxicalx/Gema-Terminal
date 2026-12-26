@@ -1,10 +1,11 @@
 //! Safe XDG / OS paths and private `0600` file persistence for Gema Terminal.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gema_core::GemaError;
+use gema_fs::{create_private_file, CreateMode};
 
 /// Resolves the application data directory, honoring `GEMA_DATA_DIR` first.
 pub fn resolve_data_dir() -> PathBuf {
@@ -79,7 +80,7 @@ pub fn default_ai_logs_dir() -> PathBuf {
     resolve_data_dir().join("logs")
 }
 
-/// Ensures `path` exists with strict owner-only (`0700`) directory permissions on Unix.
+/// Ensures `path` exists with strict owner-only directory permissions (`0700` on Unix).
 pub fn ensure_private_dir(path: &Path) -> Result<(), GemaError> {
     if path.as_os_str().is_empty() {
         return Err(GemaError::Validation(
@@ -87,25 +88,12 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), GemaError> {
         ));
     }
 
-    fs::create_dir_all(path).map_err(|err| {
+    gema_fs::ensure_private_dir(path).map_err(|err| {
         GemaError::Storage(format!(
-            "failed to create directory {}: {err}",
+            "failed to create private directory {}: {err}",
             path.display()
         ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            GemaError::Storage(format!(
-                "failed to restrict permissions on {}: {err}",
-                path.display()
-            ))
-        })?;
-    }
-
-    Ok(())
+    })
 }
 
 /// Resolves the current user's home directory.
@@ -134,33 +122,12 @@ pub fn write_private_file(path: &Path, content: &str) -> Result<(), GemaError> {
         })?;
     }
 
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options
-        .open(path)
+    let mut file = create_private_file(path, CreateMode::Truncate)
         .map_err(|err| GemaError::Storage(format!("failed to open {}: {err}", path.display())))?;
     file.write_all(content.as_bytes())
         .map_err(|err| GemaError::Storage(format!("failed to write {}: {err}", path.display())))?;
     file.flush()
         .map_err(|err| GemaError::Storage(format!("failed to flush {}: {err}", path.display())))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            GemaError::Storage(format!(
-                "failed to restrict permissions on {}: {err}",
-                path.display()
-            ))
-        })?;
-    }
 
     Ok(())
 }
@@ -195,15 +162,27 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_private_file_enforces_owner_only_permissions() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("nested").join("export.lintas.json");
         write_private_file(&file, "{\"format\":\"lintas\"}").expect("write private");
 
-        let mode = fs::metadata(&file).expect("metadata").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        gema_fs::assert_private(&file);
+    }
+
+    #[test]
+    fn export_over_an_open_file_becomes_private() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("export.txt");
+        fs::write(&file, "an older and longer export").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private_file(&file, "new").expect("write private");
+        gema_fs::assert_private(&file);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
     }
 }

@@ -20966,18 +20966,8 @@ mod tests {
         assert!(log.ended_at.is_some());
         assert!(log.byte_count > 0);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&logs_dir).expect("dir").permissions().mode() & 0o777;
-            let file_mode = fs::metadata(&log.file_path)
-                .expect("file")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
-        }
+        gema_fs::assert_private(&logs_dir);
+        gema_fs::assert_private(Path::new(&log.file_path));
 
         let _ = app.update(Message::LogsSelect(log.id.clone()));
         assert!(app.logs_ui.raw_content.contains("\x1b[32m"));
@@ -20998,16 +20988,7 @@ mod tests {
         assert!(!exported.contains('\x1b'));
         assert!(exported.contains("deploy@prod:~$ uname -a"));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let export_mode = fs::metadata(&export_file)
-                .expect("export meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(export_mode, 0o600);
-        }
+        gema_fs::assert_private(&export_file);
 
         // Pinned log must survive ClearUnsaved.
         let _ = app.update(Message::LogsClearUnsaved);
@@ -21520,14 +21501,8 @@ mod tests {
             "tier=critical action=ran result=ok session=\"prod-box\" host=- cmd=\"rm -rf /etc\""
         ));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&audit_dir).unwrap().permissions().mode() & 0o777;
-            let file_mode = fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
-        }
+        gema_fs::assert_private(&audit_dir);
+        gema_fs::assert_private(&log_file);
     }
 
     #[test]

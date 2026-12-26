@@ -10,6 +10,7 @@ gema-ai.workspace = true
 gema-browser.workspace = true
 gema-remote.workspace = true
 gema-core.workspace = true
+gema-fs.workspace = true
 gema-crypto.workspace = true
 gema-protocols.workspace = true
 gema-sftp.workspace = true
@@ -27,4 +28,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gema-fs = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

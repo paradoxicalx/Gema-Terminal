@@ -2,7 +2,6 @@
 //! Never records remote terminal output or API secrets.
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -92,51 +91,21 @@ pub fn escape_audit_field(raw: &str) -> String {
 
 /// Appends an [`AiAuditEntry`] into `<logs_dir>/ai-agent.log` with `0700` dir and `0600` file mode.
 pub fn append_audit_entry(logs_dir: &Path, entry: &AiAuditEntry) -> Result<PathBuf, GemaError> {
-    fs::create_dir_all(logs_dir).map_err(|err| {
+    gema_fs::ensure_private_dir(logs_dir).map_err(|err| {
         GemaError::Storage(format!(
             "failed to create AI audit directory {}: {err}",
             logs_dir.display()
         ))
     })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(logs_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            GemaError::Storage(format!(
-                "failed to restrict permissions on {}: {err}",
-                logs_dir.display()
-            ))
-        })?;
-    }
-
     let file_path = logs_dir.join("ai-agent.log");
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(&file_path).map_err(|err| {
-        GemaError::Storage(format!(
-            "failed to open AI audit log {}: {err}",
-            file_path.display()
-        ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+    let mut file =
+        gema_fs::create_private_file(&file_path, gema_fs::CreateMode::Append).map_err(|err| {
             GemaError::Storage(format!(
-                "failed to restrict permissions on {}: {err}",
+                "failed to open AI audit log {}: {err}",
                 file_path.display()
             ))
         })?;
-    }
 
     let host_part = match &entry.host {
         Some(h) => escape_audit_field(h),
@@ -207,17 +176,11 @@ mod tests {
         )
         .expect("append");
 
-        let content = fs::read_to_string(&path).expect("read audit");
+        let content = std::fs::read_to_string(&path).expect("read audit");
         assert!(content.contains("mode=readonly tier=read action=ran result=ok"));
         assert!(content.contains("cmd=\"uname -a\""));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&audit_dir).unwrap().permissions().mode() & 0o777;
-            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
-        }
+        gema_fs::assert_private(&audit_dir);
+        gema_fs::assert_private(&path);
     }
 }

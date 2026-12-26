@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+gema-fs.workspace = true
 hex.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 ring = "0.17"
@@ -16,4 +17,5 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
+gema-fs = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

@@ -1,8 +1,6 @@
 //! Non-blocking session transcript logger enforcing `0700` dirs and `0600` files.
 
-#[cfg(any(unix, test))]
-use std::fs;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,34 +211,12 @@ fn build_log_file_name(session_id: &str) -> String {
 }
 
 fn create_private_log_file(path: &Path) -> Result<File, GemaError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let file = options.open(path).map_err(|err| {
+    gema_fs::create_private_file(path, gema_fs::CreateMode::Truncate).map_err(|err| {
         GemaError::Storage(format!(
             "failed to create session log {}: {err}",
             path.display()
         ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            GemaError::Storage(format!(
-                "failed to restrict permissions on {}: {err}",
-                path.display()
-            ))
-        })?;
-    }
-
-    Ok(file)
+    })
 }
 
 fn run_writer_loop(
@@ -316,26 +292,12 @@ mod tests {
         assert_eq!(finalized.byte_count, 22);
         assert_eq!(logger.bytes_written(), 22);
         assert_eq!(
-            fs::read_to_string(logger.file_path()).expect("read log"),
+            std::fs::read_to_string(logger.file_path()).expect("read log"),
             "\x1b[32mhello\x1b[0m world\r\n"
         );
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&logs_dir)
-                .expect("dir meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            let file_mode = fs::metadata(logger.file_path())
-                .expect("file meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
-        }
+        gema_fs::assert_private(&logs_dir);
+        gema_fs::assert_private(logger.file_path());
     }
 
     #[test]
@@ -366,7 +328,7 @@ mod tests {
         let finalized = logger.finish(&store).expect("finish").expect("row");
         assert_eq!(finalized.byte_count, 12);
         assert_eq!(
-            fs::read_to_string(logger.file_path()).expect("read capped"),
+            std::fs::read_to_string(logger.file_path()).expect("read capped"),
             "0123456789AB"
         );
     }

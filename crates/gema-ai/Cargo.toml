@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 gema-core.workspace = true
+gema-fs.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -17,4 +18,5 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gema-fs = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
