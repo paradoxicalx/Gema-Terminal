@@ -237,6 +237,7 @@ mod tests {
         assert_eq!(list_local_dir(Path::new(r"C:\"), home).unwrap().0, r"C:\");
     }
 
+    #[cfg(unix)]
     fn home_with_folder() -> (tempfile::TempDir, PathPolicyContext) {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join("home/real")).unwrap();
