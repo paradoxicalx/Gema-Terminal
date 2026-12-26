@@ -3,16 +3,18 @@
 
 use std::cell::Cell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSButton, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton,
-    NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification,
-    NSWindowDidUpdateNotification, NSWindowStyleMask,
+    NSWindowDidExitFullScreenNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRunLoop, NSRunLoopCommonModes,
+};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
 /// Prepares a window whose content fills the title bar for a bar of its own, which is
@@ -98,18 +100,42 @@ impl TitleBar {
 /// them again before the next frame is drawn, so they do not flicker.
 fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
     let weak = Weak::new(window);
-    let busy = Cell::new(false);
+    let busy = Rc::new(Cell::new(false));
+    let layout = {
+        let busy = busy.clone();
+        move || {
+            busy.set(true);
+            if let Some(window) = weak.load() {
+                if let Some(title_bar) = TitleBar::of(&window) {
+                    title_bar.layout(&window, bar_height);
+                }
+            }
+            busy.set(false);
+        }
+    };
+    let planned = Rc::new(Cell::new(false));
+    let later = {
+        let (planned, layout) = (planned.clone(), layout.clone());
+        RcBlock::new(move || {
+            planned.set(false);
+            layout();
+        })
+    };
     let again = RcBlock::new(move |_: NonNull<NSNotification>| {
-        // Moving a view sends the same notification again.
-        if busy.replace(true) {
+        // Moving a view here sends the same notification again.
+        if busy.get() {
             return;
         }
-        if let Some(window) = weak.load() {
-            if let Some(title_bar) = TitleBar::of(&window) {
-                title_bar.layout(&window, bar_height);
+        layout();
+        // A new title moves the zoom button once more after its notification, without
+        // telling anyone. So look again when macOS is done, even if no event follows.
+        if !planned.replace(true) {
+            // SAFETY: the block is only used on the main thread, which is this one.
+            unsafe {
+                NSRunLoop::mainRunLoop()
+                    .performInModes_block(&NSArray::from_slice(&[NSRunLoopCommonModes]), &later);
             }
         }
-        busy.set(false);
     });
     let center = NSNotificationCenter::defaultCenter();
     // SAFETY: AppKit sends these notifications on the main thread, and without a queue
@@ -119,9 +145,6 @@ fn keep_centred(window: &NSWindow, title_bar: &TitleBar, bar_height: f64) {
         for name in [
             NSWindowDidResizeNotification,
             NSWindowDidExitFullScreenNotification,
-            // Sent before each wait for an event. A new title moves the zoom button
-            // once more after its own notification, and only this one sees that.
-            NSWindowDidUpdateNotification,
         ] {
             center.addObserverForName_object_queue_usingBlock(
                 Some(name),

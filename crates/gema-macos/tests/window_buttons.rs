@@ -11,7 +11,7 @@ fn main() {
     use objc2_app_kit::{
         NSApplication, NSBackingStoreType, NSWindow, NSWindowButton, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
     use raw_window_handle::{AppKitWindowHandle, RawWindowHandle, WindowHandle};
 
     const BAR: f64 = 42.0;
@@ -33,7 +33,7 @@ fn main() {
     }
 
     let mtm = MainThreadMarker::new().expect("main thread");
-    let app = NSApplication::sharedApplication(mtm);
+    let _app = NSApplication::sharedApplication(mtm);
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
@@ -57,8 +57,8 @@ fn main() {
 
     let centred = |when: &str| {
         window.layoutIfNeeded();
-        // The event loop of an app does this before it waits for the next event.
-        app.updateWindows();
+        // Like an app that is idle: no event follows that would correct anything.
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
         let middles = middles(&window);
         println!("{when}: {middles:?}");
         assert!(
