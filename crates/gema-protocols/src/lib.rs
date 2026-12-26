@@ -12,7 +12,7 @@ pub use telnet::{TelnetConfig, TelnetProtocol, TelnetSession};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use gema_core::{GemaError, SessionEvent, TermSize};
@@ -54,8 +54,9 @@ impl Default for LocalPtyConfig {
 
 /// Active local PTY session backed by `portable-pty` and a bounded Tokio event channel.
 pub struct LocalPtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// Empty once the console of an ended Windows program is closed.
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     events_rx: Option<mpsc::Receiver<SessionEvent>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -106,6 +107,36 @@ impl LocalPtySession {
             .take_writer()
             .map_err(|err| GemaError::Pty(format!("failed to take PTY writer: {err}")))?;
 
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let writer = Arc::new(Mutex::new(Some(writer)));
+
+        let mut wait_for_exit = move || match child.wait() {
+            Ok(status) => i32::try_from(status.exit_code()).ok(),
+            Err(err) => {
+                tracing::debug!(error = %err, "failed waiting for PTY child exit");
+                None
+            }
+        };
+        // Windows keeps the output open after the program has ended. Closing the
+        // console prints what is left and then ends the output.
+        #[cfg(windows)]
+        let wait_for_exit = {
+            let master = Arc::clone(&master);
+            let (code_tx, code_rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("gema-pty-wait".to_string())
+                .spawn(move || {
+                    let _ = code_tx.send(wait_for_exit());
+                    let console = master.lock().map(|mut guard| guard.take());
+                    drop(console);
+                })
+                .map_err(|err| GemaError::Pty(format!("failed to spawn PTY wait thread: {err}")))?;
+            move || code_rx.recv().ok().flatten()
+        };
+
+        #[cfg(windows)]
+        let (reply_to, mut cursor_query) = (Arc::clone(&writer), CursorQuery::default());
+
         let (tx, rx) = mpsc::channel(capacity);
         let reader_thread = std::thread::Builder::new()
             .name("gema-pty-reader".to_string())
@@ -115,10 +146,19 @@ impl LocalPtySession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx
-                                .blocking_send(SessionEvent::Output(buf[..n].to_vec()))
-                                .is_err()
-                            {
+                            #[cfg(windows)]
+                            if cursor_query.found_in(&buf[..n]) {
+                                if let Ok(mut guard) = reply_to.lock() {
+                                    if let Some(writer) = guard.as_mut() {
+                                        let _ = writer.write_all(b"\x1b[1;1R");
+                                        let _ = writer.flush();
+                                    }
+                                }
+                            }
+                            let sent = tx.blocking_send(SessionEvent::Output(buf[..n].to_vec()));
+                            // Closing a Windows console waits until its output is
+                            // read, so keep reading there.
+                            if sent.is_err() && !cfg!(windows) {
                                 break;
                             }
                         }
@@ -136,20 +176,14 @@ impl LocalPtySession {
                     }
                 }
 
-                let exit_code = match child.wait() {
-                    Ok(status) => i32::try_from(status.exit_code()).ok(),
-                    Err(err) => {
-                        tracing::debug!(error = %err, "failed waiting for PTY child exit");
-                        None
-                    }
-                };
+                let exit_code = wait_for_exit();
                 let _ = tx.blocking_send(SessionEvent::Exited(exit_code));
             })
             .map_err(|err| GemaError::Pty(format!("failed to spawn PTY reader thread: {err}")))?;
 
         Ok(Self {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(Some(writer)),
+            master,
+            writer,
             killer: Mutex::new(killer),
             events_rx: Some(rx),
             reader_thread: Some(reader_thread),
@@ -178,6 +212,8 @@ impl LocalPtySession {
             .lock()
             .map_err(|_| GemaError::Pty("PTY master lock poisoned".to_string()))?;
         guard
+            .as_ref()
+            .ok_or(GemaError::ChannelClosed)?
             .resize(PtySize {
                 rows: size.rows,
                 cols: size.cols,
@@ -227,6 +263,37 @@ impl Drop for LocalPtySession {
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Finds the question for the cursor position that a Windows console asks when it
+/// starts. It prints nothing until it gets an answer. Later questions come from
+/// programs, and the console answers those itself.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CursorQuery {
+    done: bool,
+    /// The end of the previous chunk, in case the question is cut in two.
+    tail: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl CursorQuery {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+
+    /// `true` once, for the chunk that completes the question.
+    fn found_in(&mut self, chunk: &[u8]) -> bool {
+        if self.done {
+            return false;
+        }
+        self.tail.extend_from_slice(chunk);
+        self.done = self
+            .tail
+            .windows(Self::QUERY.len())
+            .any(|bytes| bytes == Self::QUERY);
+        let keep = self.tail.len().saturating_sub(Self::QUERY.len() - 1);
+        self.tail.drain(..keep);
+        self.done
     }
 }
 
@@ -288,6 +355,15 @@ mod tests {
                 SessionEvent::TitleChanged(_) => {}
             }
         }
+    }
+
+    #[test]
+    fn the_console_question_is_answered_once() {
+        let mut query = CursorQuery::default();
+        assert!(!query.found_in(b"\x1b[?25l\x1b["));
+        assert!(!query.found_in(b"6"));
+        assert!(query.found_in(b"n rest"));
+        assert!(!query.found_in(b"\x1b[6n"));
     }
 
     #[tokio::test]
