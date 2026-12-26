@@ -98,22 +98,35 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), GemaError> {
 
 /// Resolves the current user's home directory.
 pub fn user_home_dir() -> PathBuf {
-    let (home, profile) = (
-        std::env::var("HOME").ok(),
-        std::env::var("USERPROFILE").ok(),
-    );
-    user_home_dir_from(cfg!(windows), home.as_deref(), profile.as_deref())
+    home_dirs().0
 }
 
-/// Tools such as Git set `HOME` on Windows, sometimes to another folder.
-fn user_home_dir_from(windows: bool, home: Option<&str>, profile: Option<&str>) -> PathBuf {
+/// `HOME` on Windows, when it is not the profile folder. Tools such as Git keep
+/// their keys and settings there, so the path policy must protect both.
+pub fn other_home_dir() -> Option<PathBuf> {
+    home_dirs().1
+}
+
+fn home_dirs() -> (PathBuf, Option<PathBuf>) {
+    let get = |name| std::env::var(name).ok();
+    let (home, profile) = (get("HOME"), get("USERPROFILE"));
+    home_dirs_from(cfg!(windows), home.as_deref(), profile.as_deref())
+}
+
+fn home_dirs_from(
+    windows: bool,
+    home: Option<&str>,
+    profile: Option<&str>,
+) -> (PathBuf, Option<PathBuf>) {
     let order = if windows {
         [profile, home]
     } else {
         [home, profile]
     };
-    let dir = order.into_iter().flatten().find(|dir| !dir.is_empty());
-    PathBuf::from(dir.unwrap_or("."))
+    let mut dirs = order.into_iter().flatten().filter(|dir| !dir.is_empty());
+    let main = dirs.next().unwrap_or(".");
+    let other = dirs.next().filter(|dir| windows && *dir != main);
+    (PathBuf::from(main), other.map(PathBuf::from))
 }
 
 /// Writes sensitive export data to `path` with strict owner-only (`0600`) file permissions.
@@ -176,12 +189,16 @@ mod tests {
     #[test]
     fn home_is_the_profile_folder_on_windows() {
         let (home, profile) = (Some("H:/"), Some("C:/Users/u"));
-        let from = |windows, home, profile| user_home_dir_from(windows, home, profile);
-        // Other programs keep their keys in the profile, whatever HOME says.
-        assert_eq!(from(true, home, profile), PathBuf::from("C:/Users/u"));
-        assert_eq!(from(true, home, None), PathBuf::from("H:/"));
-        assert_eq!(from(false, home, profile), PathBuf::from("H:/"));
-        assert_eq!(from(false, Some(""), None), PathBuf::from("."));
+        let path = PathBuf::from;
+        // Windows tools use the profile, and tools such as Git may use HOME.
+        assert_eq!(
+            home_dirs_from(true, home, profile),
+            (path("C:/Users/u"), Some(path("H:/")))
+        );
+        assert_eq!(home_dirs_from(true, home, None), (path("H:/"), None));
+        assert_eq!(home_dirs_from(true, home, home), (path("H:/"), None));
+        assert_eq!(home_dirs_from(false, home, profile), (path("H:/"), None));
+        assert_eq!(home_dirs_from(false, Some(""), None), (path("."), None));
     }
 
     #[test]

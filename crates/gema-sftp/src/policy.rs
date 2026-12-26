@@ -12,6 +12,8 @@ use gema_core::GemaError;
 pub struct PathPolicyContext {
     pub home: PathBuf,
     pub user_data: PathBuf,
+    /// Another folder that some programs use as home, see [`Self::with_other_home`].
+    other_home: Option<PathBuf>,
 }
 
 impl PathPolicyContext {
@@ -19,7 +21,15 @@ impl PathPolicyContext {
         Self {
             home: home.into(),
             user_data: user_data.into(),
+            other_home: None,
         }
+    }
+
+    /// Protects the keys and startup files in a second home folder as well.
+    #[must_use]
+    pub fn with_other_home(mut self, other_home: Option<PathBuf>) -> Self {
+        self.other_home = other_home;
+        self
     }
 }
 
@@ -396,24 +406,32 @@ fn is_protected_system_write_path(path: &str, os: Os) -> bool {
 
 /// The rules for one user, in the form of [`rule_form`].
 struct Rules {
-    home: String,
+    homes: Vec<String>,
     user_data: String,
     os: Os,
 }
 
 impl Rules {
-    fn new(home: &str, user_data: &str, os: Os) -> Self {
+    fn new(homes: &[&str], user_data: &str, os: Os) -> Self {
         Self {
-            home: rule_form(home, os).trim_end_matches('/').to_string(),
+            homes: homes
+                .iter()
+                .map(|home| rule_form(home, os).trim_end_matches('/').to_string())
+                .collect(),
             user_data: rule_form(user_data, os),
             os,
         }
     }
 
     fn in_home(&self, path: &str, names: &[&str]) -> bool {
-        names
+        self.homes
             .iter()
-            .any(|name| is_inside(&format!("{}/{}", self.home, rule_form(name, self.os)), path))
+            .filter_map(|home| after_dir(path, home)?.strip_prefix('/'))
+            .any(|rest| {
+                names
+                    .iter()
+                    .any(|name| is_inside(&rule_form(name, self.os), rest))
+            })
     }
 
     fn blocks_read(&self, path: &str) -> bool {
@@ -503,8 +521,21 @@ fn resolve_links(typed: &Path) -> Result<Resolved, GemaError> {
 }
 
 fn rules(ctx: &PathPolicyContext) -> Rules {
+    let mut homes = vec![canonicalize_with_ancestor(&ctx.home)];
+    if let Some(other) = &ctx.other_home {
+        // Resolving a network path would contact that server on every check.
+        let network = Os::current() == Os::Windows
+            && rule_form(&other.to_string_lossy(), Os::Windows).starts_with("//");
+        homes.push(if network {
+            other.clone()
+        } else {
+            canonicalize_with_ancestor(other)
+        });
+    }
+    let homes: Vec<_> = homes.iter().map(|home| home.to_string_lossy()).collect();
+    let homes: Vec<&str> = homes.iter().map(AsRef::as_ref).collect();
     Rules::new(
-        &canonicalize_with_ancestor(&ctx.home).to_string_lossy(),
+        &homes,
         &canonicalize_with_ancestor(&ctx.user_data).to_string_lossy(),
         Os::current(),
     )
@@ -594,8 +625,24 @@ mod tests {
             ),
             Os::Linux => ("/home/u", "/home/u/.local/share/gema-terminal"),
         };
-        let rules = Rules::new(home, user_data, os);
+        let rules = Rules::new(&[home], user_data, os);
         (rules.blocks_read(path), rules.blocks_write(path))
+    }
+
+    #[test]
+    fn a_second_home_folder_is_protected_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let [home, other] = ["home", "other"].map(|name| temp.path().join(name));
+        for dir in [&home, &other] {
+            fs::create_dir_all(dir.join(".ssh")).unwrap();
+        }
+        let ctx = PathPolicyContext::new(&home, temp.path().join("data"))
+            .with_other_home(Some(other.clone()));
+        for dir in [&home, &other] {
+            assert!(assert_local_read_allowed(&dir.join(".ssh/key"), &ctx).is_err());
+            assert!(assert_local_write_allowed(&dir.join(".bashrc"), &ctx).is_err());
+            assert!(assert_local_write_allowed(&dir.join("notes"), &ctx).is_ok());
+        }
     }
 
     #[test]

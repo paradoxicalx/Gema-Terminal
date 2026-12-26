@@ -106,8 +106,8 @@ use crate::input::{
     ShortcutHint, TerminalShortcut,
 };
 use crate::paths::{
-    default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, resolve_data_dir,
-    user_home_dir, write_private_file,
+    default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, other_home_dir,
+    resolve_data_dir, user_home_dir, write_private_file,
 };
 use crate::session_bridge::{
     BridgeEvent, ExecShellKind, HopLaunchSpec, PendingAiApproval, PendingPrompt, PromptKind,
@@ -1715,6 +1715,7 @@ impl SftpState {
 
     pub fn policy_ctx(&self) -> PathPolicyContext {
         PathPolicyContext::new(&self.home_dir, &self.user_data_dir)
+            .with_other_home(other_home_dir())
     }
 }
 
@@ -16624,7 +16625,8 @@ impl GemaApp {
                     self.set_toast(ToastTone::Warning, msg);
                     return Task::none();
                 }
-                let policy_ctx = PathPolicyContext::new(user_home_dir(), resolve_data_dir());
+                let policy_ctx = PathPolicyContext::new(user_home_dir(), resolve_data_dir())
+                    .with_other_home(other_home_dir());
                 let safe_path = match assert_local_read_allowed(Path::new(&raw), &policy_ctx) {
                     Ok(p) => p,
                     Err(err) => {
