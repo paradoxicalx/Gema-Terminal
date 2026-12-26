@@ -2758,9 +2758,11 @@ impl CaptureTracker {
                  echo __GEMA_CAP_{nonce}_%errorlevel%__\r",
                 typed_text(command)
             ),
+            // A line with a syntax error does not run at all and can leave `$?` true, so
+            // the first line also notes that it ran.
             ExecShellKind::PowerShell => format!(
-                "'__GEMA_CAP_{nonce}_BEGIN__'; $global:LASTEXITCODE = 0; {}\r\
-                 \"__GEMA_CAP_{nonce}_$(if ($?) {{0}} elseif ($LASTEXITCODE) {{$LASTEXITCODE}} else {{1}})__\"\r",
+                "'__GEMA_CAP_{nonce}_BEGIN__'; $global:GemaRan = '{nonce}'; $global:LASTEXITCODE = 0; {}\r\
+                 \"__GEMA_CAP_{nonce}_$(if ($?) {{[int]($GemaRan -ne '{nonce}')}} elseif ($LASTEXITCODE) {{$LASTEXITCODE}} else {{1}})__\"\r",
                 typed_text(command)
             ),
             ExecShellKind::RouterOs => {
@@ -3237,6 +3239,8 @@ mod tests {
         assert_eq!(typed.matches('\r').count(), 2);
         assert!(typed.contains("; Get-Date\r"));
         assert!(!typed.contains('\n'));
+        assert_eq!(typed.matches("$global:GemaRan = '7_1'").count(), 1);
+        assert_eq!(typed.matches("$GemaRan -ne '7_1'").count(), 1);
     }
 
     /// Bytes as a Windows console sends them: cursor moves instead of blank lines and

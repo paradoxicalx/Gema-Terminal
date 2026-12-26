@@ -21564,9 +21564,9 @@ mod tests {
         let content = fs::read_to_string(&log_file).expect("read audit log");
         assert!(content.contains("tier=read action=held"));
         assert!(content.contains("tier=critical action=held"));
-        assert!(content.contains(
-            "tier=read action=ran result=ok session=\"prod-box\" host=- cmd=\"free -m\""
-        ));
+        assert!(content.contains(&format!(
+            "tier=read action=ran result=ok session=\"prod-box\" host=- cmd=\"{safe}\""
+        )));
         assert!(content.contains(
             "tier=critical action=ran result=ok session=\"prod-box\" host=- cmd=\"rm -rf /etc\""
         ));
