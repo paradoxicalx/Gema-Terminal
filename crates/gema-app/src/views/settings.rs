@@ -1434,6 +1434,9 @@ fn view_about_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Me
             text("A fast, native Rust desktop SSH and multi-protocol terminal client. Hosts, SFTP, port forwarding, snippets and notes in one place, with optional end-to-end encrypted sync to your self-hosted team server.")
                 .size(13.0)
                 .color(palette.fg_muted),
+            text("Includes the fonts Open Sans (© The Open Sans Project Authors) and Noto Sans Mono (© The Noto Project Authors) under the SIL Open Font License 1.1, openfontlicense.org.")
+                .size(11.5)
+                .color(palette.fg_muted),
             row![
                 ghost_btn(
                     Some(icons::COPY),
