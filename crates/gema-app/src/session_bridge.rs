@@ -598,12 +598,16 @@ impl ExecShellKind {
         }
     }
 
-    /// Recognizes the standard prompts `C:\folder>` and `PS C:\folder>`.
+    /// Recognizes the standard prompts `C:\folder>` and `PS C:\folder>`, and the
+    /// `user@computer C:\folder>` of the SSH server of Windows.
     pub fn from_windows_prompt(line: &str) -> Option<Self> {
         let line = line.trim();
         let (kind, path) = match line.strip_prefix("PS ") {
             Some(path) => (Self::PowerShell, path),
-            None => (Self::Cmd, line),
+            None => match line.split_once(' ') {
+                Some((user, path)) if user.contains('@') => (Self::Cmd, path),
+                _ => (Self::Cmd, line),
+            },
         };
         let bytes = path.as_bytes();
         (bytes.first().is_some_and(u8::is_ascii_alphabetic)
@@ -2767,9 +2771,13 @@ impl CaptureTracker {
             // code of an earlier command. The variable keeps programs of the current folder
             // from taking the place of system programs.
             ExecShellKind::Cmd => format!(
-                "echo __GEMA_CAP_{nonce}_BEGIN__& set \"NoDefaultCurrentDirectoryInExePath=1\"& \
+                "echo __GEMA_CAP_{nonce}_BEGIN__& \
+                 (if not defined NoDefaultCurrentDirectoryInExePath \
+                 set \"NoDefaultCurrentDirectoryInExePath=gema\")& \
                  (call ) & {}\r\
-                 echo __GEMA_CAP_{nonce}_%errorlevel%__& set \"NoDefaultCurrentDirectoryInExePath=\"\r",
+                 echo __GEMA_CAP_{nonce}_%errorlevel%__& \
+                 (if \"%NoDefaultCurrentDirectoryInExePath%\"==\"gema\" \
+                 set \"NoDefaultCurrentDirectoryInExePath=\")\r",
                 typed_text(command)
             ),
             // A line with a syntax error does not run at all and can leave `$?` true, so
@@ -3106,6 +3114,11 @@ mod tests {
         assert_eq!(kind("CMD.EXE", true, r"PS C:\Users\u>"), PowerShell);
         assert_eq!(kind("powershell.exe", true, r"C:\Users\u>"), Cmd);
         assert_eq!(kind("cmd.exe", true, "text > more"), Cmd);
+        // The SSH server of Windows puts the user and the computer first.
+        let prompt = ExecShellKind::from_windows_prompt;
+        assert_eq!(prompt(r"corp\u@PC C:\Users\u>"), Some(Cmd));
+        assert_eq!(prompt(r"u@PC C:\Program Files>"), Some(Cmd));
+        assert_eq!(prompt(r"see C:\Users\u>"), None);
         assert_eq!(kind(r"C:\Program Files\Git\bin\bash.exe", true, ""), Posix);
         // Elsewhere the prompt proves nothing: any program can print it.
         assert_eq!(kind("/bin/bash", false, r"PS C:\Users\u>"), Posix);
@@ -3217,9 +3230,17 @@ mod tests {
                 &format!("cd /d \"{}\"", dir.path().display()),
                 "whoami",
                 r".\whoami",
+                // Afterwards the user's own setting is back.
+                "set \"NoDefaultCurrentDirectoryInExePath=mine\"",
+                "ver",
+                "set NoDefaultCurrentDirectoryInExePath",
             ],
         )
         .await;
+        assert_eq!(
+            results[5].output, "NoDefaultCurrentDirectoryInExePath=mine",
+            "{results:?}"
+        );
         assert_eq!(results[1].exit_code, Some(0), "{results:?}");
         assert!(!results[1].output.contains("planted"), "{results:?}");
         assert_eq!(results[2], done("planted", 0));
@@ -3273,9 +3294,13 @@ mod tests {
         let wrap = CaptureTracker::wrap_command_for_shell;
         assert_eq!(
             wrap("dir\t/b\u{1b}\r\nver", "7_1", ExecShellKind::Cmd),
-            "echo __GEMA_CAP_7_1_BEGIN__& set \"NoDefaultCurrentDirectoryInExePath=1\"& \
+            "echo __GEMA_CAP_7_1_BEGIN__& \
+             (if not defined NoDefaultCurrentDirectoryInExePath \
+             set \"NoDefaultCurrentDirectoryInExePath=gema\")& \
              (call ) & dir /b\rver\r\
-             echo __GEMA_CAP_7_1_%errorlevel%__& set \"NoDefaultCurrentDirectoryInExePath=\"\r"
+             echo __GEMA_CAP_7_1_%errorlevel%__& \
+             (if \"%NoDefaultCurrentDirectoryInExePath%\"==\"gema\" \
+             set \"NoDefaultCurrentDirectoryInExePath=\")\r"
         );
         let typed = wrap("Get-Date", "7_1", ExecShellKind::PowerShell);
         assert_eq!(typed.matches('\r').count(), 2);
