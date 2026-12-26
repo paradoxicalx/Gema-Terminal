@@ -87,3 +87,7 @@ features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen-futures]
 version = "0.4"
+
+# Not our code: new lints must not break the workspace checks.
+[lints.clippy]
+all = "allow"

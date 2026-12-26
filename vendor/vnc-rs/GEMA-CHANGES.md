@@ -9,7 +9,7 @@ What differs from upstream:
   the decompressor for every pixel, which took about 0.1 s per Full HD screen.
 - `src/codec/zrle.rs`: `push_pixel` copies 4-byte pixels with a fixed size.
 - `Cargo.toml`: normalised by crates.io; the dev-dependencies used only by the
-  README example and the release profile are removed.
+  README example and the release profile are removed, and clippy is turned off.
 - `rustfmt.toml` turns formatting off; CI files and `Cargo.lock` are left out.
 
 To update: copy the new release here and apply the two codec changes again, then run
