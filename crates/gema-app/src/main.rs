@@ -1,6 +1,7 @@
 //! Gema Terminal desktop entrypoint (Iced 0.14 + wgpu + alacritty_terminal).
 
 mod ai_files;
+mod fonts;
 mod icons;
 mod input;
 mod os_badge;
@@ -24,6 +25,7 @@ fn main() -> iced::Result {
         .settings(iced::Settings {
             id: Some(icons::APP_ID.to_string()),
             default_text_size: iced::Pixels(14.0),
+            fonts: fonts::bundled(),
             ..iced::Settings::default()
         })
         .run()

@@ -280,4 +280,4 @@ Issues and pull requests are welcome. Please start with an issue for larger chan
 
 ## License
 
-MIT, as declared in [Cargo.toml](Cargo.toml). The code in `vendor/vnc-rs` is available under [MIT](vendor/vnc-rs/LICENSE-MIT) or [Apache 2.0](vendor/vnc-rs/LICENSE-APACHE).
+MIT, as declared in [Cargo.toml](Cargo.toml). The code in `vendor/vnc-rs` is available under [MIT](vendor/vnc-rs/LICENSE-MIT) or [Apache 2.0](vendor/vnc-rs/LICENSE-APACHE). The [bundled fonts](crates/gema-app/assets/fonts), Open Sans and Noto Sans Mono, are available under the SIL Open Font License 1.1.
