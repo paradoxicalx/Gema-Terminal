@@ -62,7 +62,6 @@ const READ: &[&str] = &[
     "get-command",
     "get-computerinfo",
     "get-date",
-    "get-hotfix",
     "get-location",
     "get-netipaddress",
     "get-netipconfiguration",
@@ -89,7 +88,18 @@ const READ: &[&str] = &[
 /// Read the contents of files, so they must name each file.
 const READ_CONTENTS: &[&str] = &["find", "findstr", "get-content", "select-string", "type"];
 
-const SENSITIVE: &[&str] = &["system32\\config", "ntuser", "unattend", "sysprep"];
+const SENSITIVE: &[&str] = &[
+    "system32\\config",
+    "ntuser",
+    "unattend",
+    "sysprep",
+    // Folders in `AppData` that the path policy of the file tools refuses too.
+    "microsoft\\protect",
+    "microsoft\\crypto",
+    "microsoft\\vault",
+    "gcloud",
+    "github cli",
+];
 
 pub(crate) fn classify(cmd: &str) -> CommandClassification {
     let text = cmd.trim();
@@ -207,6 +217,8 @@ fn classify_segment(words: &[String], first: bool) -> CommandClassification {
         // The GNU programs of these names write and delete files with `-` options.
         "tree" => !args.iter().any(|a| a.starts_with('-')),
         "hostname" | "sort" => args.is_empty(),
+        // `-IPAddress` and `-__Server` are other names of `-ComputerName`.
+        "get-hotfix" => !args.iter().any(|a| a.starts_with('-') && a != "-id"),
         "ipconfig" => args.is_empty() || (args.len() == 1 && arg(0) == "/all"),
         "nslookup" => !args.is_empty(),
         "ping" => !args.iter().any(|a| matches!(a.as_str(), "-t" | "/t")),
@@ -253,7 +265,8 @@ fn argument_is_plain(arg: &str) -> bool {
     let short_name = bytes
         .windows(2)
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit());
-    if slashes.contains("\\\\") || short_name {
+    // `\??\` opens the same paths as `\\?\`.
+    if slashes.contains("\\\\") || slashes.contains("\\??") || short_name {
         return false;
     }
     if let Some((before, after)) = arg.split_once(':') {
@@ -267,8 +280,10 @@ fn argument_is_plain(arg: &str) -> bool {
             return false;
         }
     }
-    // PowerShell accepts shortened names: `-c` can be `-ComputerName`.
-    !arg.starts_with("-c") || matches!(arg, "-context" | "-count")
+    // PowerShell accepts shortened names: `-c` can be `-ComputerName` or `-CimSession`,
+    // which is also called `-Session`.
+    let session = arg.len() > 1 && "-session".starts_with(arg);
+    !session && (!arg.starts_with("-c") || matches!(arg, "-context" | "-count"))
 }
 
 fn git_is_read_only(args: &[String]) -> bool {
