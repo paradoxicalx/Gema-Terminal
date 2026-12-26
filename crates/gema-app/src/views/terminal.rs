@@ -842,6 +842,7 @@ fn view_pane_body_inner<'a>(
                     is_focused: term_kbd_focused,
                     autocomplete_open: show_autocomplete,
                     autocomplete_navigating: show_autocomplete && session.autocomplete.navigating,
+                    font: &app.terminal_font,
                     font_size: f32::from(app.settings.terminal_font_size),
                     line_height: app.settings.terminal_line_height,
                     cursor_style: app.settings.cursor_style,
@@ -1475,13 +1476,6 @@ fn view_terminal_drawer<'a>(
         }
         TerminalDrawerTab::Metrics => view_health_card(app, palette, tab.id, focused),
         TerminalDrawerTab::Themes => {
-            let font_short = app
-                .settings
-                .terminal_font_family
-                .split(',')
-                .next()
-                .unwrap_or("Mono")
-                .trim();
             let font_row = container(
                 row![
                     column![
@@ -1491,7 +1485,7 @@ fn view_terminal_drawer<'a>(
                             .color(palette.fg_muted),
                         text(format!(
                             "{} · {}px",
-                            truncate_ellipsis(font_short, 16),
+                            truncate_ellipsis(app.terminal_font.name(), 16),
                             app.settings.terminal_font_size
                         ))
                         .size(12.5)
@@ -2680,6 +2674,7 @@ fn view_autocomplete_popup<'a>(
         .min(suggestions.len().saturating_sub(1));
 
     let (cell_w, cell_h) = terminal_cell_metrics(
+        &app.terminal_font,
         f32::from(app.settings.terminal_font_size),
         app.settings.terminal_line_height,
     );

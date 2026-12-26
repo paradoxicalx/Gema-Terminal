@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 fonts-open-sans fonts-noto-mono
+        run: sudo apt-get update && sudo apt-get install -y xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 fonts-open-sans fonts-noto-mono fonts-inconsolata
       # ci.yml does not build this feature.
       - if: runner.os == 'Linux'
         run: |

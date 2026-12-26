@@ -116,6 +116,7 @@ use crate::session_bridge::{
     VncTunnelPlan,
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
+use crate::terminal_font::TerminalFont;
 use crate::terminal_view::TerminalMessage;
 use crate::theme::{resolve_terminal_theme, TerminalThemeDef, ThemeMode, TERMINAL_THEMES};
 use crate::views;
@@ -3650,6 +3651,8 @@ pub struct GemaApp {
     pub hermes: HermesUiState,
     pub hermes_service: HermesService,
     pub settings: Settings,
+    /// The font that `settings.terminal_font_family` leads to on this computer.
+    pub terminal_font: TerminalFont,
     pub selected_group_id: Option<String>,
     pub hovered_group_id: Option<String>,
     pub selected_host_id: Option<String>,
@@ -3855,6 +3858,7 @@ impl GemaApp {
             ai_current_context_key: "workspace".to_string(),
             hermes: HermesUiState::default(),
             hermes_service: HermesService::default(),
+            terminal_font: TerminalFont::from_setting(&settings.terminal_font_family),
             settings,
             selected_group_id: None,
             hovered_group_id: None,
@@ -4282,7 +4286,7 @@ impl GemaApp {
         }
         if let Ok(settings) = self.store.get_settings() {
             self.theme_mode = ThemeMode::from_preference(settings.theme);
-            self.settings = settings;
+            self.set_settings(settings);
         }
         self.sync_realtime_ws();
         self.clear_all_terminal_caches();
@@ -6090,11 +6094,18 @@ impl GemaApp {
         match self.store.save_settings(&next) {
             Ok(()) => {
                 self.theme_mode = ThemeMode::from_preference(next.theme);
-                self.settings = next;
+                self.set_settings(next);
                 self.clear_all_terminal_caches();
             }
             Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
         }
+    }
+
+    fn set_settings(&mut self, settings: Settings) {
+        if settings.terminal_font_family != self.settings.terminal_font_family {
+            self.terminal_font = TerminalFont::from_setting(&settings.terminal_font_family);
+        }
+        self.settings = settings;
     }
 
     fn clear_all_terminal_caches(&mut self) {
@@ -19208,6 +19219,29 @@ mod tests {
             VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("mem"),
         );
         GemaApp::new_with_store(store).0
+    }
+
+    #[test]
+    fn the_terminal_uses_the_font_from_settings() {
+        let _ = crate::terminal_font::tests::narrow_font(); // makes it installed
+        let mut app = test_app();
+        assert_eq!(app.terminal_font.name(), "Noto Sans Mono");
+
+        let _ = app.update(Message::SetTerminalFontPreset("Gema Test Mono".into()));
+        assert_eq!(app.terminal_font.name(), "Gema Test Mono");
+
+        let _ = app.update(Message::SettingsFontFamilyInput("No Such Font".into()));
+        let _ = app.update(Message::CommitTerminalSettings);
+        assert_eq!(app.terminal_font.name(), "Noto Sans Mono");
+
+        // Saved by another window, an import or an earlier run.
+        let mut saved = app.settings.clone();
+        saved.terminal_font_family = "Gema Test Mono".into();
+        app.store.save_settings(&saved).unwrap();
+        app.refresh_vault();
+        assert_eq!(app.terminal_font.name(), "Gema Test Mono");
+        let restarted = GemaApp::new_with_store(app.store.clone()).0;
+        assert_eq!(restarted.terminal_font.name(), "Gema Test Mono");
     }
 
     #[test]

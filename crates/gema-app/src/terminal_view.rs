@@ -9,9 +9,10 @@ use iced::mouse;
 use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry, Path, Program, Text};
 use iced::widget::pane_grid;
 use iced::window;
-use iced::{font, Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::input::{translate_key_event_full, KeyAction};
+use crate::terminal_font::TerminalFont;
 use crate::theme::{resolve_cell_color_with_theme, TerminalThemeDef};
 
 pub const TERMINAL_PADDING_X: f32 = 6.0;
@@ -19,9 +20,9 @@ pub const TERMINAL_PADDING_Y: f32 = 4.0;
 const PADDING_X: f32 = TERMINAL_PADDING_X;
 const PADDING_Y: f32 = TERMINAL_PADDING_Y;
 
-/// Computes rendered cell `(width, height)` in logical pixels from font size and line height.
-pub fn terminal_cell_metrics(font_size: f32, line_height: f32) -> (f32, f32) {
-    let cell_width = (font_size * 0.6).max(6.0);
+/// Computes rendered cell `(width, height)` in logical pixels from font, size and line height.
+pub fn terminal_cell_metrics(font: &TerminalFont, font_size: f32, line_height: f32) -> (f32, f32) {
+    let cell_width = font.cell_width(font_size);
     let lh = line_height.clamp(1.0, 2.0);
     let cell_height = (font_size * lh * 1.13).round().max(12.0);
     (cell_width, cell_height)
@@ -158,6 +159,7 @@ pub struct TerminalCanvas<'a> {
     pub is_focused: bool,
     pub autocomplete_open: bool,
     pub autocomplete_navigating: bool,
+    pub font: &'a TerminalFont,
     pub font_size: f32,
     pub line_height: f32,
     pub cursor_style: CursorStylePref,
@@ -172,7 +174,7 @@ pub struct TerminalCanvas<'a> {
 
 impl TerminalCanvas<'_> {
     fn cell_metrics(&self) -> (f32, f32) {
-        terminal_cell_metrics(self.font_size, self.line_height)
+        terminal_cell_metrics(self.font, self.font_size, self.line_height)
     }
 
     fn grid_size_for_bounds(&self, bounds: Rectangle) -> TermSize {
@@ -356,7 +358,14 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
             for (row_idx, row) in self.snapshot.rows.iter().enumerate() {
                 let y = PADDING_Y + (row_idx as f32) * cell_height;
                 draw_row_backgrounds(frame, row, y, cell_width, cell_height, term_theme);
-                draw_row_text(frame, row, y, cell_width, font_size, term_theme);
+                draw_row_text(
+                    frame,
+                    row,
+                    y,
+                    cell_width,
+                    (self.font, font_size),
+                    term_theme,
+                );
             }
 
             if !self.search_matches.is_empty() {
@@ -376,7 +385,7 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                     self.snapshot,
                     cursor_style,
                     (self.is_focused, self.cursor_blink_visible),
-                    font_size,
+                    (self.font, font_size),
                     Size::new(cell_width, cell_height),
                     term_theme,
                 );
@@ -462,7 +471,7 @@ fn draw_row_text(
     row: &[RenderedCell],
     y: f32,
     cell_width: f32,
-    font_size: f32,
+    (font, font_size): (&TerminalFont, f32),
     theme: &TerminalThemeDef,
 ) {
     let mut col = 0;
@@ -509,19 +518,7 @@ fn draw_row_text(
             position: Point::new(x, y),
             color: fg,
             size: Pixels(font_size),
-            font: Font {
-                weight: if bold {
-                    font::Weight::Bold
-                } else {
-                    font::Weight::Normal
-                },
-                style: if italic {
-                    font::Style::Italic
-                } else {
-                    font::Style::Normal
-                },
-                ..Font::MONOSPACE
-            },
+            font: font.font_for(cell.ch, bold, italic),
             align_x: alignment::Horizontal::Left.into(),
             align_y: alignment::Vertical::Top,
             ..Text::default()
@@ -546,7 +543,7 @@ fn draw_cursor(
     snapshot: &TerminalSnapshot,
     cursor_style: CursorStylePref,
     (is_focused, blink_visible): (bool, bool),
-    font_size: f32,
+    (font, font_size): (&TerminalFont, f32),
     cell: Size,
     term_theme: &TerminalThemeDef,
 ) {
@@ -607,7 +604,7 @@ fn draw_cursor(
                     position: Point::new(x, y),
                     color: inverted_fg,
                     size: Pixels(font_size),
-                    font: Font::MONOSPACE,
+                    font: font.font_for(cell.ch, false, false),
                     align_x: alignment::Horizontal::Left.into(),
                     align_y: alignment::Vertical::Top,
                     ..Text::default()
@@ -648,6 +645,55 @@ mod tests {
         key::{Code, Named, Physical},
         Key, Modifiers,
     };
+
+    fn with_canvas(font: &TerminalFont, check: impl FnOnce(TerminalCanvas<'_>)) {
+        let snapshot = TerminalSnapshot {
+            size: TermSize::new(80, 24).unwrap(),
+            rows: Vec::new(),
+            cursor: gema_term::CursorState {
+                col: 0,
+                row: 0,
+                visible: true,
+                shape: CursorShape::Block,
+            },
+            display_offset: 0,
+            history_size: 0,
+            is_alt_screen: false,
+            title: None,
+        };
+        check(TerminalCanvas {
+            pane: pane_grid::State::new(()).1,
+            is_focused: true,
+            autocomplete_open: false,
+            autocomplete_navigating: false,
+            font,
+            font_size: 14.0,
+            line_height: 1.2,
+            cursor_style: CursorStylePref::Block,
+            cursor_blink_visible: true,
+            backspace: BackspaceMode::default(),
+            terminal_theme: &crate::theme::TERMINAL_THEMES[0],
+            search_matches: &[],
+            active_search_match: None,
+            snapshot: &snapshot,
+            cache: &Cache::new(),
+        });
+    }
+
+    #[test]
+    fn columns_and_mouse_positions_follow_the_width_of_the_font() {
+        // 700 pixels between the paddings: 100 cells of 7 px or 83 of 8.4 px.
+        let bounds = Rectangle::with_size(Size::new(700.5 + PADDING_X * 2.0, 400.0));
+        let mouse = Point::new(PADDING_X + 73.0, PADDING_Y + 1.0);
+        with_canvas(&crate::terminal_font::tests::narrow_font(), |canvas| {
+            assert_eq!(canvas.grid_size_for_bounds(bounds).cols, 100);
+            assert_eq!(canvas.cell_at_position(mouse), (10, 0));
+        });
+        with_canvas(&TerminalFont::bundled(), |canvas| {
+            assert_eq!(canvas.grid_size_for_bounds(bounds).cols, 83);
+            assert_eq!(canvas.cell_at_position(mouse), (8, 0));
+        });
+    }
 
     #[test]
     fn autocomplete_key_resolution_passes_through_when_closed() {
