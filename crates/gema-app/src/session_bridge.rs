@@ -2596,6 +2596,8 @@ async fn run_pty_event_loop(
         }
     }
 
+    // Closing waits for the reader, which may be waiting for room in this channel.
+    drop(pty_rx);
     let _ = tokio::task::spawn_blocking(move || pty.close()).await;
 }
 
@@ -2810,6 +2812,38 @@ impl CaptureTracker {
 
 #[cfg(test)]
 mod tests {
+    /// The reader waits for room in the channel while closing waits for the reader.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_local_session_during_heavy_output_does_not_hang() {
+        let (program, args): (_, &[&str]) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                &["/D", "/C", "for /L %i in (1,1,900000) do @echo %i"],
+            )
+        } else {
+            ("/bin/sh", &["-c", "seq 1 90000000"])
+        };
+        let pty = LocalPtySession::spawn(LocalPtyConfig {
+            program: Some(program.to_string()),
+            args: args.iter().map(ToString::to_string).collect(),
+            channel_capacity: 1,
+            ..LocalPtyConfig::default()
+        })
+        .expect("spawn");
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let session = tokio::spawn(run_pty_event_loop(pty, event_tx, 1, 1, "PTY"));
+        let Some(BridgeEvent::Connected { cmd_tx, .. }) = events.recv().await else {
+            panic!("the session should connect first");
+        };
+        // Wait for output, so that the program is busy.
+        events.recv().await.expect("output");
+        cmd_tx.send(SessionCommand::Close).expect("close");
+        tokio::time::timeout(Duration::from_secs(10), session)
+            .await
+            .expect("closing should not hang")
+            .expect("session task");
+    }
+
     #[test]
     fn screen_updates_are_gathered_in_order_up_to_the_next_other_event() {
         let frame = |shade: u8| RemoteEvent::Frame {
