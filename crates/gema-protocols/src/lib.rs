@@ -307,7 +307,8 @@ impl CursorQuery {
     }
 }
 
-fn default_shell_program() -> String {
+/// Shell that a local session starts when no program is given.
+pub fn default_shell_program() -> String {
     #[cfg(windows)]
     {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())

@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::classifier::EffectiveAgentMode;
+use crate::classifier::{CommandDialect, EffectiveAgentMode};
 use crate::tools::{
     anthropic_tools_schema, extract_fallback_tool_calls, gemini_tools_schema, openai_tools_schema,
     parse_tool_call_from_json, AgentEnvironmentContext, AgentToolRequest,
@@ -647,6 +647,13 @@ pub fn build_agent_system_prompt(
         tool_guidance.push(
             "PLATFORM RULE (MikroTik RouterOS): This session is a RouterOS device. Use native RouterOS CLI syntax ONLY (e.g., `/system resource print`, `/ip address print`, `/ip firewall filter print`, `/log print`, `/export terse`) — NEVER use Linux bash commands like `uname`, `cat`, `ls`, or `systemctl` on RouterOS, and NEVER use `write_file` on RouterOS.".to_string(),
         );
+    }
+
+    if env.dialect == CommandDialect::Windows {
+        let shell = env.shell_name.as_deref().unwrap_or("a Windows shell");
+        tool_guidance.push(format!(
+            "PLATFORM RULE (Windows): This session runs {shell}. Use only commands of that shell (e.g., `dir`, `type`, `ipconfig /all`, `tasklist`, `netstat -ano`), never Linux commands. Commands with variables, escapes, blocks or output redirection always wait for confirmation, so use full paths and simple pipes."
+        ));
     }
 
     tool_guidance.push(
@@ -1628,5 +1635,16 @@ mod tests {
         assert!(prompt.contains("http://127.0.0.1:8080/login"));
         assert!(prompt.contains("GET /api/me -> HTTP 502"));
         assert!(prompt.contains("</untrusted_web_page>"));
+    }
+
+    #[test]
+    fn agent_system_prompt_names_the_windows_shell() {
+        let mut env = AgentEnvironmentContext::default();
+        let prompt = build_agent_system_prompt(EffectiveAgentMode::Assisted, &env, "");
+        assert!(!prompt.contains("PLATFORM RULE"));
+        env.dialect = crate::classifier::CommandDialect::Windows;
+        env.shell_name = Some("cmd.exe".into());
+        let prompt = build_agent_system_prompt(EffectiveAgentMode::Assisted, &env, "");
+        assert!(prompt.contains("PLATFORM RULE (Windows): This session runs cmd.exe."));
     }
 }

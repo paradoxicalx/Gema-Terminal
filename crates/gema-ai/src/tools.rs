@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::classifier::{classify_command, CommandClassification, CommandTier, CriticalReason};
+use crate::classifier::{
+    classify_command_for, CommandClassification, CommandDialect, CommandTier, CriticalReason,
+};
 use crate::client::extract_tool_commands;
 
 const SENSITIVE_PATH_FRAGMENTS: &[&str] = &[
@@ -311,6 +313,9 @@ pub struct AgentEnvironmentContext {
     pub terminal_screen: Option<String>,
     pub cwd_hint: Option<String>,
     pub browser_context: Option<BrowserContextSummary>,
+    pub dialect: CommandDialect,
+    /// Name of the shell in a local session, when it is not a POSIX shell.
+    pub shell_name: Option<String>,
 }
 
 impl AgentEnvironmentContext {
@@ -400,7 +405,7 @@ fn is_allowed_browser_url_policy(raw: &str) -> bool {
 }
 
 /// Fail-closed risk classification for typed [`AgentToolCall`] requests.
-pub fn classify_tool_call(call: &AgentToolCall) -> CommandClassification {
+pub fn classify_tool_call(call: &AgentToolCall, dialect: CommandDialect) -> CommandClassification {
     match call {
         AgentToolCall::SearchWorkspace { .. }
         | AgentToolCall::InspectScrollback { .. }
@@ -438,7 +443,7 @@ pub fn classify_tool_call(call: &AgentToolCall) -> CommandClassification {
                 }
             }
         }
-        AgentToolCall::RunCommand { command, .. } => classify_command(command),
+        AgentToolCall::RunCommand { command, .. } => classify_command_for(command, dialect),
         AgentToolCall::ReadFile { path, .. } => {
             if path_has_traversal_or_null(path) || is_sensitive_path(path) {
                 CommandClassification {
@@ -1008,20 +1013,26 @@ mod tests {
             "/var/lib/gema/vault.db",
         ];
         for path in sens_reads {
-            let cls = classify_tool_call(&AgentToolCall::ReadFile {
-                path: path.into(),
-                max_lines: None,
-                reason: "inspect".into(),
-            });
+            let cls = classify_tool_call(
+                &AgentToolCall::ReadFile {
+                    path: path.into(),
+                    max_lines: None,
+                    reason: "inspect".into(),
+                },
+                CommandDialect::Posix,
+            );
             assert_eq!(cls.tier, CommandTier::Critical, "path={path}");
             assert_eq!(cls.reason, Some(CriticalReason::Dangerous));
         }
 
-        let safe_read = classify_tool_call(&AgentToolCall::ReadFile {
-            path: "/etc/nginx/nginx.conf".into(),
-            max_lines: Some(100),
-            reason: "check vhost".into(),
-        });
+        let safe_read = classify_tool_call(
+            &AgentToolCall::ReadFile {
+                path: "/etc/nginx/nginx.conf".into(),
+                max_lines: Some(100),
+                reason: "check vhost".into(),
+            },
+            CommandDialect::Posix,
+        );
         assert_eq!(safe_read.tier, CommandTier::Read);
 
         let crit_writes = [
@@ -1034,34 +1045,46 @@ mod tests {
             "/app/.env",
         ];
         for path in crit_writes {
-            let cls = classify_tool_call(&AgentToolCall::WriteFile {
-                path: path.into(),
-                content: "x".into(),
-                reason: "test".into(),
-            });
+            let cls = classify_tool_call(
+                &AgentToolCall::WriteFile {
+                    path: path.into(),
+                    content: "x".into(),
+                    reason: "test".into(),
+                },
+                CommandDialect::Posix,
+            );
             assert_eq!(cls.tier, CommandTier::Critical, "write path={path}");
             assert_eq!(cls.reason, Some(CriticalReason::Dangerous));
         }
 
-        let normal_write = classify_tool_call(&AgentToolCall::WriteFile {
-            path: "/etc/nginx/sites-available/app.conf".into(),
-            content: "server {}\n".into(),
-            reason: "update proxy_pass".into(),
-        });
+        let normal_write = classify_tool_call(
+            &AgentToolCall::WriteFile {
+                path: "/etc/nginx/sites-available/app.conf".into(),
+                content: "server {}\n".into(),
+                reason: "update proxy_pass".into(),
+            },
+            CommandDialect::Posix,
+        );
         assert_eq!(normal_write.tier, CommandTier::Destructive);
 
         assert_eq!(
-            classify_tool_call(&AgentToolCall::SearchWorkspace {
-                query: "mikrotik".into()
-            })
+            classify_tool_call(
+                &AgentToolCall::SearchWorkspace {
+                    query: "mikrotik".into()
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Read
         );
         assert_eq!(
-            classify_tool_call(&AgentToolCall::InspectScrollback {
-                lines: Some(100),
-                filter: None
-            })
+            classify_tool_call(
+                &AgentToolCall::InspectScrollback {
+                    lines: Some(100),
+                    filter: None
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Read
         );
@@ -1123,17 +1146,23 @@ mod tests {
     #[test]
     fn classifies_and_parses_browser_tools_fail_closed() {
         assert_eq!(
-            classify_tool_call(&AgentToolCall::BrowserReadPage {
-                reason: "inspect page".into(),
-            })
+            classify_tool_call(
+                &AgentToolCall::BrowserReadPage {
+                    reason: "inspect page".into(),
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Read
         );
         assert_eq!(
-            classify_tool_call(&AgentToolCall::BrowserNavigate {
-                url: "http://127.0.0.1:8080/health".into(),
-                reason: "check app".into(),
-            })
+            classify_tool_call(
+                &AgentToolCall::BrowserNavigate {
+                    url: "http://127.0.0.1:8080/health".into(),
+                    reason: "check app".into(),
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Change
         );
@@ -1143,31 +1172,40 @@ mod tests {
             "data:text/html,hi",
             "chrome://settings",
         ] {
-            let cls = classify_tool_call(&AgentToolCall::BrowserNavigate {
-                url: blocked.into(),
-                reason: "blocked".into(),
-            });
+            let cls = classify_tool_call(
+                &AgentToolCall::BrowserNavigate {
+                    url: blocked.into(),
+                    reason: "blocked".into(),
+                },
+                CommandDialect::Posix,
+            );
             assert_eq!(cls.tier, CommandTier::Critical, "url={blocked}");
             assert_eq!(cls.reason, Some(CriticalReason::Dangerous));
         }
 
         assert_eq!(
-            classify_tool_call(&AgentToolCall::BrowserInteract {
-                action: "click".into(),
-                selector: "button.save".into(),
-                text: None,
-                reason: "submit".into(),
-            })
+            classify_tool_call(
+                &AgentToolCall::BrowserInteract {
+                    action: "click".into(),
+                    selector: "button.save".into(),
+                    text: None,
+                    reason: "submit".into(),
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Destructive
         );
         assert_eq!(
-            classify_tool_call(&AgentToolCall::BrowserInteract {
-                action: "eval".into(),
-                selector: "body".into(),
-                text: None,
-                reason: "unsupported".into(),
-            })
+            classify_tool_call(
+                &AgentToolCall::BrowserInteract {
+                    action: "eval".into(),
+                    selector: "body".into(),
+                    text: None,
+                    reason: "unsupported".into(),
+                },
+                CommandDialect::Posix
+            )
             .tier,
             CommandTier::Critical
         );

@@ -283,6 +283,25 @@ static LOCKOUT_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(ssh|sshd|openssh-server|networking|network|networkmanager|systemd-networkd|wpa_supplicant)(\.service)?$").expect("lockout unit regex")
 });
 
+/// Shell family whose syntax decides how a proposed command is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommandDialect {
+    /// POSIX shells and RouterOS.
+    #[default]
+    Posix,
+    /// `cmd.exe` and PowerShell. A command must be safe in both, because the user can
+    /// start one from the other.
+    Windows,
+}
+
+/// Classifies `cmd` by the rules of the shell that will run it.
+pub fn classify_command_for(cmd: &str, dialect: CommandDialect) -> CommandClassification {
+    match dialect {
+        CommandDialect::Posix => classify_command(cmd),
+        CommandDialect::Windows => crate::windows_classifier::classify(cmd),
+    }
+}
+
 /// Fails closed (`Critical`) on unknown commands, shell control grammar, interpreters,
 /// unsafe env vars, credential paths, and destructive system lockouts.
 pub fn classify_command(cmd: &str) -> CommandClassification {
@@ -348,14 +367,14 @@ pub fn classify_command(cmd: &str) -> CommandClassification {
     }
 }
 
-fn critical(reason: CriticalReason) -> CommandClassification {
+pub(crate) fn critical(reason: CriticalReason) -> CommandClassification {
     CommandClassification {
         tier: CommandTier::Critical,
         reason: Some(reason),
     }
 }
 
-fn has_sensitive(s: &str) -> bool {
+pub(crate) fn has_sensitive(s: &str) -> bool {
     SENSITIVE_FRAGMENTS.iter().any(|frag| s.contains(frag))
 }
 
@@ -905,7 +924,7 @@ fn classify_segment(seg: &str) -> CommandClassification {
     }
 }
 
-fn ok(tier: CommandTier) -> CommandClassification {
+pub(crate) fn ok(tier: CommandTier) -> CommandClassification {
     CommandClassification { tier, reason: None }
 }
 
@@ -1357,6 +1376,140 @@ mod tests {
         assert_eq!(
             classify_command("echo x > /etc/sudoers").tier,
             CommandTier::Critical
+        );
+    }
+
+    fn windows_tier(cmd: &str) -> CommandTier {
+        classify_command_for(cmd, CommandDialect::Windows).tier
+    }
+
+    #[test]
+    fn windows_diagnostics_are_read_only() {
+        for cmd in [
+            "dir",
+            r"dir /a:d C:\Users",
+            r#"dir "C:\Program Files""#,
+            "ver",
+            "whoami /all",
+            "ipconfig /all | findstr IPv4",
+            "ipconfig /all | findstr /c:\"IPv4 Address\"",
+            "netstat -ano",
+            "tasklist 2>nul",
+            "systeminfo >nul 2>&1",
+            "hostname & ver",
+            "hostname && ver || whoami",
+            "ping -n 2 127.0.0.1",
+            r"type C:\logs\app.log",
+            "sc.exe query spooler",
+            "git status",
+            "git --no-pager log --oneline -n 5",
+            "Get-Process | Sort-Object CPU | Select-Object -First 5",
+            r"Get-Content C:\logs\app.log -Tail 20",
+            "echo hello",
+            "echo \"a & b\"",
+        ] {
+            assert_eq!(windows_tier(cmd), CommandTier::Read, "`{cmd}`");
+        }
+        assert_eq!(windows_tier(r"mkdir C:\work\new"), CommandTier::Change);
+    }
+
+    #[test]
+    fn windows_syntax_fails_closed() {
+        for cmd in [
+            // Separators, quotes and escapes that POSIX rules read differently.
+            "echo 'a & del x'",
+            r#"echo "a\" & del x & echo \"b""#,
+            "dir & del x",
+            "dir&del x",
+            "dir | format d:",
+            "dir ^& del x",
+            "echo a^",
+            "dir &",
+            "& dir",
+            "echo %PATH%",
+            "echo %X:~0,1%",
+            "echo !PATH!",
+            "echo $env:PATH",
+            "echo $(del x)",
+            "echo (del x)",
+            "echo @(1)",
+            "echo `whoami`",
+            "echo {x}",
+            "echo a; del x",
+            "echo a, b",
+            "echo \u{201c}a\u{201d}",
+            "echo \u{2018}a & del x\u{2019}",
+            "echo \"a",
+            "dir\tx",
+            "dir \u{1b}x",
+            "dir\r\ndel x",
+            // Programs that change or destroy things.
+            "del x",
+            "erase x",
+            "rd /s /q x",
+            "rmdir x",
+            "rm x",
+            "format d:",
+            "format.com d:",
+            "reg query HKCU",
+            r"reg delete HKLM\Software /f",
+            "shutdown /s",
+            "net user",
+            "powershell -c dir",
+            "cmd /c dir",
+            "cmd.exe /c dir",
+            "call dir",
+            "start calc",
+            "for /l %i in (1,1,2) do ver",
+            "if exist x del x",
+            "Remove-Item x",
+            "Invoke-Expression dir",
+            "iex dir",
+            "taskkill /im x",
+            // In PowerShell `sc` writes a file.
+            "sc query",
+            "unknown-tool",
+            r"C:\tools\dir",
+            r".\whoami",
+            "./whoami",
+            "\"whoami\"",
+            // Options that write or change something.
+            "sort /o out.txt in.txt",
+            "date 01-01-2030",
+            "ipconfig /release",
+            "ping -t host",
+            "echo x > file.txt",
+            "echo x >> file.txt",
+            "dir >file.txt",
+            "sc.exe delete spooler",
+            "git push",
+            "git -c alias.status=!calc status",
+            "git diff --output=x",
+            // Secrets, other computers and other providers.
+            "set",
+            r"type C:\Users\u\.ssh\config",
+            "type C:\\Users\\u\\.s\"\"sh\\config",
+            r"type C:\Users\u\SSH~1\config",
+            r"type C:\Users\u\.s?h\config",
+            r"findstr /s x *",
+            r"dir \\host\share",
+            "dir //host/share",
+            "dir env:",
+            "dir HKLM:",
+            "Get-ChildItem -Path:env:",
+            "tasklist /s host",
+            "Get-Process -ComputerName host",
+            "Get-Process -Comp host",
+            r"dir C:\Users\u -Recurse | Select-String x",
+            r"type C:\Windows\System32\config\SAM",
+            "",
+        ] {
+            assert_eq!(windows_tier(cmd), CommandTier::Critical, "`{cmd}`");
+        }
+        assert_eq!(windows_tier(&"dir ".repeat(1500)), CommandTier::Critical);
+        assert_eq!(
+            classify_command_for("del x", CommandDialect::Windows).reason,
+            Some(CriticalReason::Dangerous)
         );
     }
 }

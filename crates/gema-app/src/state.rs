@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use gema_ai::agent::{
@@ -13,7 +13,8 @@ use gema_ai::agent::{
 };
 use gema_ai::audit::{append_audit_entry, AiAuditAction, AiAuditEntry, AiAuditResult};
 use gema_ai::classifier::{
-    classify_command, is_production_host, CommandClassification, CommandTier, EffectiveAgentMode,
+    classify_command_for, is_production_host, CommandClassification, CommandDialect, CommandTier,
+    EffectiveAgentMode,
 };
 use gema_ai::client::{
     build_agent_system_prompt, extract_shell_commands, test_connection, AiConversationMessage,
@@ -51,8 +52,8 @@ use gema_core::{GemaError, HostKeyDecision, TermSize};
 use gema_crypto::sync_crypto::public_key_fingerprint;
 use gema_crypto::{generate_ssh_key, inspect_private_key, InspectOutcome};
 use gema_protocols::{
-    list_serial_ports, SerialConfig, SerialDataBits, SerialFlowControl, SerialParity,
-    SerialPortInfo, SerialStopBits, TelnetConfig,
+    default_shell_program, list_serial_ports, SerialConfig, SerialDataBits, SerialFlowControl,
+    SerialParity, SerialPortInfo, SerialStopBits, TelnetConfig,
 };
 use gema_remote::{RemoteEvent, RemoteInput, VncConfig};
 use gema_sftp::{
@@ -13428,12 +13429,35 @@ impl GemaApp {
             }
         }
 
-        let shell_kind = if env.is_router_os() {
+        env.dialect = ai_command_dialect(&pane.target);
+        let prompt = scrollback.lines().last().unwrap_or_default();
+        // A Windows prompt is stronger than old text of a router on the screen.
+        let at_windows_prompt =
+            is_local && cfg!(windows) && ExecShellKind::from_windows_prompt(prompt).is_some();
+        let shell_kind = if env.is_router_os() && !at_windows_prompt {
             ExecShellKind::RouterOs
+        } else if is_local {
+            ExecShellKind::for_local(&default_shell_program(), cfg!(windows), prompt)
         } else {
             ExecShellKind::Posix
         };
+        env.shell_name = match shell_kind {
+            ExecShellKind::Cmd => Some("cmd.exe".to_string()),
+            ExecShellKind::PowerShell => Some("PowerShell".to_string()),
+            ExecShellKind::Posix | ExecShellKind::RouterOs => None,
+        };
         (env, scrollback, is_local, shell_kind)
+    }
+
+    fn focused_command_dialect(&self) -> CommandDialect {
+        let tab = match self.active_tab {
+            ActiveTab::Session(id) => self.sessions.iter().find(|t| t.id == id),
+            _ => self.sessions.last(),
+        };
+        tab.and_then(|tab| tab.panes.get(tab.focused_pane))
+            .map_or(CommandDialect::Posix, |pane| {
+                ai_command_dialect(&pane.target)
+            })
     }
 
     fn collect_workspace_docs(&self) -> (Vec<WorkspaceDocEntry>, usize) {
@@ -15083,6 +15107,7 @@ impl GemaApp {
                     .expect("autopilot lock")
                     .effective_mode(base_mode, pane_id, Instant::now());
 
+                let dialect = env_ctx.dialect;
                 let sys_prompt = build_agent_system_prompt(
                     initial_mode,
                     &env_ctx,
@@ -15130,7 +15155,10 @@ impl GemaApp {
                 let audit_dir = self.ai_logs_dir.clone();
                 let (session_name, host_name) = self.active_session_audit_meta();
                 let event_tx = self.bridge.event_sender();
-                let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+                // Shared by all turns: a marker must not match an older one on the screen.
+                static CAPTURE_SEQ: LazyLock<Arc<AtomicU64>> =
+                    LazyLock::new(|| Arc::new(AtomicU64::new(1)));
+                let seq = Arc::clone(&CAPTURE_SEQ);
                 let cmd_tx_opt = focused_pane.as_ref().map(|(_, tx)| tx.clone());
                 let pid = pane_id.unwrap_or(0);
                 let browser_ctx_snapshot = self.build_browser_context_summary();
@@ -15161,6 +15189,7 @@ impl GemaApp {
                             &cfg,
                             conv_payload,
                             enable_tools,
+                            dialect,
                             &audit_dir,
                             &session_name,
                             host_name.as_deref(),
@@ -15833,11 +15862,12 @@ impl GemaApp {
                 self.ai_panel.expanded_live_steps.clear();
                 match res {
                     Ok(turn) => {
+                        let dialect = self.focused_command_dialect();
                         let cmds: Vec<AiCommandProposal> = turn
                             .proposed_commands
                             .into_iter()
                             .map(|cmd| AiCommandProposal {
-                                classification: classify_command(&cmd),
+                                classification: classify_command_for(&cmd, dialect),
                                 command: cmd,
                                 confirmed_critical: false,
                             })
@@ -15891,6 +15921,7 @@ impl GemaApp {
                 return self.maybe_auto_scroll_ai();
             }
             Message::AiRunProposedCommand(msg_idx, cmd_idx) => {
+                let dialect = self.focused_command_dialect();
                 let proposal_opt = self
                     .ai_panel
                     .messages
@@ -15899,6 +15930,12 @@ impl GemaApp {
                 let Some(proposal) = proposal_opt else {
                     return Task::none();
                 };
+
+                // Another session may be in front now, with a shell that reads it differently.
+                let now = classify_command_for(&proposal.command, dialect);
+                if now.tier == CommandTier::Critical {
+                    proposal.classification = now;
+                }
 
                 if proposal.classification.tier == CommandTier::Critical
                     && !proposal.confirmed_critical
@@ -18918,6 +18955,19 @@ pub fn replay_ansi_log_lines(raw: &str) -> Vec<Vec<RenderedLogSpan>> {
     lines
 }
 
+/// Rules for commands in a session. Every local session on Windows is strict, whatever
+/// shell runs in it, because the screen that would tell is not trustworthy.
+fn ai_command_dialect(target: &SessionTarget) -> CommandDialect {
+    let windows = cfg!(windows)
+        || ExecShellKind::for_local(&default_shell_program(), false, "")
+            == ExecShellKind::PowerShell;
+    if matches!(target, SessionTarget::Local) && windows {
+        CommandDialect::Windows
+    } else {
+        CommandDialect::Posix
+    }
+}
+
 fn shell_single_quote_escape(raw: &str) -> String {
     raw.replace('\'', "'\\''")
 }
@@ -21408,6 +21458,52 @@ mod tests {
         assert!(app.store.get_ai_api_key().expect("read").is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_local_windows_session_uses_windows_commands_and_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = test_app();
+        app.set_ai_logs_dir(dir.path().join("logs"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pane = PaneSession::new(
+            9,
+            "local".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        pane.cmd_tx = Some(tx);
+        pane.engine.feed(b"MikroTik manual\r\nC:\\Users\\u>");
+        let (panes, focused_pane) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id: 9,
+            title: "local".into(),
+            custom_title: None,
+            owner_window: None,
+            panes,
+            focused_pane,
+        });
+        app.active_tab = ActiveTab::Session(9);
+
+        let (env, _, is_local, shell_kind) = app.build_ai_env_context();
+        assert!(is_local);
+        assert_eq!(shell_kind, ExecShellKind::Cmd);
+        assert_eq!(env.dialect, CommandDialect::Windows);
+        assert_eq!(env.shell_name.as_deref(), Some("cmd.exe"));
+
+        let _ = app.update(Message::AiChatCompleted(Ok(
+            "```bash\necho 'a & del x'\n```\n".to_string(),
+        )));
+        let proposal = &mut app.ai_panel.messages[0].commands[0];
+        assert_eq!(proposal.classification.tier, CommandTier::Critical);
+        // As if it had been judged for another session before the tab was switched.
+        proposal.classification = CommandClassification {
+            tier: CommandTier::Read,
+            reason: None,
+        };
+        let _ = app.update(Message::AiRunProposedCommand(0, 0));
+        assert!(rx.try_recv().is_err(), "it must be confirmed first");
+    }
+
     #[test]
     fn ai_panel_classifies_commands_enforces_critical_confirm_and_writes_0600_audit_log() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -21436,10 +21532,11 @@ mod tests {
         });
         app.active_tab = ActiveTab::Session(9);
 
-        let _ = app.update(Message::AiChatCompleted(Ok(
-            "Check memory and beware critical cleanup:\n\n```bash\nfree -m\nrm -rf /etc\n```\n"
-                .to_string(),
-        )));
+        // A local session follows the rules of the system's own shell.
+        let safe = if cfg!(windows) { "ver" } else { "free -m" };
+        let _ = app.update(Message::AiChatCompleted(Ok(format!(
+            "Check memory and beware critical cleanup:\n\n```bash\n{safe}\nrm -rf /etc\n```\n"
+        ))));
 
         assert_eq!(app.ai_panel.messages.len(), 1);
         let proposals = &app.ai_panel.messages[0].commands;
@@ -21449,7 +21546,9 @@ mod tests {
 
         // Safe READ command executes immediately
         let _ = app.update(Message::AiRunProposedCommand(0, 0));
-        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Write(b)) if b == b"free -m\r"));
+        assert!(
+            matches!(rx.try_recv(), Ok(SessionCommand::Write(b)) if b == format!("{safe}\r").as_bytes())
+        );
 
         // CRITICAL command requires two steps: first click arms without sending bytes
         let _ = app.update(Message::AiRunProposedCommand(0, 1));

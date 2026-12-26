@@ -41,6 +41,7 @@ use gema_sync::share::{
     run_share_host_session, ShareAccessMode, ShareHostInbound, ShareHostOutbound,
 };
 use gema_sync::ws::run_vault_ws_listener;
+use gema_term::TerminalEngine;
 use iced::futures::sink::SinkExt;
 use iced::futures::Stream;
 use iced::{stream, Subscription};
@@ -574,6 +575,47 @@ pub enum ExecShellKind {
     #[default]
     Posix,
     RouterOs,
+    Cmd,
+    PowerShell,
+}
+
+impl ExecShellKind {
+    /// Shell of a local session, from the program that was started. On Windows the
+    /// prompt decides first, because the user can start one shell from the other.
+    pub fn for_local(program: &str, windows: bool, prompt: &str) -> Self {
+        if let Some(kind) = Self::from_windows_prompt(prompt).filter(|_| windows) {
+            return kind;
+        }
+        let name = program
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(program)
+            .to_ascii_lowercase();
+        match name.strip_suffix(".exe").unwrap_or(&name) {
+            "cmd" => Self::Cmd,
+            "powershell" | "pwsh" => Self::PowerShell,
+            _ => Self::Posix,
+        }
+    }
+
+    /// Recognizes the standard prompts `C:\folder>` and `PS C:\folder>`.
+    pub fn from_windows_prompt(line: &str) -> Option<Self> {
+        let line = line.trim();
+        let (kind, path) = match line.strip_prefix("PS ") {
+            Some(path) => (Self::PowerShell, path),
+            None => (Self::Cmd, line),
+        };
+        let bytes = path.as_bytes();
+        (bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && path.get(1..3) == Some(":\\")
+            && path.ends_with('>'))
+        .then_some(kind)
+    }
+
+    /// `true` for shells whose console redraws the screen instead of printing lines.
+    fn redraws_screen(self) -> bool {
+        matches!(self, Self::Cmd | Self::PowerShell)
+    }
 }
 
 /// Commands sent from the UI terminal pane to its active session task.
@@ -957,7 +999,7 @@ impl SessionBridge {
                     return;
                 }
             };
-            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "PTY").await;
+            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "PTY", size).await;
         });
     }
 
@@ -989,7 +1031,7 @@ impl SessionBridge {
                     return;
                 }
             };
-            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "PTY").await;
+            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "PTY", size).await;
         });
     }
 
@@ -1291,7 +1333,7 @@ impl SessionBridge {
                     return;
                 }
             };
-            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "Mosh").await;
+            run_pty_event_loop(pty, event_tx, tab_id, pane_id, "Mosh", config.term_size).await;
         });
     }
 
@@ -2454,6 +2496,7 @@ async fn run_pty_event_loop(
     tab_id: u64,
     pane_id: u64,
     label: &str,
+    mut size: TermSize,
 ) {
     let Some(mut pty_rx) = pty.take_receiver() else {
         let _ = event_tx.send(BridgeEvent::Failed {
@@ -2523,6 +2566,10 @@ async fn run_pty_event_loop(
                         }
                     }
                     Some(SessionCommand::Resize(new_size)) => {
+                        size = new_size;
+                        if let Some(cap) = active_capture.as_mut() {
+                            cap.resize(new_size);
+                        }
                         let _ = pty.resize(new_size);
                     }
                     Some(SessionCommand::FetchMetrics) => {
@@ -2572,8 +2619,12 @@ async fn run_pty_event_loop(
                                     stopped: false,
                                 });
                             } else {
-                                active_capture =
-                                    Some(CaptureTracker::new(nonce, timeout, cancel, reply));
+                                let tracker = CaptureTracker::new(nonce, timeout, cancel, reply);
+                                active_capture = Some(if shell_kind.redraws_screen() {
+                                    tracker.on_screen(size)
+                                } else {
+                                    tracker
+                                });
                             }
                         } else {
                             let _ = reply.send(ExecCaptureResult {
@@ -2675,11 +2726,15 @@ fn forward_session_event(
     }
 }
 
+/// Lines kept of a command in a shell that redraws its screen.
+const MAX_SCREEN_LINES: usize = 500;
+
 struct CaptureTracker {
     marker_prefix: String,
     deadline: tokio::time::Instant,
     cancel: Arc<AtomicBool>,
     buffer: String,
+    screen: Option<TerminalEngine>,
     parsed_result: Option<(String, i32)>,
     reply: Option<oneshot::Sender<ExecCaptureResult>>,
 }
@@ -2695,6 +2750,19 @@ impl CaptureTracker {
             ExecShellKind::Posix => {
                 format!(" {command}; printf '\\n__GEMA_CAP_{nonce}_%d__\\n' $?\n")
             }
+            // The closing line is separate, because `if`, `for`, `rem` and an open quote
+            // would take the rest of the first line with them. `(call )` clears the exit
+            // code of an earlier command.
+            ExecShellKind::Cmd => format!(
+                "echo __GEMA_CAP_{nonce}_BEGIN__& (call ) & {}\r\
+                 echo __GEMA_CAP_{nonce}_%errorlevel%__\r",
+                typed_text(command)
+            ),
+            ExecShellKind::PowerShell => format!(
+                "'__GEMA_CAP_{nonce}_BEGIN__'; $global:LASTEXITCODE = 0; {}\r\
+                 \"__GEMA_CAP_{nonce}_$(if ($?) {{0}} elseif ($LASTEXITCODE) {{$LASTEXITCODE}} else {{1}})__\"\r",
+                typed_text(command)
+            ),
             ExecShellKind::RouterOs => {
                 format!("{command}\r\n:put \"__GEMA_CAP_{nonce}_0__\"\r\n")
             }
@@ -2712,12 +2780,31 @@ impl CaptureTracker {
             deadline: tokio::time::Instant::now() + timeout,
             cancel,
             buffer: String::new(),
+            screen: None,
             parsed_result: None,
             reply: Some(reply),
         }
     }
 
+    /// Reads the output from an emulated screen of `size`, for shells that redraw it.
+    fn on_screen(mut self, size: TermSize) -> Self {
+        self.screen = Some(TerminalEngine::new(size, MAX_SCREEN_LINES));
+        self
+    }
+
+    fn resize(&mut self, size: TermSize) {
+        if let Some(screen) = self.screen.as_mut() {
+            screen.resize(size);
+        }
+    }
+
     fn on_output_bytes(&mut self, bytes: &[u8]) -> bool {
+        if let Some(screen) = self.screen.as_mut() {
+            screen.feed(bytes);
+            self.buffer = screen.scrollback_text(MAX_SCREEN_LINES);
+            self.parsed_result = extract_screen_capture(&self.buffer, &self.marker_prefix);
+            return self.parsed_result.is_some();
+        }
         let stripped = strip_ansi_sequences(&String::from_utf8_lossy(bytes));
         self.buffer.push_str(&stripped);
         const MAX_CAP_BYTES: usize = 24 * 1024;
@@ -2786,6 +2873,47 @@ fn extract_capture_output(buffer: &str, marker_prefix: &str) -> Option<(String, 
     Some((cleaned, code))
 }
 
+/// `command` as keyboard input: Enter between lines, and no other control character,
+/// because Tab completes names and Escape clears the line.
+fn typed_text(command: &str) -> String {
+    command
+        .replace("\r\n", "\r")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' => Some('\r'),
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Finds the output between the opening and closing marker on an emulated screen.
+fn extract_screen_capture(text: &str, marker_prefix: &str) -> Option<(String, i32)> {
+    let rows: Vec<&str> = text.lines().collect();
+    let (end, code) = rows.iter().enumerate().find_map(|(idx, row)| {
+        let code = row.trim().strip_prefix(marker_prefix)?.strip_suffix("__")?;
+        Some((idx, code.parse::<i32>().ok()?))
+    })?;
+    // The opening marker is missing when it scrolled away or the shell refused the line.
+    let opening = format!("{marker_prefix}BEGIN__");
+    let begin = rows[..end].iter().rposition(|row| row.trim() == opening);
+    let mut output = &rows[begin.map_or(0, |idx| idx + 1)..end];
+    // The echo of the closing line can be cut anywhere by the edge of the window.
+    let echo = (0..output.len())
+        .rev()
+        .find(|&idx| output[idx..].concat().contains(marker_prefix));
+    if let Some(idx) = echo {
+        output = &output[..idx];
+    }
+    let kept: Vec<&str> = output
+        .iter()
+        .copied()
+        .filter(|row| !row.contains(marker_prefix))
+        .collect();
+    Some((kept.join("\n").trim().to_string(), code))
+}
+
 fn bridge_event_stream(key: &BridgeStreamKey) -> impl Stream<Item = BridgeEvent> {
     let receiver_slot = Arc::clone(&key.receiver);
     stream::channel(
@@ -2831,7 +2959,14 @@ mod tests {
         })
         .expect("spawn");
         let (event_tx, mut events) = mpsc::unbounded_channel();
-        let session = tokio::spawn(run_pty_event_loop(pty, event_tx, 1, 1, "PTY"));
+        let session = tokio::spawn(run_pty_event_loop(
+            pty,
+            event_tx,
+            1,
+            1,
+            "PTY",
+            TermSize::default(),
+        ));
         let Some(BridgeEvent::Connected { cmd_tx, .. }) = events.recv().await else {
             panic!("the session should connect first");
         };
@@ -2937,6 +3072,216 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(res.output.contains("uptime: 3d12h"));
         assert!(!res.output.contains("__GEMA_CAP_ros42_0__"));
+    }
+
+    #[test]
+    fn the_local_shell_is_known_from_its_program_and_prompt() {
+        use ExecShellKind::{Cmd, Posix, PowerShell};
+        let kind = ExecShellKind::for_local;
+        assert_eq!(kind(r"C:\Windows\System32\cmd.exe", true, ""), Cmd);
+        assert_eq!(
+            kind(r"C:\Program Files\PowerShell\7\pwsh.exe", true, ""),
+            PowerShell
+        );
+        assert_eq!(kind("CMD.EXE", true, r"PS C:\Users\u>"), PowerShell);
+        assert_eq!(kind("powershell.exe", true, r"C:\Users\u>"), Cmd);
+        assert_eq!(kind("cmd.exe", true, "text > more"), Cmd);
+        assert_eq!(kind(r"C:\Program Files\Git\bin\bash.exe", true, ""), Posix);
+        // Elsewhere the prompt proves nothing: any program can print it.
+        assert_eq!(kind("/bin/bash", false, r"PS C:\Users\u>"), Posix);
+        assert_eq!(kind("/usr/bin/pwsh", false, "PS /home/u>"), PowerShell);
+    }
+
+    /// Runs `commands` one after another in an interactive shell, as the assistant does.
+    #[cfg(windows)]
+    async fn capture_in(
+        program: &str,
+        args: &[&str],
+        size: TermSize,
+        kind: ExecShellKind,
+        commands: &[&str],
+    ) -> Vec<ExecCaptureResult> {
+        let pty = LocalPtySession::spawn(LocalPtyConfig {
+            program: Some(program.to_string()),
+            args: args.iter().map(ToString::to_string).collect(),
+            size,
+            ..LocalPtyConfig::default()
+        })
+        .expect("spawn");
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let session = tokio::spawn(run_pty_event_loop(pty, event_tx, 1, 1, "PTY", size));
+        let Some(BridgeEvent::Connected { cmd_tx, .. }) = events.recv().await else {
+            panic!("the session should connect first");
+        };
+        let mut results = Vec::new();
+        for (idx, command) in commands.iter().enumerate() {
+            let (reply, result) = oneshot::channel();
+            cmd_tx
+                .send(SessionCommand::ExecCapture {
+                    command: command.to_string(),
+                    nonce: format!("1_{idx}"),
+                    timeout: Duration::from_secs(60),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    shell_kind: kind,
+                    reply,
+                })
+                .expect("send");
+            results.push(result.await.expect("capture result"));
+        }
+        cmd_tx.send(SessionCommand::Close).expect("close");
+        session.await.expect("session task");
+        results
+    }
+
+    #[cfg(windows)]
+    fn done(output: &str, code: i32) -> ExecCaptureResult {
+        ExecCaptureResult {
+            output: output.to_string(),
+            exit_code: Some(code),
+            timed_out: false,
+            stopped: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmd_returns_output_and_exit_code() {
+        let results = capture_in(
+            "cmd.exe",
+            &["/D"],
+            TermSize::default(),
+            ExecShellKind::Cmd,
+            &[
+                "echo hello",
+                "cmd /d /c exit 3",
+                // An earlier failure must not stick to a command that worked.
+                "echo one & echo two",
+                "gema-no-such-program",
+                "rem nothing",
+                "if exist gema-no-such-file echo yes",
+                "echo a     b& echo.& echo c",
+                "echo \"open",
+                // Scrolls the first lines out of the window.
+                "for /L %i in (1,1,60) do @echo line %i",
+                "cd /d C:\\",
+                "cd",
+            ],
+        )
+        .await;
+        assert_eq!(results[0], done("hello", 0));
+        assert_eq!(results[1], done("", 3));
+        assert_eq!(results[2], done("one\ntwo", 0));
+        assert_eq!(results[3].exit_code, Some(9009));
+        assert!(results[3].output.contains("gema-no-such-program"));
+        assert_eq!(results[4], done("", 0));
+        assert_eq!(results[5], done("", 0));
+        assert_eq!(results[6], done("a     b\n\nc", 0));
+        assert_eq!(results[7], done("\"open", 0));
+        let lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        assert_eq!(results[8], done(&lines.join("\n"), 0));
+        assert_eq!(results[10], done("C:\\", 0));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmd_works_in_a_narrow_window() {
+        let results = capture_in(
+            "cmd.exe",
+            &["/D"],
+            TermSize::new(40, 10).expect("size"),
+            ExecShellKind::Cmd,
+            &["echo hello", "cmd /d /c exit 5"],
+        )
+        .await;
+        assert!(results[0].output.contains("hello"), "{results:?}");
+        assert_eq!(results[0].exit_code, Some(0));
+        assert_eq!(results[1].exit_code, Some(5));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn powershell_returns_output_and_exit_code() {
+        for program in ["powershell.exe", "pwsh.exe"] {
+            let results = capture_in(
+                program,
+                &["-NoLogo", "-NoProfile"],
+                TermSize::default(),
+                ExecShellKind::PowerShell,
+                &[
+                    "echo hello",
+                    "cmd /d /c exit 3",
+                    "Get-Item gema-no-such-file",
+                    "echo again",
+                    "echo )",
+                ],
+            )
+            .await;
+            assert_eq!(results[0], done("hello", 0), "{program}");
+            assert_eq!(results[1], done("", 3), "{program}");
+            assert_eq!(results[2].exit_code, Some(1), "{program}");
+            assert!(results[2].output.contains("gema-no-such-file"));
+            assert_eq!(results[3], done("again", 0), "{program}");
+            assert_eq!(results[4].exit_code, Some(1), "{program}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn windows_commands_are_typed_as_two_lines_without_control_characters() {
+        let wrap = CaptureTracker::wrap_command_for_shell;
+        assert_eq!(
+            wrap("dir\t/b\u{1b}\r\nver", "7_1", ExecShellKind::Cmd),
+            "echo __GEMA_CAP_7_1_BEGIN__& (call ) & dir /b\rver\r\
+             echo __GEMA_CAP_7_1_%errorlevel%__\r"
+        );
+        let typed = wrap("Get-Date", "7_1", ExecShellKind::PowerShell);
+        assert_eq!(typed.matches('\r').count(), 2);
+        assert!(typed.contains("; Get-Date\r"));
+        assert!(!typed.contains('\n'));
+    }
+
+    /// Bytes as a Windows console sends them: cursor moves instead of blank lines and
+    /// spaces, and an echo that wraps at the edge.
+    #[test]
+    fn a_redrawn_windows_screen_is_read_as_lines() {
+        let (tx, rx) = oneshot::channel();
+        let size = TermSize::new(40, 10).expect("size");
+        let mut tracker = CaptureTracker::new(
+            "7_1".to_string(),
+            Duration::from_secs(10),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .on_screen(size);
+        assert!(!tracker.on_output_bytes(b"echo __GEMA_CAP_7_1_BEGIN__& (call ) & dir\r\n"));
+        assert!(!tracker.on_output_bytes(b"__GEMA_CAP_7_1_BEGIN__\r\na\x1b[5Cb"));
+        assert!(!tracker.on_output_bytes(b"\x1b[7;1Hc\r\n\r\n"));
+        assert!(
+            !tracker.on_output_bytes(b"C:\\some\\folder>echo __GEMA_CAP_7_1_%errorlevel%__\r\n")
+        );
+        assert!(tracker.on_output_bytes(b"__GEMA_CAP_7_1_-5__\r\n"));
+        tracker.finish_parsed();
+        let res = rx.blocking_recv().expect("capture result");
+        assert_eq!(res.exit_code, Some(-5));
+        let lines: Vec<&str> = res.output.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines, ["a     b", "c"]);
+    }
+
+    #[test]
+    fn a_capture_follows_a_resized_window() {
+        let (tx, rx) = oneshot::channel();
+        let mut tracker = CaptureTracker::new(
+            "7_1".to_string(),
+            Duration::from_secs(10),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .on_screen(TermSize::new(40, 10).expect("size"));
+        tracker.resize(TermSize::new(100, 10).expect("size"));
+        let line = "x".repeat(90);
+        let printed = format!("__GEMA_CAP_7_1_BEGIN__\r\n{line}\r\n__GEMA_CAP_7_1_0__\r\n");
+        assert!(tracker.on_output_bytes(printed.as_bytes()));
+        tracker.finish_parsed();
+        assert_eq!(rx.blocking_recv().expect("capture result").output, line);
     }
 
     #[test]

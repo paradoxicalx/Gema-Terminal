@@ -13,7 +13,8 @@ use gema_core::GemaError;
 
 use crate::audit::{append_audit_entry, AiAuditAction, AiAuditEntry, AiAuditResult};
 use crate::classifier::{
-    classify_command, is_production_host, tier_allowed, CommandTier, EffectiveAgentMode,
+    classify_command, is_production_host, tier_allowed, CommandDialect, CommandTier,
+    EffectiveAgentMode,
 };
 use crate::client::{
     extract_shell_commands, extract_tool_commands, format_tool_blocks_as_bash, send_agent_turn,
@@ -630,6 +631,7 @@ pub async fn run_interactive_agent_turn<
     config: &AiRequestConfig,
     initial_messages: Vec<AiConversationMessage>,
     enable_tools: bool,
+    dialect: CommandDialect,
     audit_dir: &Path,
     session_name: &str,
     host_name: Option<&str>,
@@ -657,6 +659,7 @@ where
     run_interactive_agent_with_model(
         initial_messages,
         enable_tools,
+        dialect,
         audit_dir,
         session_name,
         host_name,
@@ -698,6 +701,7 @@ pub async fn run_interactive_agent_with_model<
 >(
     initial_messages: Vec<AiConversationMessage>,
     enable_tools: bool,
+    dialect: CommandDialect,
     audit_dir: &Path,
     session_name: &str,
     host_name: Option<&str>,
@@ -783,7 +787,7 @@ where
             }
 
             let step_id = format!("r{round}_t{idx}_{}", req.id);
-            let mut cls = classify_tool_call(&req.call);
+            let mut cls = classify_tool_call(&req.call, dialect);
             let mode = live_mode();
 
             if !tier_allowed(mode, cls.tier) {
@@ -891,7 +895,7 @@ where
                                     *command = trimmed;
                                 }
                             }
-                            cls = classify_tool_call(&req.call);
+                            cls = classify_tool_call(&req.call, dialect);
                         }
                         let _ = append_audit_entry(
                             audit_dir,
@@ -1332,6 +1336,7 @@ mod tests {
         let outcome = run_interactive_agent_with_model(
             vec![AiConversationMessage::User("restart nginx".into())],
             true,
+            CommandDialect::Posix,
             tmp.path(),
             "prod-web",
             Some("prod-web"),
@@ -1418,6 +1423,7 @@ mod tests {
         let outcome = run_interactive_agent_with_model(
             vec![AiConversationMessage::User("fix ssh".into())],
             true,
+            CommandDialect::Posix,
             tmp.path(),
             "gw",
             None,
@@ -1489,6 +1495,7 @@ mod tests {
         let outcome = run_interactive_agent_with_model(
             vec![AiConversationMessage::User("fix loop".into())],
             true,
+            CommandDialect::Posix,
             tmp.path(),
             "box",
             None,
@@ -1538,5 +1545,67 @@ mod tests {
         assert!(disabled);
         assert!(outcome.autopilot_auto_disabled);
         assert!(outcome.final_reply.contains("Autopilot was turned off"));
+    }
+
+    #[tokio::test]
+    async fn a_windows_session_uses_windows_rules() {
+        for (dialect, asked) in [
+            (CommandDialect::Posix, false),
+            (CommandDialect::Windows, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut turn = 0usize;
+            let mut approvals = 0usize;
+            run_interactive_agent_with_model(
+                vec![AiConversationMessage::User("test".into())],
+                true,
+                dialect,
+                tmp.path(),
+                "local",
+                None,
+                Arc::new(AtomicBool::new(false)),
+                || EffectiveAgentMode::Autopilot,
+                || {},
+                || {},
+                |_| {},
+                |_msgs, _tools| {
+                    turn += 1;
+                    let tool_calls = if turn == 1 {
+                        vec![AgentToolRequest {
+                            id: "c1".into(),
+                            call: AgentToolCall::RunCommand {
+                                command: "echo 'a & del x'".into(),
+                                reason: "test".into(),
+                            },
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    async move {
+                        Ok(AgentTurnModelOutput {
+                            text: "done".into(),
+                            tool_calls,
+                        })
+                    }
+                },
+                |_pending, _call| {
+                    approvals += 1;
+                    async { ApprovalDecision::Reject { note: None } }
+                },
+                |req| async move {
+                    AgentToolOutput {
+                        tool_call_id: req.id,
+                        tool_name: req.call.tool_name().into(),
+                        output: String::new(),
+                        exit_code: Some(0),
+                        failed: false,
+                        diff_preview: None,
+                    }
+                },
+            )
+            .await
+            .expect("agent loop");
+            assert_eq!(approvals == 1, asked, "{dialect:?}");
+        }
     }
 }
