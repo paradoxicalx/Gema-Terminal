@@ -33,7 +33,8 @@ pub fn resolve_local_path(raw: &str, home: &Path) -> PathBuf {
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        return home.join(rest);
+        // `join` would drop `home` for a rest that starts at a root.
+        return home.join(rest.trim_start_matches(['/', '\\']));
     }
     let path = PathBuf::from(trimmed);
     if path.is_absolute() {
@@ -415,12 +416,16 @@ pub(crate) struct Resolved {
 /// before the file system sees them.
 pub(crate) fn resolve_checked(path: &Path, home: &Path) -> Result<Resolved, GemaError> {
     let raw = path.to_string_lossy();
+    let typed = resolve_local_path(&raw, home);
     if Os::current() == Os::Windows {
-        if let Some(reason) = windows_refusal(&raw, &home.to_string_lossy()) {
+        // Both, because joining with `home` can change what the text means.
+        let home = home.to_string_lossy();
+        let refusal = windows_refusal(&raw, &home)
+            .or_else(|| windows_refusal(&typed.to_string_lossy(), &home));
+        if let Some(reason) = refusal {
             return Err(GemaError::Permission(reason.to_string()));
         }
     }
-    let typed = resolve_local_path(&raw, home);
     let canon = canonicalize_with_ancestor(&typed);
     if Os::current() != Os::Windows {
         let names = vec![canon.to_string_lossy().into_owned()];
@@ -614,6 +619,34 @@ mod tests {
             r"\\SRV\home\u",
         ] {
             assert_eq!(windows_refusal(path, r"\\srv\home\u"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_after_the_tilde_stays_in_home() {
+        let home = Path::new(if cfg!(windows) {
+            r"C:\Users\u"
+        } else {
+            "/home/u"
+        });
+        for path in ["~/x", "~//x", "~///x", r"~\x", r"~\\x", r"~\/\x"] {
+            assert_eq!(resolve_local_path(path, home), home.join("x"), "{path}");
+        }
+        assert_eq!(resolve_local_path("~//", home), home);
+    }
+
+    /// Joining can replace the start of a path, so the result is checked too.
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_are_refused_after_joining() {
+        let home = Path::new(r"C:\Users\u");
+        for path in [r"\\server\share\x", r"\\.\COM1", "//server/share", r"C:x"] {
+            assert!(resolve_checked(Path::new(path), home).is_err(), "{path}");
+        }
+        for path in [r"~\\\server\share", "~///server/share", r"~\\\.\x"] {
+            if let Ok(resolved) = resolve_checked(Path::new(path), home) {
+                assert!(resolved.path.starts_with(home), "{path}");
+            }
         }
     }
 
