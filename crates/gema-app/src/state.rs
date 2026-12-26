@@ -99,6 +99,7 @@ use iced::{clipboard, event, mouse, window, Point, Size, Subscription, Task, The
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::ai_files::{describe_error, read_local, write_local};
 use crate::icons;
 use crate::input::{
     is_broadcast_shortcut, is_command_palette_shortcut, match_terminal_shortcut, shortcut_hint,
@@ -15336,20 +15337,7 @@ impl GemaApp {
                                         } => {
                                             let limit = max_lines.unwrap_or(200).clamp(1, 2000);
                                             if is_local_pty {
-                                                let p = Path::new(&path);
-                                                if let Err(err) =
-                                                    assert_local_read_allowed(p, &policy)
-                                                {
-                                                    return AgentToolOutput {
-                                                        tool_call_id: call_id,
-                                                        tool_name,
-                                                        output: format!("Path blocked: {err}"),
-                                                        exit_code: Some(1),
-                                                        failed: true,
-                                                        diff_preview: None,
-                                                    };
-                                                }
-                                                match fs::read_to_string(p) {
+                                                match read_local(&path, &policy) {
                                                     Ok(content) => {
                                                         let sliced: String = content
                                                             .lines()
@@ -15368,7 +15356,7 @@ impl GemaApp {
                                                     Err(err) => AgentToolOutput {
                                                         tool_call_id: call_id,
                                                         tool_name,
-                                                        output: err.to_string(),
+                                                        output: describe_error(&err),
                                                         exit_code: Some(1),
                                                         failed: true,
                                                         diff_preview: None,
@@ -15456,52 +15444,28 @@ impl GemaApp {
                                                 };
                                             }
                                             if is_local_pty {
-                                                let p = Path::new(&path);
-                                                if let Err(err) =
-                                                    assert_local_write_allowed(p, &policy)
-                                                {
-                                                    return AgentToolOutput {
-                                                        tool_call_id: call_id,
-                                                        tool_name,
-                                                        output: format!("Path blocked: {err}"),
-                                                        exit_code: Some(1),
-                                                        failed: true,
-                                                        diff_preview: None,
-                                                    };
-                                                }
-                                                let existing =
-                                                    fs::read_to_string(p).unwrap_or_default();
-                                                let diff = compute_unified_diff(
-                                                    &path,
-                                                    &existing,
-                                                    &content,
-                                                );
-                                                if p.exists() {
-                                                    let bak = format!("{}.gema.bak", path);
-                                                    let _ = fs::copy(p, bak);
-                                                }
-                                                if let Some(parent) = p.parent() {
-                                                    let _ = fs::create_dir_all(parent);
-                                                }
-                                                match fs::write(p, &content) {
-                                                    Ok(()) => AgentToolOutput {
-                                                        tool_call_id: call_id,
-                                                        tool_name,
-                                                        output: format!(
-                                                            "Wrote {} bytes to {path} (backup created at {path}.gema.bak if existed).",
-                                                            content.len()
-                                                        ),
-                                                        exit_code: Some(0),
-                                                        failed: false,
-                                                        diff_preview: Some(diff),
-                                                    },
+                                                match write_local(&path, &content, &policy) {
+                                                    Ok(done) => {
+                                                        let path = done.path.display();
+                                                        AgentToolOutput {
+                                                            tool_call_id: call_id,
+                                                            tool_name,
+                                                            output: format!(
+                                                                "Wrote {} bytes to {path} (backup created at {path}.gema.bak if existed).",
+                                                                content.len()
+                                                            ),
+                                                            exit_code: Some(0),
+                                                            failed: false,
+                                                            diff_preview: Some(done.diff),
+                                                        }
+                                                    }
                                                     Err(err) => AgentToolOutput {
                                                         tool_call_id: call_id,
                                                         tool_name,
-                                                        output: err.to_string(),
+                                                        output: describe_error(&err),
                                                         exit_code: Some(1),
                                                         failed: true,
-                                                        diff_preview: Some(diff),
+                                                        diff_preview: None,
                                                     },
                                                 }
                                             } else {
@@ -18959,11 +18923,7 @@ async fn read_existing_file_for_diff(
     policy: PathPolicyContext,
 ) -> String {
     if is_local_pty {
-        let p = Path::new(&path);
-        if assert_local_read_allowed(p, &policy).is_err() {
-            return String::new();
-        }
-        return fs::read_to_string(p).unwrap_or_default();
+        return read_local(&path, &policy).unwrap_or_default();
     }
     if shell_kind == ExecShellKind::RouterOs {
         return String::new();

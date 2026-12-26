@@ -1,5 +1,6 @@
 //! Gema Terminal desktop entrypoint (Iced 0.14 + wgpu + alacritty_terminal).
 
+mod ai_files;
 mod icons;
 mod input;
 mod os_badge;
