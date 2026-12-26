@@ -2515,11 +2515,16 @@ async fn run_pty_event_loop(
     });
 
     let mut active_capture: Option<CaptureTracker> = None;
+    // Follows the cursor for captures in shells that redraw their screen.
+    let mut window = (cfg!(windows) && label == "PTY").then(|| TerminalEngine::new(size, 0));
 
     loop {
         tokio::select! {
             maybe_ev = pty_rx.recv() => {
                 if let Some(SessionEvent::Output(ref bytes)) = maybe_ev {
+                    if let Some(window) = window.as_mut() {
+                        window.feed(bytes);
+                    }
                     if let Some(cap) = active_capture.as_mut() {
                         if cap.on_output_bytes(bytes) {
                             if let Some(done) = active_capture.take() {
@@ -2567,6 +2572,9 @@ async fn run_pty_event_loop(
                     }
                     Some(SessionCommand::Resize(new_size)) => {
                         size = new_size;
+                        if let Some(window) = window.as_mut() {
+                            window.resize(new_size);
+                        }
                         if let Some(cap) = active_capture.as_mut() {
                             cap.resize(new_size);
                         }
@@ -2621,7 +2629,11 @@ async fn run_pty_event_loop(
                             } else {
                                 let tracker = CaptureTracker::new(nonce, timeout, cancel, reply);
                                 active_capture = Some(if shell_kind.redraws_screen() {
-                                    tracker.on_screen(size)
+                                    let cursor = window.as_ref().map_or((0, 0), |window| {
+                                        let cursor = window.snapshot().cursor;
+                                        (cursor.row, cursor.col)
+                                    });
+                                    tracker.on_screen(size, cursor)
                                 } else {
                                     tracker
                                 });
@@ -2789,8 +2801,12 @@ impl CaptureTracker {
     }
 
     /// Reads the output from an emulated screen of `size`, for shells that redraw it.
-    fn on_screen(mut self, size: TermSize) -> Self {
-        self.screen = Some(TerminalEngine::new(size, MAX_SCREEN_LINES));
+    /// It starts at the row and column of the real `cursor`, because these shells mix
+    /// relative and absolute positions.
+    fn on_screen(mut self, size: TermSize, (row, col): (usize, usize)) -> Self {
+        let mut screen = TerminalEngine::new(size, MAX_SCREEN_LINES);
+        screen.feed(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        self.screen = Some(screen);
         self
     }
 
@@ -3255,7 +3271,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             tx,
         )
-        .on_screen(size);
+        .on_screen(size, (0, 0));
         assert!(!tracker.on_output_bytes(b"echo __GEMA_CAP_7_1_BEGIN__& (call ) & dir\r\n"));
         assert!(!tracker.on_output_bytes(b"__GEMA_CAP_7_1_BEGIN__\r\na\x1b[5Cb"));
         assert!(!tracker.on_output_bytes(b"\x1b[7;1Hc\r\n\r\n"));
@@ -3270,6 +3286,26 @@ mod tests {
         assert_eq!(lines, ["a     b", "c"]);
     }
 
+    /// PowerShell 7 prints its prompt where the cursor is, and then what is typed at an
+    /// absolute position.
+    #[test]
+    fn a_capture_starts_at_the_cursor_of_the_window() {
+        let (tx, rx) = oneshot::channel();
+        let mut tracker = CaptureTracker::new(
+            "7_1".to_string(),
+            Duration::from_secs(10),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .on_screen(TermSize::new(40, 10).expect("size"), (4, 0));
+        assert!(!tracker.on_output_bytes(b"__GEMA_CAP_7_1_BEGIN__\r\nPS C:\\> "));
+        assert!(!tracker.on_output_bytes(b"\x1b[6;9H\"__GEMA_CAP_7_1_$(if\r\n"));
+        assert!(tracker.on_output_bytes(b"__GEMA_CAP_7_1_3__\r\n"));
+        tracker.finish_parsed();
+        let res = rx.blocking_recv().expect("capture result");
+        assert_eq!((res.output.as_str(), res.exit_code), ("", Some(3)));
+    }
+
     #[test]
     fn a_capture_follows_a_resized_window() {
         let (tx, rx) = oneshot::channel();
@@ -3279,7 +3315,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             tx,
         )
-        .on_screen(TermSize::new(40, 10).expect("size"));
+        .on_screen(TermSize::new(40, 10).expect("size"), (0, 0));
         tracker.resize(TermSize::new(100, 10).expect("size"));
         let line = "x".repeat(90);
         let printed = format!("__GEMA_CAP_7_1_BEGIN__\r\n{line}\r\n__GEMA_CAP_7_1_0__\r\n");
