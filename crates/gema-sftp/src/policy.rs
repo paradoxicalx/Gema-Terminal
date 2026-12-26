@@ -70,6 +70,14 @@ pub fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether a link on the way to `path` cannot be followed.
+fn has_broken_link(path: &Path) -> bool {
+    normalize_lexically(path)
+        .ancestors()
+        .take_while(|p| fs::canonicalize(p).is_err())
+        .any(|p| fs::symlink_metadata(p).is_ok_and(|meta| meta.is_symlink()))
+}
+
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -128,10 +136,12 @@ pub(crate) fn rule_form(path: &str, os: Os) -> String {
         Os::Linux => path.to_string(),
         Os::Mac => {
             let path = path.to_lowercase();
+            // The same files have a second name on the data volume.
+            let path = after_dir(&path, "/system/volumes/data").unwrap_or(&path);
             // `/etc` is a link to this directory.
-            match path.strip_prefix("/private/etc") {
-                Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("/etc{rest}"),
-                _ => path,
+            match after_dir(path, "/private/etc") {
+                Some(rest) => format!("/etc{rest}"),
+                None => path.to_string(),
             }
         }
         Os::Windows => plain_windows_path(path).replace('\\', "/").to_lowercase(),
@@ -140,8 +150,13 @@ pub(crate) fn rule_form(path: &str, os: Os) -> String {
 
 /// Whether `path` is `dir` or in it. Both are in [`rule_form`].
 fn is_inside(dir: &str, path: &str) -> bool {
-    path.strip_prefix(dir.trim_end_matches('/'))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    after_dir(path, dir.trim_end_matches('/')).is_some()
+}
+
+/// What follows `dir` in `path`: nothing, or `/` and more.
+fn after_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 const NETWORK_PATH: &str = "Network and device paths are blocked for safety";
@@ -426,6 +441,12 @@ pub(crate) fn resolve_checked(path: &Path, home: &Path) -> Result<Resolved, Gema
             return Err(GemaError::Permission(reason.to_string()));
         }
     }
+    // Nobody can check where such a link leads, but writing to it creates that file.
+    if has_broken_link(&typed) {
+        return Err(GemaError::Permission(
+            "This path contains a link to something that does not exist".to_string(),
+        ));
+    }
     let canon = canonicalize_with_ancestor(&typed);
     if Os::current() != Os::Windows {
         let names = vec![canon.to_string_lossy().into_owned()];
@@ -533,6 +554,14 @@ mod tests {
             (MAC, "/Users/u/.ZSHRC", read_only),
             (MAC, "/Users/u/Library/Keychains/login.keychain-db", none),
             (MAC, "/Users/u/Documents/notes.txt", free),
+            (MAC, "/System/Volumes/Data/Users/u/.aws/credentials", none),
+            (MAC, "/System/Volumes/Data/private/etc/sudoers", none),
+            (
+                MAC,
+                "/System/Volumes/Data/Users/u/Library/Application Support/gema-terminal/vault.db",
+                none,
+            ),
+            (MAC, "/System/Volumes/Data/Users/u/Documents/a.txt", free),
             (
                 WIN,
                 r"C:\Users\u\AppData\Roaming\Microsoft\Credentials\X",

@@ -22,7 +22,8 @@ pub fn read_local(path: &str, policy: &PathPolicyContext) -> Result<String, Gema
     fs::read_to_string(path).map_err(io_error)
 }
 
-/// Writes a text file and keeps the previous content in `<path>.gema.bak`.
+/// Writes a text file and keeps the previous content in `<path>.gema.bak`. Nothing
+/// is written when that copy cannot be made.
 pub fn write_local(
     path: &str,
     content: &str,
@@ -34,7 +35,14 @@ pub fn write_local(
     if path.exists() {
         let mut backup = path.clone().into_os_string();
         backup.push(".gema.bak");
-        let _ = fs::copy(&path, backup);
+        let backup = PathBuf::from(backup);
+        // A link there would send the old content somewhere else.
+        if assert_local_write_allowed(&backup, policy)? != backup {
+            return Err(GemaError::Permission(
+                "the name for the backup is taken by a link".to_string(),
+            ));
+        }
+        fs::copy(&path, backup).map_err(io_error)?;
     }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -99,6 +107,31 @@ mod tests {
             assert!(describe_error(&refused).starts_with("Path blocked: "));
         }
         let missing = read_local("none.txt", &policy).unwrap_err();
+        assert!(!home.join(".ssh/config").exists());
         assert!(!describe_error(&missing).contains("Path blocked"));
+    }
+
+    #[cfg(unix)] // Making links on Windows needs extra rights.
+    #[test]
+    fn links_cannot_redirect_a_write_or_its_backup() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join("docs")).unwrap();
+        let policy = PathPolicyContext::new(&home, temp.path().join("data"));
+
+        // The target does not exist yet, so resolving the link fails.
+        symlink(home.join(".zshrc"), home.join("docs/a.txt")).unwrap();
+        write_local("docs/a.txt", "evil", &policy).unwrap_err();
+        symlink(home.join(".ssh"), home.join("docs/dir")).unwrap();
+        write_local("docs/dir/config", "evil", &policy).unwrap_err();
+        assert!(!home.join(".zshrc").exists() && !home.join(".ssh").exists());
+
+        fs::write(home.join(".bashrc"), "mine").unwrap();
+        fs::write(home.join("docs/b.txt"), "evil").unwrap();
+        symlink(home.join(".bashrc"), home.join("docs/b.txt.gema.bak")).unwrap();
+        write_local("docs/b.txt", "new", &policy).unwrap_err();
+        assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(home.join("docs/b.txt")).unwrap(), "evil");
     }
 }
