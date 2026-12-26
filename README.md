@@ -50,7 +50,7 @@ with optional end-to-end encrypted sync to a server you run yourself.
 | Platform | Status |
 | --- | --- |
 | **Linux** x86-64 | Supported. Built, tested and packaged as `.deb` for Debian-based distributions |
-| **Windows**, **macOS** | Planned. Parts of the code are prepared, but it has not been built or tested there |
+| **Windows**, **macOS** | Planned. The code is built and tested automatically there, but there is no release yet and the app has not been tried by hand |
 
 ## Install
 

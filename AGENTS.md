@@ -23,6 +23,7 @@ Read this file before making changes.
 | **6** AI Assistant, Autopilot & Hermes Agent | BYOK Multi-provider AI Sidebar, Fail-Closed Classifier, Per-session Bounded Autopilot & Hermes Agent screen | **Done** |
 | **7** Remote Desktop (`gema-remote`) | Pure-Rust VNC (`vnc-rs`: Raw/CopyRect/ZRLE, no Tight) and RDP (`ironrdp`: TLS + NLA, pinned certificates), saved in their own "Remote Desktop" section (separate from Hosts) with an optional SSH host to tunnel through, opt-in clipboard sync and fit-to-window (VNC), adaptive image upload throttling | **Done** (RDP: no clipboard/resize yet) |
 | **8** In-app updates (`gema-update`) | Signed update check, download and `.deb` installation from GitHub releases (Settings → About), signing and release scripts in `packaging/release/` | **Done** (Linux package only) |
+| **9** Windows and macOS | Lint and tests run on all three systems in GitHub Actions, private files (`gema-fs`), long secrets in Credential Manager and path rules per system. Installers, signing and UI tests are still missing, and nobody has used the app there yet | **In progress** (no release) |
 
 ## 2. Commands & Quality Gates
 
@@ -37,12 +38,13 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 | Create the update signing key (owner only, once) | `packaging/release/create-signing-key.sh` |
 | Release: push tag `vX.Y.Z` (GitHub Actions tests, builds and drafts it), then sign and publish the draft | `packaging/release/publish-release.sh X.Y.Z` |
 | Build and sign a release locally, without GitHub Actions (does not upload) | `packaging/release/prepare-release.sh NOTES.txt` |
+| Test the real keychain of this computer (CI does this on Windows and macOS) | `cargo test -p gema-storage --test os_keychain -- --ignored` |
 | Run Phase 0 Iced spike | `cargo run -p gema-spike-iced` |
 
 ### Definition of Done
 
 1. **TDD First:** Write a failing test before implementing behavior or fixing a bug whenever testable.
-2. **Quality Gates:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` all pass.
+2. **Quality Gates:** `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` all pass, on Linux, Windows and macOS (`ci.yml`). A test that is skipped on one system needs a counterpart there or a comment that says why.
 3. **Honest Verification:** Never claim a platform, UI flow, or check works unless actually built and verified.
 
 ## 3. Non-Negotiable Rules
@@ -54,11 +56,11 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 
 ### 3.2 Security & Privacy Invariants
 
-1. **OS Keychain Only (Fail-Closed):** Passwords, private keys, passphrases, AI API keys, and sync bearer tokens must be stored via the OS keychain (`keyring`) and wrapped in `zeroize::Zeroizing` in memory. If the OS keychain is unavailable, prompt at connect time—never fall back to plaintext storage.
+1. **OS Keychain Only (Fail-Closed):** Passwords, private keys, passphrases, AI API keys, and sync bearer tokens must be stored via the OS keychain (`keyring`) and wrapped in `zeroize::Zeroizing` in memory. If the OS keychain is unavailable, prompt at connect time—never fall back to plaintext storage. Credential Manager holds 1280 characters per entry, so `split_secret.rs` splits longer values on Windows; entries there never roam with a domain account.
 2. **Never Log Secrets:** Redact credentials in `Debug` implementations and never emit secrets or raw terminal payloads in `tracing` logs.
 3. **Strict Host Key Verification:** A known host presenting a key that matches none of its trusted keys is always a **changed key** (red warning, Cancel default). Imports must never silently overwrite trusted keys.
-4. **File & Log Permissions:** Log directories must be `0700` and log files `0600` (including session logs and AI audit logs).
-5. **Safe Local File Access:** Enforce strict path-policy guardrails before reading/writing/opening local paths on behalf of UI or SFTP actions.
+4. **File & Log Permissions:** Log directories must be `0700` and log files `0600` (including session logs and AI audit logs). Always use `gema-fs`: on Windows it sets an access list for the current user and SYSTEM, and it refuses drives that cannot store one. It is the only crate that may use `unsafe`.
+5. **Safe Local File Access:** Enforce strict path-policy guardrails before reading/writing/opening local paths on behalf of UI or SFTP actions, and use the path that the policy returns, not the one that was typed. Network and device paths are refused on Windows before the file system sees them.
 6. **Untrusted Terminal Output & Fail-Closed AI:** Treat remote output as untrusted input; AI command classification must fail closed (`critical` for unknown/unparseable commands).
 7. **Zero Telemetry:** No analytics, crash phone-home, or background network calls unless explicitly configured by the user.
 8. **Remote Desktop:** VNC/RDP passwords live in the OS keychain only (`remote:<id>:password`) and are asked at connect time when the keychain is unavailable. RDP always requires TLS (no legacy RDP security), keeps Kerberos network access off, never offers plain TLS while NLA is on (no downgrade), verifies the TLS handshake signature (a copied certificate without its key must fail; never use `DangerouslyAcceptInvalidCertificate`), and pins the server certificate SHA-256 per saved connection (trust on first use; a changed certificate shows the red "changed" warning with Cancel as default) *before* any credential is sent. An unreadable pin refuses the connection. A connection whose SSH tunnel host (`via_host_id`) was deleted must refuse to connect, never fall back to a direct connection. VNC never negotiates Tight (JPEG decoding of untrusted data). Screen sizes sent by a server are checked against the framebuffer limits before anything is allocated. Key presses reach the remote computer only while no dialog, drawer or other input has the keyboard (`remote_receives_keyboard`). Remote clipboard text is untrusted: sync is opt-in per tab, control characters are stripped, and size is capped at 256 KiB.
