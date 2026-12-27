@@ -59,6 +59,12 @@ impl fmt::Display for AiModeOption {
     }
 }
 
+const VERSION_LABEL: &str = if cfg!(windows) {
+    concat!("Version ", env!("CARGO_PKG_VERSION"), " (Windows beta)")
+} else {
+    concat!("Version ", env!("CARGO_PKG_VERSION"))
+};
+
 pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let mut nav = Column::new()
         .spacing(4)
@@ -1349,7 +1355,7 @@ fn view_about_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Me
                         .font(FONT_BOLD)
                         .color(palette.fg),
                     container(
-                        text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        text(VERSION_LABEL)
                             .size(11.5)
                             .font(FONT_SEMIBOLD)
                             .color(palette.accent),

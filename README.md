@@ -50,7 +50,8 @@ with optional end-to-end encrypted sync to a server you run yourself.
 | Platform | Status |
 | --- | --- |
 | **Linux** x86-64 | Supported. Built, tested and packaged as `.deb` for Debian-based distributions |
-| **Windows**, **macOS** | Planned. The code is built and tested automatically there, but there is no release yet and the app has not been tried by hand |
+| **Windows** 10 (1809) and 11, x86-64 | Beta. Installed and tested automatically, but hardly used by people yet. [Testers are welcome](docs/windows-beta-checklist.md) |
+| **macOS** | Planned. The code is built and tested automatically there, but there is no release yet and the app has not been tried by hand |
 
 ## Install
 
@@ -65,17 +66,36 @@ with optional end-to-end encrypted sync to a server you run yourself.
 
 3. Start **Gema Terminal** from your application menu, or run `gema-terminal`.
 
+### Windows (beta)
+
+1. Download the file that ends in `_x64-setup.exe` from the [latest release](https://github.com/paradoxicalx/Gema-Terminal/releases/latest).
+2. The beta has no code signing certificate yet, so Windows cannot tell you who made it. Check the file yourself: open PowerShell in your download folder and compare the result with the `sha256` shown next to the file on the release page.
+
+   ```powershell
+   Get-FileHash .\gema-terminal_*_x64-setup.exe
+   ```
+
+3. Start the file. If SmartScreen says that it protected your PC, choose **More info**, then **Run anyway**. Do this only if the two values are the same.
+
+Gema is installed for your user account and needs no administrator rights.
+
+Some Windows 11 computers use **Smart App Control**, which blocks programs without a certificate and allows no exceptions. The beta does not work there. Please leave Smart App Control on and wait for a signed version.
+
+Uninstalling Gema in the Windows settings keeps your hosts and saved passwords.
+
+### Other programs
+
 Some features use programs that are not part of the package:
 
 | Feature | Needs |
 | --- | --- |
-| Saved passwords | A keychain service, such as GNOME Keyring or KWallet |
+| Saved passwords on Linux | A keychain service, such as GNOME Keyring or KWallet |
 | Mosh | `mosh` on your computer and on the server |
 | Built-in browser | Chrome, Chromium, Brave or Edge |
 
 ### Updating
 
-Versions from 1.2.0 on can update themselves. Open **Settings → About** and choose **Check for updates**. Gema checks the signature of the new version before it installs anything, and your system asks for your administrator password. Automatic daily checks are off until you turn them on.
+Versions from 1.2.0 on can update themselves. Open **Settings → About** and choose **Check for updates**. Gema checks the signature of the new version before it installs anything. On Linux your system asks for your administrator password. On Windows Gema has to close for the installation, so it asks you first and starts again afterwards. Automatic daily checks are off until you turn them on.
 
 ### Build from source
 
@@ -166,11 +186,11 @@ Critical commands always need your approval. On hosts tagged `prod` or `producti
 
 **Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password.
 
-| What | Where (Linux) |
-| --- | --- |
-| Hosts, notes, settings | `~/.local/share/gema-terminal/vault.db` |
-| Session logs | `~/.local/share/gema-terminal/logs/sessions` |
-| Passwords and keys | Your OS keychain |
+| What | Linux | Windows |
+| --- | --- | --- |
+| Hosts, notes, settings | `~/.local/share/gema-terminal/vault.db` | `%LOCALAPPDATA%\gema-terminal\vault.db` |
+| Session logs | `~/.local/share/gema-terminal/logs/sessions` | `%LOCALAPPDATA%\gema-terminal\logs\sessions` |
+| Passwords and keys | Your OS keychain | Credential Manager |
 
 Session logs are on by default and contain the output of your terminals. You can turn them off, or change how long they are kept, in **Settings → Logs**.
 
@@ -183,7 +203,7 @@ Session logs are on by default and contain the output of your terminals. You can
 
 - **Keychain only.** Secrets are stored in the OS keychain and wiped from memory after use where the libraries allow it. There is no plain-text fallback.
 - **Strict host keys.** A known server that presents a different key triggers a red warning, with **Cancel** as the default. Imports never replace a key you already trust.
-- **Private files.** On Linux, log folders are readable only by you (`0700`), as are the logs (`0600`).
+- **Private files.** On Linux, log folders are readable only by you (`0700`), as are the logs (`0600`). On Windows an access list limits them to your account and the system.
 - **Untrusted output.** Text, clipboard contents and images from remote computers are limited and checked before use.
 - **Signed updates.** Updates carry an Ed25519 signature. A file that does not match, or a version that is not newer, is refused.
 - **Encrypted sync.** Vaults are encrypted on your device with X25519 and AES-256-GCM. The server stores only ciphertext.
@@ -266,11 +286,13 @@ packaging/linux/build-deb.sh
 
 This writes the `.deb` to `dist/` and needs `dpkg-deb` and `rsvg-convert`.
 
+The Windows setup needs a Windows computer with [Inno Setup 6](https://jrsoftware.org/isinfo.php): `packaging\windows\build-installer.ps1`. Without one, start the workflow **Windows installer** on GitHub and download the result.
+
 Releases are built by GitHub Actions, so maintainers do not compile them:
 
 1. Set the new version in `Cargo.toml`, describe it in `packaging/release/notes-X.Y.Z.txt`, and push to `main`.
-2. Push a tag with the same version: `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub runs all checks, builds the package and saves it as a draft release.
-3. Run `packaging/release/publish-release.sh X.Y.Z`. It downloads the draft, verifies that GitHub built it from that exact commit, signs it with the key on your computer, and publishes it after you confirm.
+2. Push a tag with the same version: `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub runs all checks, builds the packages for Linux and Windows and saves them as a draft release.
+3. Run `packaging/release/publish-release.sh X.Y.Z`. It downloads the draft, verifies that GitHub built both packages from that exact commit, signs the update information with the key on your computer, and publishes it after you confirm.
 
 The signing key is never stored on GitHub.
 
