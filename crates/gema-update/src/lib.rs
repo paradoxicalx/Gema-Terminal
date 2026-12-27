@@ -21,7 +21,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-pub use install::{can_install, install, INSTALLED_BINARY};
+pub use install::{can_install, install, INSTALLED_BINARY, QUITS_TO_INSTALL};
 
 /// Where releases are published.
 pub const RELEASES_URL: &str = "https://github.com/paradoxicalx/Gema-Terminal/releases";

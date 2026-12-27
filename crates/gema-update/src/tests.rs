@@ -134,6 +134,27 @@ async fn a_missing_release_or_installer_is_explained() {
     assert_eq!(result, Err(UpdateError::NoInstaller("1.2.0".to_string())));
 }
 
+#[tokio::test]
+async fn one_release_serves_each_system_its_own_installer() {
+    let file = |name: &str, digit: &str| {
+        let sha = digit.repeat(64);
+        format!(r#"{{"name":"{name}","size":7,"sha256":"{sha}"}}"#)
+    };
+    let text = format!(
+        r#"{{"version":"1.2.0","files":{{"{SYSTEM}":{},"windows-x86_64":{}}}}}"#,
+        file("gema.deb", "a"),
+        file("gema-terminal_1.2.0_x64-setup.exe", "b"),
+    );
+    let updater = updater(&text, sign(&signer(), text.as_bytes()), b"").await;
+    for (system, name) in [
+        (SYSTEM, "gema.deb"),
+        ("windows-x86_64", "gema-terminal_1.2.0_x64-setup.exe"),
+    ] {
+        let release = updater.check_for("1.1.0", system).await.unwrap().unwrap();
+        assert_eq!(release.installer.unwrap().name, name);
+    }
+}
+
 #[test]
 fn signed_but_malformed_manifests_are_refused() {
     let pair = signer();

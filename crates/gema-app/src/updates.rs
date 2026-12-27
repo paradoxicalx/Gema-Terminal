@@ -33,6 +33,8 @@ pub enum UpdateStatus {
     UpToDate,
     Available(Release),
     Downloading(Release, Arc<AtomicU64>),
+    /// Downloaded and checked. Installing quits the app, so it waits for a click.
+    Ready(Release, PathBuf),
     Installing(Release),
     /// The new version is on disk; this process still runs the old one.
     Installed(String),
@@ -55,6 +57,7 @@ pub struct UpdateState {
     pub status: UpdateStatus,
     /// Decided at startup: the running file is gone after an update.
     can_install: bool,
+    quits_to_install: bool,
 }
 
 impl UpdateState {
@@ -62,6 +65,7 @@ impl UpdateState {
         Self {
             status: UpdateStatus::Idle,
             can_install: gema_update::can_install(),
+            quits_to_install: gema_update::QUITS_TO_INSTALL,
         }
     }
 }
@@ -78,6 +82,7 @@ pub enum UpdateMsg {
     SetAuto(bool),
     Install,
     Downloaded(Result<PathBuf, UpdateError>),
+    InstallReady,
     Installed(Result<(), UpdateError>),
     /// Redraws the progress bar.
     Progress,
@@ -168,6 +173,8 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
             Task::perform(
                 async move {
                     let dir = resolve_data_dir().join("updates");
+                    // Setup cannot delete itself on Windows. Only old downloads are here.
+                    let _ = std::fs::remove_dir_all(&dir);
                     ensure_private_dir(&dir)
                         .map_err(|err| UpdateError::Storage(err.to_string()))?;
                     Updater::official()?
@@ -183,23 +190,32 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
             };
             let release = release.clone();
             match result {
-                Ok(package) => {
-                    app.updates.status = UpdateStatus::Installing(release.clone());
-                    Task::perform(
-                        async move { gema_update::install(&release, &package).await },
-                        |result| Message::Update(UpdateMsg::Installed(result)),
-                    )
+                Ok(package) if app.updates.quits_to_install => {
+                    app.updates.status = UpdateStatus::Ready(release, package);
+                    Task::none()
                 }
+                Ok(package) => start_installing(app, release, package),
                 Err(err) => {
                     app.updates.status = UpdateStatus::Failed(err, Some(release));
                     Task::none()
                 }
             }
         }
+        UpdateMsg::InstallReady => {
+            let UpdateStatus::Ready(release, package) = &app.updates.status else {
+                return Task::none();
+            };
+            let (release, package) = (release.clone(), package.clone());
+            start_installing(app, release, package)
+        }
         UpdateMsg::Installed(result) => {
             let UpdateStatus::Installing(release) = &app.updates.status else {
                 return Task::none();
             };
+            if result.is_ok() && app.updates.quits_to_install {
+                // Setup is waiting for this and then starts the new version.
+                return app.quit();
+            }
             let release = release.clone();
             app.updates.status = match result {
                 Ok(()) => {
@@ -242,6 +258,14 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
             }
         }
     }
+}
+
+fn start_installing(app: &mut GemaApp, release: Release, package: PathBuf) -> Task<Message> {
+    app.updates.status = UpdateStatus::Installing(release.clone());
+    Task::perform(
+        async move { gema_update::install(&release, &package).await },
+        |result| Message::Update(UpdateMsg::Installed(result)),
+    )
 }
 
 fn check(app: &mut GemaApp, automatic: bool) -> Task<Message> {
@@ -289,6 +313,8 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
             format!("Version {} is available", release.version),
             if release.installer.is_none() {
                 "There is no installer for this system yet.".to_string()
+            } else if app.updates.can_install && app.updates.quits_to_install {
+                "Nothing is installed until you confirm after the download.".to_string()
             } else if app.updates.can_install {
                 "Your system asks for your administrator password before installing. Open sessions stay connected until you restart.".to_string()
             } else {
@@ -306,9 +332,18 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 ),
             )
         }
+        UpdateStatus::Ready(release, _) => (
+            format!("Version {} is ready to install", release.version),
+            "Gema closes to install the update and starts again. All open sessions end."
+                .to_string(),
+        ),
         UpdateStatus::Installing(release) => (
             format!("Installing version {}…", release.version),
-            "Confirm with your administrator password in the system dialog.".to_string(),
+            if app.updates.quits_to_install {
+                "Gema closes in a moment.".to_string()
+            } else {
+                "Confirm with your administrator password in the system dialog.".to_string()
+            },
         ),
         UpdateStatus::Installed(version) => (
             format!("Version {version} is installed"),
@@ -375,6 +410,7 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 )
             })
         }
+        UpdateStatus::Ready(..) => Some(primary("Install and restart", UpdateMsg::InstallReady)),
         UpdateStatus::Installed(_) => Some(primary("Restart now", UpdateMsg::Restart)),
         UpdateStatus::Checking | UpdateStatus::Downloading(..) | UpdateStatus::Installing(_) => {
             None
@@ -439,6 +475,7 @@ mod tests {
         let store = Arc::new(VaultStore::open_in_memory(secrets).unwrap());
         let mut app = GemaApp::new_with_store(store).0;
         app.updates.can_install = true;
+        app.updates.quits_to_install = false;
         app
     }
 
@@ -503,6 +540,32 @@ mod tests {
         assert!(matches!(app.updates.status, UpdateStatus::Installing(_)));
         send(&mut app, UpdateMsg::Installed(Ok(())));
         assert!(matches!(&app.updates.status, UpdateStatus::Installed(v) if v == "9.0.0"));
+    }
+
+    #[test]
+    fn on_windows_installing_is_a_second_click_and_failing_keeps_the_app_open() {
+        let mut app = app();
+        app.updates.quits_to_install = true;
+        checked(&mut app, false, Ok(Some(release())));
+        // Nothing to install before the download is complete.
+        send(&mut app, UpdateMsg::InstallReady);
+        assert!(matches!(app.updates.status, UpdateStatus::Available(_)));
+        send(&mut app, UpdateMsg::Install);
+        send(&mut app, UpdateMsg::InstallReady);
+        assert!(matches!(app.updates.status, UpdateStatus::Downloading(..)));
+
+        send(&mut app, UpdateMsg::Downloaded(Ok(PathBuf::from("x"))));
+        assert!(matches!(app.updates.status, UpdateStatus::Ready(..)));
+        assert!(!app.updates.status.can_check());
+
+        send(&mut app, UpdateMsg::InstallReady);
+        assert!(matches!(app.updates.status, UpdateStatus::Installing(_)));
+        let blocked = UpdateError::Install("blocked".to_string());
+        send(&mut app, UpdateMsg::Installed(Err(blocked)));
+        assert!(matches!(
+            app.updates.status,
+            UpdateStatus::Failed(UpdateError::Install(_), Some(_))
+        ));
     }
 
     #[test]
