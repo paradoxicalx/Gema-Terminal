@@ -54,15 +54,18 @@ for FILE in LICENSE THIRD-PARTY-LICENSES.txt OpenSans-OFL.txt NotoSansMono-OFL.t
 done
 check "the icon is valid" iconutil -c iconset -o "$IMAGE.iconset" "$APP/Contents/Resources/gema-terminal.icns"
 
-# Like a click in Finder, so macOS and not this script decides about the settings.
-open "$APP"
+# "open" hands its own settings to the app, a click in Finder has none to give.
+open_like_finder() { env -i HOME="$HOME" USER="$USER" /usr/bin/open -n "$APP"; }
+open_like_finder
 check "Gema starts" wait_until is_running
 sleep 8
 check "and keeps running" is_running
 check "the vault exists" [ -f "$VAULT" ]
 PID="$(gema_pid)"
-check "Gema finds the programs of Homebrew" bash -c "ps eww -p $PID | grep -q 'PATH=/opt/homebrew/bin:/usr/local/bin:'"
-check "Gema knows the text encoding" bash -c "ps eww -p $PID | grep -q 'LC_CTYPE=UTF-8'"
+SETTINGS="$(ps eww -o command= -p "$PID" | tr ' ' '\n' | grep -E '^(PATH|LANG|LC_CTYPE|SHELL)=' || true)"
+echo "$SETTINGS"
+check "Gema finds the programs of Homebrew" grep -q '^PATH=/opt/homebrew/bin:/usr/local/bin:' <<< "$SETTINGS"
+check "Gema knows the text encoding" grep -qx 'LC_CTYPE=UTF-8' <<< "$SETTINGS"
 picture running
 
 export GEMA_TEST_DMG="$NEW" GEMA_TEST_APP="$APP" GEMA_TEST_VERSION="$VERSION"
@@ -72,7 +75,7 @@ check "its signature is intact" codesign --verify --deep --strict "$APP"
 check "the running Gema continues" [ "$(gema_pid)" = "$PID" ]
 check "nothing is left behind" [ -z "$(find /Applications -maxdepth 1 -name '.gema-terminal-update-*')" ]
 stop_gema
-open -n "$APP"
+open_like_finder
 check "the new version starts" wait_until is_running
 sleep 8
 check "and keeps running, too" is_running
