@@ -40,6 +40,7 @@ Always set `RUSTUP_HOME=/home/dhedhy/.rustup` and `CARGO_HOME=/home/dhedhy/.carg
 | Build and sign a release locally, without GitHub Actions (does not upload) | `packaging/release/prepare-release.sh NOTES.txt` |
 | Check the release scripts with a throwaway key | `packaging/release/test-release-scripts.sh` |
 | Build the Windows setup and install, update and remove it (`windows-installer.yml`; the artifact can go to testers) | `gh workflow run windows-installer.yml --ref BRANCH` |
+| Update `THIRD-PARTY-LICENSES.txt` after changing dependencies (CI fails when it is out of date) | `packaging/third-party-licenses.py` |
 | Redraw the Windows icon after changing `packaging/gema-terminal.svg` | `packaging/windows/make-icon.py` |
 | Test the real keychain of this computer (CI does this on Windows and macOS) | `cargo test -p gema-storage --test os_keychain -- --ignored` |
 | Take pictures of every screen on Linux, Windows and macOS (`app-smoke.yml`, not a required check; judge fonts and layout by eye) | `gh workflow run app-smoke.yml --ref BRANCH` |

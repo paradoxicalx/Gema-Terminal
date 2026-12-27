@@ -41,6 +41,7 @@ jobs:
           cargo fmt --all -- --check
           shellcheck packaging/release/*.sh packaging/linux/*.sh
           packaging/release/test-release-scripts.sh
+          packaging/third-party-licenses.py --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       # Only shows that the app compiles for Intel Macs; nothing runs there.
       - if: runner.os == 'macOS'

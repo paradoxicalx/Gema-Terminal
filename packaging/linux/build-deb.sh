@@ -36,8 +36,9 @@ mkdir -p \
     "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 "$BIN_SRC" "$DEB_ROOT/usr/bin/$PKG_NAME"
-# The licenses of the fonts inside the program require a copy of their text.
-install -D -m 0644 -t "$DEB_ROOT/usr/share/doc/$PKG_NAME" "$ROOT_DIR"/crates/gema-app/assets/fonts/*-OFL.txt
+# The licenses of the code and fonts inside the program require a copy of their text.
+install -D -m 0644 LICENSE "$DEB_ROOT/usr/share/doc/$PKG_NAME/copyright"
+install -m 0644 -t "$DEB_ROOT/usr/share/doc/$PKG_NAME" THIRD-PARTY-LICENSES.txt crates/gema-app/assets/fonts/*-OFL.txt
 
 cat > "$DEB_ROOT/usr/share/applications/${PKG_NAME}.desktop" <<'EOF'
 [Desktop Entry]

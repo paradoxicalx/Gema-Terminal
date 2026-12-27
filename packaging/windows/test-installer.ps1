@@ -47,7 +47,7 @@ function Test-Everything([string]$Dir, [string[]]$DirOption) {
     $vault = Join-Path $data 'vault.db'
 
     Check 'the older version installs' ((Install $Old (@('/VERYSILENT') + $DirOption)) -eq 0)
-    foreach ($file in 'gema-terminal.exe', 'unins000.exe', 'licenses\OpenSans-OFL.txt', 'licenses\NotoSansMono-OFL.txt') {
+    foreach ($file in 'gema-terminal.exe', 'unins000.exe', 'licenses\LICENSE.txt', 'licenses\THIRD-PARTY-LICENSES.txt', 'licenses\OpenSans-OFL.txt', 'licenses\NotoSansMono-OFL.txt') {
         Check "$file is installed" (Test-Path -LiteralPath (Join-Path $Dir $file))
     }
     Check 'the Start menu has an entry' (Test-Path -LiteralPath $shortcut)
