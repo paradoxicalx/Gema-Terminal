@@ -3022,7 +3022,7 @@ pub enum Message {
     ImportVaultPassphraseChanged(String),
     ImportUnlockTabbyVault,
     ImportBrowseFile,
-    ImportBrowseFilePicked(Option<String>),
+    ImportBrowseFilePicked(NativePickerOutcome),
     ImportParseFilePreview,
     ImportFilterChanged(String),
     ImportTogglePreviewItem(usize),
@@ -3140,7 +3140,7 @@ pub enum Message {
     KeyDraftPublicKey(String),
     KeyDraftCertificate(String),
     BrowseKeyFile,
-    BrowseKeyFilePicked(Option<String>),
+    BrowseKeyFilePicked(NativePickerOutcome),
     SaveKeyDraft,
     CopyPublicKey(String),
     DeleteKey(String),
@@ -4962,47 +4962,20 @@ impl GemaApp {
             }
             Message::ImportUnlockTabbyVault => self.handle_import_unlock_tabby_vault(),
             Message::ImportBrowseFile => {
-                return Task::perform(
-                    tokio::task::spawn_blocking(|| {
-                        if let Ok(out) = std::process::Command::new("zenity")
-                            .args(["--file-selection", "--title=Select Import File"])
-                            .output()
-                        {
-                            if out.status.success() {
-                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !p.is_empty() {
-                                    return Some(p);
-                                }
-                            }
-                        }
-                        if let Ok(out) = std::process::Command::new("kdialog")
-                            .args(["--getopenfilename"])
-                            .output()
-                        {
-                            if out.status.success() {
-                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !p.is_empty() {
-                                    return Some(p);
-                                }
-                            }
-                        }
-                        None
-                    }),
-                    |res| Message::ImportBrowseFilePicked(res.ok().flatten()),
+                return spawn_native_picker(
+                    "Select Import File",
+                    None,
+                    NativePickerMode::OpenFile { filter: None },
+                    Message::ImportBrowseFilePicked,
                 );
             }
-            Message::ImportBrowseFilePicked(path) => {
-                if let Some(p) = path {
-                    if let Some(m) = self.import_modal.as_mut() {
-                        m.file_path = p;
+            Message::ImportBrowseFilePicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, |app, path| {
+                    if let Some(m) = app.import_modal.as_mut() {
+                        m.file_path = path;
                         m.error = None;
                     }
-                } else {
-                    self.set_toast(
-                        ToastTone::Info,
-                        "Enter the file path below (native file picker unavailable)",
-                    );
-                }
+                });
             }
             Message::ImportParseFilePreview => self.handle_import_parse_preview(),
             Message::ImportFilterChanged(q) => {
@@ -6754,67 +6727,16 @@ impl GemaApp {
                 with_key_draft(&mut self.drawer, |d| d.cert_input = v);
             }
             Message::BrowseKeyFile => {
-                let start_dir = expand_tilde_path(&self.settings.key_import_dir);
-                return Task::perform(
-                    tokio::task::spawn_blocking(move || {
-                        let start_arg = format!("{}/", start_dir.display());
-                        if let Ok(out) = std::process::Command::new("zenity")
-                            .args([
-                                "--file-selection",
-                                "--title=Choose a private key",
-                                &format!("--filename={start_arg}"),
-                            ])
-                            .output()
-                        {
-                            if out.status.success() {
-                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !p.is_empty() {
-                                    return Some(p);
-                                }
-                            }
-                        }
-                        if let Ok(out) = std::process::Command::new("kdialog")
-                            .args(["--getopenfilename", &start_arg])
-                            .output()
-                        {
-                            if out.status.success() {
-                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !p.is_empty() {
-                                    return Some(p);
-                                }
-                            }
-                        }
-                        None
-                    }),
-                    |res| Message::BrowseKeyFilePicked(res.ok().flatten()),
+                return spawn_native_picker(
+                    "Choose a private key",
+                    Some(self.settings.key_import_dir.clone()),
+                    NativePickerMode::OpenFile { filter: None },
+                    Message::BrowseKeyFilePicked,
                 );
             }
-            Message::BrowseKeyFilePicked(Some(raw_path)) => {
-                let expanded = expand_tilde_path(&raw_path);
-                match assert_local_read_allowed(&expanded, &self.sftp.policy_ctx()).and_then(
-                    |safe| fs::read_to_string(safe).map_err(|e| GemaError::Io(e.to_string())),
-                ) {
-                    Ok(content) => {
-                        let file_name = expanded
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Imported key")
-                            .to_string();
-                        self.key_pem_editor = text_editor::Content::with_text(&content);
-                        with_key_draft(&mut self.drawer, |d| {
-                            d.pem_input = content;
-                            if d.label.trim().is_empty() {
-                                d.label = file_name;
-                            }
-                            d.error = None;
-                        });
-                    }
-                    Err(err) => {
-                        with_key_draft(&mut self.drawer, |d| d.error = Some(err.to_string()));
-                    }
-                }
+            Message::BrowseKeyFilePicked(outcome) => {
+                self.apply_native_picker_outcome(outcome, Self::load_key_file);
             }
-            Message::BrowseKeyFilePicked(None) => {}
             Message::SaveKeyDraft => {
                 let Some(DrawerState::Key(mut draft)) = self.drawer.take() else {
                     return Task::none();
@@ -18665,6 +18587,33 @@ fn parse_optional_port(raw: &str) -> Result<Option<u16>, String> {
 }
 
 impl GemaApp {
+    /// Puts a private key file into the open key form.
+    fn load_key_file(&mut self, raw_path: String) {
+        let expanded = expand_tilde_path(&raw_path);
+        match assert_local_read_allowed(&expanded, &self.sftp.policy_ctx())
+            .and_then(|safe| fs::read_to_string(safe).map_err(|e| GemaError::Io(e.to_string())))
+        {
+            Ok(content) => {
+                let file_name = expanded
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Imported key")
+                    .to_string();
+                self.key_pem_editor = text_editor::Content::with_text(&content);
+                with_key_draft(&mut self.drawer, |d| {
+                    d.pem_input = content;
+                    if d.label.trim().is_empty() {
+                        d.label = file_name;
+                    }
+                    d.error = None;
+                });
+            }
+            Err(err) => {
+                with_key_draft(&mut self.drawer, |d| d.error = Some(err.to_string()));
+            }
+        }
+    }
+
     fn apply_native_picker_outcome(
         &mut self,
         outcome: NativePickerOutcome,
@@ -18746,6 +18695,55 @@ fn resolve_picker_initial_path(raw: Option<&str>, mode: NativePickerMode) -> Opt
     }
 }
 
+/// Name and extensions of a filter such as `Backup | *.gema.json *.json`.
+#[cfg(any(windows, test))]
+fn filter_extensions(filter: &str) -> (&str, Vec<&str>) {
+    let (name, patterns) = filter.split_once('|').unwrap_or((filter, ""));
+    let extensions = patterns
+        .split_whitespace()
+        .filter_map(|pattern| pattern.strip_prefix("*."))
+        .collect();
+    (name.trim(), extensions)
+}
+
+#[cfg(windows)]
+fn run_native_picker(
+    title: &str,
+    initial_path: Option<&str>,
+    mode: NativePickerMode,
+) -> NativePickerOutcome {
+    let start =
+        resolve_picker_initial_path(initial_path, mode).map_or_else(user_home_dir, PathBuf::from);
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if start.is_dir() {
+        dialog = dialog.set_directory(&start);
+    } else {
+        if let Some(folder) = start.parent() {
+            dialog = dialog.set_directory(folder);
+        }
+        if let Some(name) = start.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+    }
+    if let NativePickerMode::OpenFile { filter: Some(f) }
+    | NativePickerMode::SaveFile { filter: Some(f) } = mode
+    {
+        let (name, extensions) = filter_extensions(f);
+        dialog = dialog
+            .add_filter(name, &extensions)
+            .add_filter("All files", &["*"]);
+    }
+    let chosen = match mode {
+        NativePickerMode::OpenFile { .. } => dialog.pick_file(),
+        NativePickerMode::SaveFile { .. } => dialog.save_file(),
+        NativePickerMode::Directory => dialog.pick_folder(),
+    };
+    chosen.map_or(NativePickerOutcome::Cancelled, |path| {
+        NativePickerOutcome::Selected(path.to_string_lossy().into_owned())
+    })
+}
+
+#[cfg(not(windows))]
 fn run_native_picker(
     title: &str,
     initial_path: Option<&str>,
@@ -23508,6 +23506,33 @@ mod tests {
             NativePickerOutcome::Unavailable,
         ));
         assert!(app.toasts.len() > toasts_before);
+    }
+
+    #[test]
+    fn dialog_filters_are_understood() {
+        assert_eq!(
+            filter_extensions("Vault Backup (*.gema.json *.json) | *.gema.json *.json"),
+            (
+                "Vault Backup (*.gema.json *.json)",
+                vec!["gema.json", "json"]
+            )
+        );
+        assert_eq!(filter_extensions("Anything"), ("Anything", vec![]));
+    }
+
+    #[test]
+    fn browse_buttons_report_a_missing_dialog_but_not_a_cancelled_one() {
+        for picked in [
+            Message::ImportBrowseFilePicked as fn(NativePickerOutcome) -> Message,
+            Message::BrowseKeyFilePicked,
+        ] {
+            let mut app = test_app();
+            let before = app.toasts.len();
+            let _ = app.update(picked(NativePickerOutcome::Cancelled));
+            assert_eq!(app.toasts.len(), before);
+            let _ = app.update(picked(NativePickerOutcome::Unavailable));
+            assert_eq!(app.toasts.len(), before + 1);
+        }
     }
 
     #[test]
