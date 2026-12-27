@@ -186,6 +186,21 @@ mod tests {
         }
     }
 
+    // Company networks copy the roaming folder to servers and other computers.
+    #[cfg(windows)]
+    #[test]
+    fn data_does_not_roam_on_windows() {
+        let path = |local, profile| resolve_data_dir_from(None, None, None, local, profile);
+        assert_eq!(
+            path(Some(r"D:\Local"), Some(r"C:\Users\u")),
+            PathBuf::from(r"D:\Local\gema-terminal")
+        );
+        assert_eq!(
+            path(None, Some(r"C:\Users\u")),
+            PathBuf::from(r"C:\Users\u\AppData\Local\gema-terminal")
+        );
+    }
+
     #[test]
     fn home_is_the_profile_folder_on_windows() {
         let (home, profile) = (Some("H:/"), Some("C:/Users/u"));
