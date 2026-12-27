@@ -79,7 +79,7 @@ impl TerminalFont {
         Self::bundled()
     }
 
-    /// `None` when the family is not installed, has no Regular file or is not fixed-width.
+    /// `None` when the family is not installed, has no file for normal text or is not fixed-width.
     fn installed(family: &str) -> Option<Self> {
         let mut system = font_system().write().ok()?;
         let system = system.raw();
@@ -96,8 +96,14 @@ impl TerminalFont {
             ..Font::with_name(name)
         };
 
-        let regular = styled(Weight::Normal, Style::Normal);
-        let (advance, face) = measure(system, regular, name)?;
+        // Some families have no Regular file, such as Inconsolata in Debian and Ubuntu.
+        let (weight, (advance, face)) = [Weight::Normal, Weight::Medium, Weight::Light]
+            .into_iter()
+            .find_map(|weight| {
+                let measured = measure(system, styled(weight, Style::Normal), name)?;
+                Some((weight, measured))
+            })?;
+        let regular = styled(weight, Style::Normal);
         // Without a file of exactly this weight, cosmic-text would take any other family.
         // Letters of another width would leave the grid.
         let mut or = |font: Font, instead: Font| match measure(system, font, name) {
@@ -105,7 +111,7 @@ impl TerminalFont {
             _ => instead,
         };
         let bold = or(styled(Weight::Bold, Style::Normal), regular);
-        let italic = or(styled(Weight::Normal, Style::Italic), regular);
+        let italic = or(styled(weight, Style::Italic), regular);
         let bold_italic = or(styled(Weight::Bold, Style::Italic), bold);
         Some(Self {
             name,
@@ -236,11 +242,12 @@ pub(crate) mod tests {
         for bytes in crate::fonts::bundled() {
             system.load_font(bytes);
         }
-        system.load_font(
-            include_bytes!("../test-fonts/GemaTestMono-Regular.ttf")
-                .as_slice()
-                .into(),
-        );
+        for bytes in [
+            include_bytes!("../test-fonts/GemaTestMono-Regular.ttf").as_slice(),
+            include_bytes!("../test-fonts/GemaTestMedium-Medium.ttf"),
+        ] {
+            system.load_font(bytes.into());
+        }
     }
 
     #[test]
@@ -310,6 +317,16 @@ pub(crate) mod tests {
             let font = narrow.font_for('M', bold, italic);
             assert_eq!(font.family, Family::Name("Gema Test Mono"));
             assert_eq!(font.weight, Weight::Normal);
+        }
+    }
+
+    #[test]
+    fn a_family_without_a_regular_file_uses_the_nearest_weight() {
+        load_test_fonts();
+        let font = TerminalFont::from_setting("Gema Test Medium");
+        assert_eq!(font.name(), "Gema Test Medium");
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(font.font_for('M', bold, italic).weight, Weight::Medium);
         }
     }
 
