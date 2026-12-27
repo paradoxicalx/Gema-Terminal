@@ -13,17 +13,45 @@ pub enum KeyAction {
     Ignore,
 }
 
-/// Platform-aware terminal split/close shortcut actions.
+/// Platform-aware terminal split shortcut actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalShortcut {
     SplitRight,
     SplitDown,
-    ClosePane,
+}
+
+/// Shortcuts for the tabs and panels of a window. The window takes these before
+/// anything in it, so neither a shell nor a text field sees them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowShortcut {
+    NewLocalTerminal,
+    CloseTab,
+    ToggleAi,
+    NextTab,
+    PreviousTab,
+    /// Counted from 1, in the order of the tab bar.
+    GoToTab(usize),
+}
+
+impl WindowShortcut {
+    /// Whether holding the keys down may repeat the action.
+    pub fn repeats(self) -> bool {
+        matches!(self, Self::NextTab | Self::PreviousTab)
+    }
 }
 
 /// Shortcuts named in the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutHint {
+    NewLocalTerminal,
+    CloseTab,
+    ToggleAi,
+    CommandPalette,
+    NextTab,
+    PreviousTab,
+    GoToTab,
+    FindInTerminal,
+    CopyPaste,
     Settings,
     Broadcast,
     SplitRight,
@@ -36,6 +64,15 @@ pub enum ShortcutHint {
 /// The keys to show for `hint` on this system.
 pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
     let (macos, others) = match hint {
+        ShortcutHint::NewLocalTerminal => ("⌘T", "Ctrl+Shift+T"),
+        ShortcutHint::CloseTab => ("⌘W", "Ctrl+Shift+W"),
+        ShortcutHint::ToggleAi => ("⌘⌥A", "Ctrl+Alt+A"),
+        ShortcutHint::CommandPalette => ("⌘K / ⌘⇧P", "Ctrl+K / Ctrl+Shift+P"),
+        ShortcutHint::NextTab => ("Ctrl+Tab", "Ctrl+Tab"),
+        ShortcutHint::PreviousTab => ("Ctrl+Shift+Tab", "Ctrl+Shift+Tab"),
+        ShortcutHint::GoToTab => ("⌘1 … ⌘9", "Alt+1 … Alt+9"),
+        ShortcutHint::FindInTerminal => ("⌘F", "Ctrl+Shift+F"),
+        ShortcutHint::CopyPaste => ("⌘C / ⌘V", "Ctrl+Shift+C / Ctrl+Shift+V"),
         ShortcutHint::Settings => ("⌘,", "Ctrl+,"),
         ShortcutHint::Broadcast => ("⌘⇧B", "Ctrl+Shift+B"),
         ShortcutHint::SplitRight => ("⌘D", "Ctrl+Shift+D"),
@@ -51,9 +88,86 @@ pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
     }
 }
 
-/// Returns the terminal split/close shortcut matched by `key` + `modifiers`:
-/// - Linux/Windows: `Ctrl+Shift+D` (split right), `Ctrl+Shift+E` (split down), `Ctrl+Shift+W` (close pane).
-/// - macOS: `Cmd+D` (split right), `Cmd+Shift+D` (split down), `Cmd+W` (close pane).
+/// The shortcuts that the Shortcuts page of Settings lists, in its order.
+pub const LISTED_SHORTCUTS: [(&str, ShortcutHint); 13] = [
+    ("New local terminal", ShortcutHint::NewLocalTerminal),
+    ("Close pane or tab", ShortcutHint::CloseTab),
+    ("Split right", ShortcutHint::SplitRight),
+    ("Split down", ShortcutHint::SplitDown),
+    ("Broadcast input", ShortcutHint::Broadcast),
+    ("Toggle AI Assistant", ShortcutHint::ToggleAi),
+    ("Command palette", ShortcutHint::CommandPalette),
+    ("Next tab", ShortcutHint::NextTab),
+    ("Previous tab", ShortcutHint::PreviousTab),
+    ("Go to tab 1–9", ShortcutHint::GoToTab),
+    ("Find in terminal", ShortcutHint::FindInTerminal),
+    ("Copy / paste in terminal", ShortcutHint::CopyPaste),
+    ("Settings", ShortcutHint::Settings),
+];
+
+/// Returns the window shortcut matched by a key press.
+///
+/// Digits are read from the position of the key: the digit row of a French
+/// keyboard types digits only with Shift, and `Alt` with the number pad enters
+/// character codes on Windows.
+pub fn match_window_shortcut(
+    key: &Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: Modifiers,
+    is_macos: bool,
+) -> Option<WindowShortcut> {
+    use keyboard::key::{Code, Physical};
+
+    if matches!(key, Key::Named(Named::Tab)) {
+        return if modifiers == Modifiers::CTRL {
+            Some(WindowShortcut::NextTab)
+        } else if modifiers == Modifiers::CTRL | Modifiers::SHIFT {
+            Some(WindowShortcut::PreviousTab)
+        } else {
+            None
+        };
+    }
+    let (letters, digits, ai) = if is_macos {
+        (
+            Modifiers::LOGO,
+            Modifiers::LOGO,
+            Modifiers::LOGO | Modifiers::ALT,
+        )
+    } else {
+        (
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::ALT,
+        )
+    };
+    if modifiers == digits {
+        let number = match physical_key {
+            Physical::Code(Code::Digit1) => Some(1),
+            Physical::Code(Code::Digit2) => Some(2),
+            Physical::Code(Code::Digit3) => Some(3),
+            Physical::Code(Code::Digit4) => Some(4),
+            Physical::Code(Code::Digit5) => Some(5),
+            Physical::Code(Code::Digit6) => Some(6),
+            Physical::Code(Code::Digit7) => Some(7),
+            Physical::Code(Code::Digit8) => Some(8),
+            Physical::Code(Code::Digit9) => Some(9),
+            _ => None,
+        };
+        if number.is_some() {
+            return number.map(WindowShortcut::GoToTab);
+        }
+    }
+    match key.to_latin(physical_key)?.to_ascii_lowercase() {
+        't' if modifiers == letters => Some(WindowShortcut::NewLocalTerminal),
+        'w' if modifiers == letters => Some(WindowShortcut::CloseTab),
+        'a' if modifiers == ai => Some(WindowShortcut::ToggleAi),
+        _ => None,
+    }
+}
+
+/// Returns the terminal split shortcut matched by `key` + `modifiers`:
+/// - Linux/Windows: `Ctrl+Shift+D` (split right), `Ctrl+Shift+E` (split down).
+/// - macOS: `Cmd+D` (split right), `Cmd+Shift+D` (split down).
 pub fn match_terminal_shortcut(
     key: &Key,
     modifiers: Modifiers,
@@ -70,9 +184,6 @@ pub fn match_terminal_shortcut(
             if !modifiers.shift() && ch.eq_ignore_ascii_case("d") {
                 return Some(TerminalShortcut::SplitRight);
             }
-            if !modifiers.shift() && ch.eq_ignore_ascii_case("w") {
-                return Some(TerminalShortcut::ClosePane);
-            }
         }
     } else if modifiers.control() && modifiers.shift() && !modifiers.alt() && !modifiers.logo() {
         if ch.eq_ignore_ascii_case("d") {
@@ -80,9 +191,6 @@ pub fn match_terminal_shortcut(
         }
         if ch.eq_ignore_ascii_case("e") {
             return Some(TerminalShortcut::SplitDown);
-        }
-        if ch.eq_ignore_ascii_case("w") {
-            return Some(TerminalShortcut::ClosePane);
         }
     }
     None
@@ -657,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn split_and_close_shortcuts_match_and_suppress_pty_bytes() {
+    fn split_shortcuts_match_and_suppress_pty_bytes() {
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let cmd = Modifiers::LOGO;
         let cmd_shift = Modifiers::LOGO | Modifiers::SHIFT;
@@ -671,20 +779,12 @@ mod tests {
             Some(TerminalShortcut::SplitDown)
         );
         assert_eq!(
-            match_terminal_shortcut(&Key::Character("w".into()), ctrl_shift, false),
-            Some(TerminalShortcut::ClosePane)
-        );
-        assert_eq!(
             match_terminal_shortcut(&Key::Character("d".into()), cmd, true),
             Some(TerminalShortcut::SplitRight)
         );
         assert_eq!(
             match_terminal_shortcut(&Key::Character("d".into()), cmd_shift, true),
             Some(TerminalShortcut::SplitDown)
-        );
-        assert_eq!(
-            match_terminal_shortcut(&Key::Character("w".into()), cmd, true),
-            Some(TerminalShortcut::ClosePane)
         );
         assert_eq!(
             match_terminal_shortcut(&Key::Character("d".into()), Modifiers::CTRL, false),
@@ -694,10 +794,8 @@ mod tests {
         for (ch, mods, mac) in [
             ("d", ctrl_shift, false),
             ("e", ctrl_shift, false),
-            ("w", ctrl_shift, false),
             ("d", cmd, true),
             ("d", cmd_shift, true),
-            ("w", cmd, true),
         ] {
             assert_eq!(
                 translate_key_event_full(
@@ -727,5 +825,175 @@ mod tests {
             ),
             KeyAction::Bytes(vec![0x04])
         );
+    }
+
+    use iced::keyboard::key::{Code, Physical};
+
+    const DIGIT_ROW: [Code; 9] = [
+        Code::Digit1,
+        Code::Digit2,
+        Code::Digit3,
+        Code::Digit4,
+        Code::Digit5,
+        Code::Digit6,
+        Code::Digit7,
+        Code::Digit8,
+        Code::Digit9,
+    ];
+
+    /// The key press that a text such as `Ctrl+Shift+T` or `⌘⇧D` describes.
+    fn parse_keys(shown: &str) -> (Key, Physical, Modifiers) {
+        let mut modifiers = Modifiers::NONE;
+        let mut rest = shown;
+        loop {
+            let known = [
+                ("Ctrl+", Modifiers::CTRL),
+                ("Shift+", Modifiers::SHIFT),
+                ("Alt+", Modifiers::ALT),
+                ("⌘", Modifiers::LOGO),
+                ("⇧", Modifiers::SHIFT),
+                ("⌥", Modifiers::ALT),
+            ];
+            match known
+                .iter()
+                .find_map(|(name, m)| rest.strip_prefix(name).map(|r| (r, *m)))
+            {
+                Some((after, modifier)) => {
+                    modifiers |= modifier;
+                    rest = after;
+                }
+                None => break,
+            }
+        }
+        if rest == "Tab" {
+            return (Key::Named(Named::Tab), Physical::Code(Code::Tab), modifiers);
+        }
+        assert_eq!(rest.chars().count(), 1, "unknown key in {shown:?}");
+        let physical = match rest.parse::<usize>() {
+            Ok(digit) => Physical::Code(DIGIT_ROW[digit - 1]),
+            Err(_) => Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+        };
+        (
+            Key::Character(rest.to_lowercase().into()),
+            physical,
+            modifiers,
+        )
+    }
+
+    #[test]
+    fn every_listed_shortcut_does_what_the_page_says() {
+        for is_macos in [true, false] {
+            for (action, hint) in LISTED_SHORTCUTS {
+                let shown = shortcut_hint(hint, is_macos);
+                let presses: Vec<_> = shown.split(['/', '…']).map(str::trim).collect();
+                for (i, press) in presses.iter().enumerate() {
+                    let (key, physical, modifiers) = parse_keys(press);
+                    let window = match_window_shortcut(&key, physical, modifiers, is_macos);
+                    let split = match_terminal_shortcut(&key, modifiers, is_macos);
+                    let in_terminal = translate_key_event(&key, modifiers, None, is_macos);
+                    let says = format!("{action}: {press} (macOS: {is_macos})");
+                    let expected_window = match hint {
+                        ShortcutHint::NewLocalTerminal => Some(WindowShortcut::NewLocalTerminal),
+                        ShortcutHint::CloseTab => Some(WindowShortcut::CloseTab),
+                        ShortcutHint::ToggleAi => Some(WindowShortcut::ToggleAi),
+                        ShortcutHint::NextTab => Some(WindowShortcut::NextTab),
+                        ShortcutHint::PreviousTab => Some(WindowShortcut::PreviousTab),
+                        ShortcutHint::GoToTab => Some(WindowShortcut::GoToTab([1, 9][i])),
+                        _ => None,
+                    };
+                    assert_eq!(window, expected_window, "{says}");
+                    if expected_window.is_some() {
+                        continue;
+                    }
+                    let works = match hint {
+                        ShortcutHint::SplitRight => split == Some(TerminalShortcut::SplitRight),
+                        ShortcutHint::SplitDown => split == Some(TerminalShortcut::SplitDown),
+                        ShortcutHint::Broadcast => is_broadcast_shortcut(&key, modifiers, is_macos),
+                        ShortcutHint::CommandPalette => {
+                            is_command_palette_shortcut(&key, modifiers, is_macos)
+                        }
+                        ShortcutHint::Settings => is_settings_shortcut(&key, modifiers, is_macos),
+                        ShortcutHint::FindInTerminal => in_terminal == KeyAction::Find,
+                        ShortcutHint::CopyPaste => {
+                            in_terminal == [KeyAction::Copy, KeyAction::Paste][i]
+                        }
+                        _ => false,
+                    };
+                    assert!(works, "{says}");
+                    let handled_by_terminal =
+                        matches!(hint, ShortcutHint::FindInTerminal | ShortcutHint::CopyPaste);
+                    assert_eq!(
+                        is_app_shortcut(&key, modifiers, is_macos),
+                        !handled_by_terminal,
+                        "{says}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_numbers_follow_the_digit_row_of_every_keyboard() {
+        for (is_macos, modifier) in [(true, Modifiers::LOGO), (false, Modifiers::ALT)] {
+            // US, French and Bulgarian-style rows: the position counts, not the character.
+            for typed in ["1", "&", "№"] {
+                for (i, code) in DIGIT_ROW.into_iter().enumerate() {
+                    assert_eq!(
+                        match_window_shortcut(
+                            &Key::Character(typed.into()),
+                            Physical::Code(code),
+                            modifier,
+                            is_macos
+                        ),
+                        Some(WindowShortcut::GoToTab(i + 1))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typing_is_never_taken_for_a_window_shortcut() {
+        let one = Key::Character("1".into());
+        let row = Physical::Code(Code::Digit1);
+        let a = Key::Character("a".into());
+        let key_a = Physical::Code(Code::KeyA);
+        let tab = Key::Named(Named::Tab);
+        let key_tab = Physical::Code(Code::Tab);
+        for (key, physical, modifiers, is_macos) in [
+            // Alt codes of Windows, and Meta+digit from the number pad.
+            (&one, Physical::Code(Code::Numpad1), Modifiers::ALT, false),
+            // AltGr arrives without modifiers, or as Ctrl+Alt from some remote sessions.
+            (&one, row, Modifiers::NONE, false),
+            (&one, row, Modifiers::CTRL | Modifiers::ALT, false),
+            // Meta+digit on keyboards that need Shift for digits.
+            (&one, row, Modifiers::ALT | Modifiers::SHIFT, false),
+            // Option types symbols on macOS.
+            (&one, row, Modifiers::ALT, true),
+            (&one, row, Modifiers::CTRL, true),
+            (&a, key_a, Modifiers::ALT, false),
+            (&a, key_a, Modifiers::CTRL, false),
+            (&a, key_a, Modifiers::LOGO, true),
+            (&a, key_a, Modifiers::ALT, true),
+            (&tab, key_tab, Modifiers::NONE, false),
+            (&tab, key_tab, Modifiers::SHIFT, false),
+            (&tab, key_tab, Modifiers::ALT, false),
+            (&tab, key_tab, Modifiers::LOGO, true),
+        ] {
+            assert_eq!(
+                match_window_shortcut(key, physical, modifiers, is_macos),
+                None,
+                "{key:?} {modifiers:?} (macOS: {is_macos})"
+            );
+        }
+        // Deleting a word and closing the input stay with the shell.
+        for ch in ["w", "t"] {
+            let key = Key::Character(ch.into());
+            let physical = Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+            assert_eq!(
+                match_window_shortcut(&key, physical, Modifiers::CTRL, false),
+                None
+            );
+        }
     }
 }

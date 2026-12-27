@@ -104,7 +104,7 @@ use crate::ai_files::{describe_error, read_local, write_local};
 use crate::icons;
 use crate::input::{
     is_app_shortcut, is_broadcast_shortcut, is_command_palette_shortcut, is_settings_shortcut,
-    match_terminal_shortcut, shortcut_hint, ShortcutHint, TerminalShortcut,
+    match_terminal_shortcut, shortcut_hint, ShortcutHint, TerminalShortcut, WindowShortcut,
 };
 use crate::paths::{
     default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, other_home_dir,
@@ -2910,6 +2910,7 @@ pub enum Message {
     WindowCursorMoved(window::Id, Point),
     WindowClosed(window::Id),
     WindowKeyPressed(window::Id, keyboard::Key, keyboard::Modifiers),
+    WindowShortcut(window::Id, WindowShortcut),
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
@@ -3983,6 +3984,35 @@ impl GemaApp {
             && !self.vault_switcher_open
     }
 
+    /// Whether a remote desktop has the keyboard of this window. It then gets the
+    /// shortcuts itself. Leaving its tab would also keep the release of Ctrl from it.
+    pub fn remote_keeps_shortcuts(&self, win_id: window::Id) -> bool {
+        let ActiveTab::Remote(tab_id) = self.active_tab else {
+            return false;
+        };
+        self.detached_windows.iter().all(|w| w.window_id != win_id)
+            && self.remote_receives_keyboard()
+            && self
+                .remote_tabs
+                .iter()
+                .any(|t| t.id == tab_id && matches!(t.status, RemoteStatus::Connected))
+    }
+
+    /// Whether something is open that has to be answered or closed first.
+    fn dialog_is_open(&self) -> bool {
+        self.command_palette.open
+            || self.active_prompt.is_some()
+            || self.autopilot_dialog.is_some()
+            || self.active_snippet_run.is_some()
+            || self.renaming_tab.is_some()
+            || self.share_modal.is_some()
+            || self.import_modal.is_some()
+            || self.remove_confirm_modal.is_some()
+            || self.new_team_vault_modal.is_some()
+            || self.sftp.modal.is_some()
+            || self.tab_drag.as_ref().is_some_and(|d| d.active)
+    }
+
     pub fn is_browser_active(&self) -> bool {
         matches!(self.active_tab, ActiveTab::Browser(_))
     }
@@ -4057,6 +4087,14 @@ impl GemaApp {
                 crate::theme::Palette::for_mode(self.theme_mode),
             );
         }
+        crate::shortcuts::with_window_shortcuts(
+            self.view_window_content(win),
+            win,
+            self.remote_keeps_shortcuts(win),
+        )
+    }
+
+    fn view_window_content(&self, win: window::Id) -> iced::Element<'_, Message> {
         if let Some(dw) = self.detached_windows.iter().find(|w| w.window_id == win) {
             return views::view_detached_terminal_window(
                 self,
@@ -4450,6 +4488,9 @@ impl GemaApp {
                     return Task::none();
                 }
                 return self.handle_global_key(win_id, key, modifiers);
+            }
+            Message::WindowShortcut(win_id, shortcut) => {
+                return self.handle_window_shortcut(win_id, shortcut);
             }
             Message::GlobalMouseUp => {
                 self.ai_panel_resizing = false;
@@ -12383,6 +12424,112 @@ impl GemaApp {
         Task::none()
     }
 
+    fn handle_window_shortcut(
+        &mut self,
+        win_id: window::Id,
+        shortcut: WindowShortcut,
+    ) -> Task<Message> {
+        if self.dialog_is_open() || self.remote_keeps_shortcuts(win_id) {
+            return Task::none();
+        }
+        let detached = self
+            .detached_windows
+            .iter()
+            .find(|w| w.window_id == win_id)
+            .map(|w| ActiveTab::Session(w.active_session_id));
+        let owner = detached.map(|_| win_id);
+        let current = detached.unwrap_or(self.active_tab);
+        // Menus belong to the tab that is about to change.
+        self.context_menu = None;
+        self.split_menu = None;
+        match shortcut {
+            WindowShortcut::NewLocalTerminal => {
+                self.open_local_tab_in_window(owner);
+                unfocus_all_inputs()
+            }
+            WindowShortcut::ToggleAi => {
+                let toggle = self.update(Message::ToggleAiPanel);
+                // The assistant is shown in the main window only.
+                match self.main_window_id {
+                    Some(main) if owner.is_some() && self.ai_panel.open => {
+                        Task::batch([toggle, window::gain_focus(main)])
+                    }
+                    _ => toggle,
+                }
+            }
+            WindowShortcut::CloseTab => match current {
+                ActiveTab::Session(tab_id) => {
+                    let focused = self
+                        .sessions
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.focused_pane);
+                    match focused {
+                        Some(pane) => self.close_pane_in_tab(tab_id, pane),
+                        None => Task::none(),
+                    }
+                }
+                ActiveTab::Settings => self.update(Message::ActivateTab(ActiveTab::Vaults)),
+                other => self.close_active_tab_entry(other),
+            },
+            WindowShortcut::GoToTab(number) => {
+                let tab = number
+                    .checked_sub(1)
+                    .and_then(|i| self.window_tabs(owner).get(i).copied());
+                self.show_tab_from_keyboard(owner, tab)
+            }
+            WindowShortcut::NextTab | WindowShortcut::PreviousTab => {
+                let mut tabs = self.window_tabs(owner);
+                // The tab of Settings is only there while it is shown.
+                if current == ActiveTab::Settings {
+                    tabs.insert(2, current);
+                }
+                let step = if shortcut == WindowShortcut::NextTab {
+                    1
+                } else {
+                    tabs.len().saturating_sub(1)
+                };
+                let tab = tabs
+                    .iter()
+                    .position(|t| *t == current)
+                    .map(|i| tabs[(i + step) % tabs.len()]);
+                self.show_tab_from_keyboard(owner, tab)
+            }
+        }
+    }
+
+    /// The tabs of a window from left to right, without the passing one of Settings.
+    fn window_tabs(&self, owner_win: Option<window::Id>) -> Vec<ActiveTab> {
+        let mut tabs = match owner_win {
+            Some(_) => Vec::new(),
+            None => vec![ActiveTab::Vaults, ActiveTab::Sftp],
+        };
+        tabs.extend(self.window_closable_tabs(owner_win));
+        tabs
+    }
+
+    fn show_tab_from_keyboard(
+        &mut self,
+        owner: Option<window::Id>,
+        tab: Option<ActiveTab>,
+    ) -> Task<Message> {
+        let Some(tab) = tab else {
+            return Task::none();
+        };
+        if let (Some(_), ActiveTab::Session(tab_id)) = (owner, tab) {
+            // Left over from dragging a tab; it is meant for the mouse.
+            self.suppress_next_tab_activate = false;
+            return self.update(Message::ActivateTabInWindow(owner, tab_id));
+        }
+        let show = self.update(Message::ActivateTab(tab));
+        if matches!(tab, ActiveTab::Remote(_)) {
+            // A remote desktop takes the keyboard when it is clicked. Until then
+            // the same keys must lead on to the next tab.
+            self.terminal_keyboard_focused = false;
+        }
+        Task::batch([unfocus_all_inputs(), show])
+    }
+
     fn handle_global_key(
         &mut self,
         win_id: window::Id,
@@ -12401,10 +12548,7 @@ impl GemaApp {
                 return operation::focus(WidgetId::new(COMMAND_PALETTE_INPUT_ID));
             }
         }
-        // A remote desktop gets this shortcut itself. Leaving its tab here would also
-        // keep the release of Ctrl from it.
-        let remote_has_keyboard =
-            matches!(self.active_tab, ActiveTab::Remote(_)) && self.remote_receives_keyboard();
+        let remote_has_keyboard = self.remote_keeps_shortcuts(win_id);
         if is_settings_shortcut(&key, modifiers, is_macos) && !remote_has_keyboard {
             self.command_palette.open = false;
             let open = self.update(Message::ActivateTab(ActiveTab::Settings));
@@ -12438,9 +12582,6 @@ impl GemaApp {
                                 self.split_tab_with_target(tab_id, focused, Axis::Horizontal, None);
                                 return Task::none();
                             }
-                            TerminalShortcut::ClosePane => {
-                                return self.close_pane_in_tab(tab_id, focused);
-                            }
                         }
                     }
                 }
@@ -12461,7 +12602,7 @@ impl GemaApp {
                 return self.update(Message::SftpToggleHiddenAll);
             }
         }
-        if is_broadcast_shortcut(&key, modifiers, is_macos) {
+        if is_broadcast_shortcut(&key, modifiers, is_macos) && !remote_has_keyboard {
             self.toggle_broadcast();
             return Task::none();
         }
@@ -21211,14 +21352,377 @@ mod tests {
     #[test]
     fn settings_shortcut_belongs_to_the_remote_computer_while_it_has_the_keyboard() {
         let mut app = test_app();
-        app.active_tab = ActiveTab::Remote(1);
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        app.remote_tabs[0].status = RemoteStatus::Connected;
+        let remote = app.active_tab;
+        app.terminal_keyboard_focused = true; // As after a click on the picture.
         assert!(app.remote_receives_keyboard());
         press_settings_shortcut(&mut app);
-        assert_eq!(app.active_tab, ActiveTab::Remote(1));
+        assert_eq!(app.active_tab, remote);
 
         app.vault_switcher_open = true;
         press_settings_shortcut(&mut app);
         assert_eq!(app.active_tab, ActiveTab::Settings);
+    }
+
+    /// Presses keys in the real interface of a window and handles what comes out.
+    fn press_in_window(
+        app: &mut GemaApp,
+        win_id: window::Id,
+        (key, code, modifiers): (&str, keyboard::key::Code, keyboard::Modifiers),
+        repeat: bool,
+    ) -> Vec<Message> {
+        let key: keyboard::Key = match key {
+            "Tab" => keyboard::Key::Named(keyboard::key::Named::Tab),
+            ch => keyboard::Key::Character(ch.into()),
+        };
+        let text = match &key {
+            keyboard::Key::Character(ch) => Some(ch.clone()),
+            _ => None,
+        };
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            [1200.0, 800.0],
+            app.view_window(win_id),
+        );
+        ui.simulate([iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text,
+            repeat,
+        })]);
+        let messages: Vec<Message> = ui.into_messages().collect();
+        for message in messages.clone() {
+            let _ = app.update(message);
+        }
+        messages
+    }
+
+    type Press = (&'static str, keyboard::key::Code, keyboard::Modifiers);
+
+    fn tab_key(shift: bool) -> Press {
+        let shift = if shift {
+            keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::NONE
+        };
+        (
+            "Tab",
+            keyboard::key::Code::Tab,
+            keyboard::Modifiers::CTRL | shift,
+        )
+    }
+
+    fn letter_key(ch: &'static str, code: keyboard::key::Code) -> Press {
+        let modifiers = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
+        };
+        (ch, code, modifiers)
+    }
+
+    fn close_key() -> Press {
+        letter_key("w", keyboard::key::Code::KeyW)
+    }
+
+    fn new_terminal_key() -> Press {
+        letter_key("t", keyboard::key::Code::KeyT)
+    }
+
+    fn ai_key() -> Press {
+        let primary = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::CTRL
+        };
+        (
+            "a",
+            keyboard::key::Code::KeyA,
+            primary | keyboard::Modifiers::ALT,
+        )
+    }
+
+    fn digit_key(digit: usize) -> Press {
+        use keyboard::key::Code;
+        let (ch, code) = [
+            ("1", Code::Digit1),
+            ("2", Code::Digit2),
+            ("3", Code::Digit3),
+            ("4", Code::Digit4),
+            ("5", Code::Digit5),
+            ("6", Code::Digit6),
+        ][digit - 1];
+        let modifiers = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::LOGO
+        } else {
+            keyboard::Modifiers::ALT
+        };
+        (ch, code, modifiers)
+    }
+
+    fn push_session(app: &mut GemaApp, id: u64, owner_window: Option<window::Id>) {
+        let pane = PaneSession::new(
+            id,
+            format!("tab {id}"),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (panes, focused_pane) = pane_grid::State::new(pane);
+        app.sessions.push(SessionTab {
+            id,
+            title: format!("tab {id}"),
+            custom_title: None,
+            owner_window,
+            panes,
+            focused_pane,
+        });
+    }
+
+    /// Workspace, SFTP, two terminals (1 and 2) and a log (3), with terminal 1 shown.
+    fn app_with_tabs() -> (GemaApp, window::Id) {
+        let mut app = test_app();
+        let win = window::Id::unique();
+        app.main_window_id = Some(win);
+        push_session(&mut app, 1, None);
+        push_session(&mut app, 2, None);
+        app.open_log_tabs.push(OpenLogTab {
+            id: 3,
+            log_id: "log".to_string(),
+            title: "log".to_string(),
+        });
+        app.next_tab_id = 10;
+        app.next_pane_id = 10;
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(1)));
+        (app, win)
+    }
+
+    #[test]
+    fn tab_shortcuts_follow_the_tab_bar_and_stay_out_of_the_shell() {
+        let (mut app, win) = app_with_tabs();
+        let bar = [
+            ActiveTab::Vaults,
+            ActiveTab::Sftp,
+            ActiveTab::Session(1),
+            ActiveTab::Session(2),
+            ActiveTab::Log(3),
+        ];
+        for (i, tab) in bar.into_iter().enumerate() {
+            let messages = press_in_window(&mut app, win, digit_key(i + 1), false);
+            assert_eq!(app.active_tab, tab);
+            assert!(
+                matches!(messages[..], [Message::WindowShortcut(..)]),
+                "{messages:?}"
+            );
+        }
+        // There is no sixth tab.
+        press_in_window(&mut app, win, digit_key(6), false);
+        assert_eq!(app.active_tab, ActiveTab::Log(3));
+
+        // Holding the keys walks on, and the ends of the bar meet.
+        for tab in bar {
+            press_in_window(&mut app, win, tab_key(false), true);
+            assert_eq!(app.active_tab, tab);
+        }
+        for tab in bar.into_iter().rev().skip(1).chain([ActiveTab::Log(3)]) {
+            press_in_window(&mut app, win, tab_key(true), false);
+            assert_eq!(app.active_tab, tab);
+        }
+        // Settings have no number, but sit between SFTP and the first open tab.
+        for (shift, tab) in [(false, ActiveTab::Session(1)), (true, ActiveTab::Sftp)] {
+            let _ = app.update(Message::ActivateTab(ActiveTab::Settings));
+            press_in_window(&mut app, win, tab_key(shift), false);
+            assert_eq!(app.active_tab, tab);
+        }
+    }
+
+    #[tokio::test]
+    async fn close_shortcut_closes_the_pane_first_and_then_any_kind_of_tab() {
+        let (mut app, win) = app_with_tabs();
+        let pane = app.sessions[0].focused_pane;
+        app.split_tab_with_target(1, pane, Axis::Vertical, None);
+        assert_eq!(app.sessions[0].panes.len(), 2);
+        press_in_window(&mut app, win, close_key(), false);
+        assert_eq!(app.sessions[0].panes.len(), 1);
+        // Holding the keys must not close one tab after the other.
+        press_in_window(&mut app, win, close_key(), true);
+        assert_eq!(app.sessions.len(), 2);
+
+        // Also while the AI composer has the keyboard.
+        let _ = app.update(Message::FocusAiPanel);
+        press_in_window(&mut app, win, close_key(), false);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, 2);
+
+        let _ = app.update(Message::ActivateTab(ActiveTab::Log(3)));
+        press_in_window(&mut app, win, close_key(), false);
+        assert!(app.open_log_tabs.is_empty());
+
+        let _ = app.update(Message::ActivateTab(ActiveTab::Settings));
+        press_in_window(&mut app, win, close_key(), false);
+        assert_eq!(app.active_tab, ActiveTab::Vaults);
+        press_in_window(&mut app, win, close_key(), false);
+        assert_eq!(app.active_tab, ActiveTab::Vaults);
+        assert_eq!(app.sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn new_terminal_and_ai_shortcuts_work_from_every_tab() {
+        let (mut app, win) = app_with_tabs();
+        for tab in [ActiveTab::Vaults, ActiveTab::Session(1), ActiveTab::Log(3)] {
+            let _ = app.update(Message::ActivateTab(tab));
+            let before = app.sessions.len();
+            press_in_window(&mut app, win, new_terminal_key(), false);
+            assert_eq!(app.sessions.len(), before + 1);
+            let newest = app.sessions[before].id;
+            assert_eq!(app.active_tab, ActiveTab::Session(newest));
+            press_in_window(&mut app, win, new_terminal_key(), true);
+            assert_eq!(app.sessions.len(), before + 1);
+
+            let _ = app.update(Message::ActivateTab(tab));
+            press_in_window(&mut app, win, ai_key(), false);
+            assert!(app.ai_panel.open);
+            press_in_window(&mut app, win, ai_key(), false);
+            assert!(!app.ai_panel.open);
+        }
+    }
+
+    #[tokio::test]
+    async fn window_shortcuts_stay_in_their_own_window() {
+        let (mut app, _main) = app_with_tabs();
+        let other = window::Id::unique();
+        push_session(&mut app, 7, Some(other));
+        push_session(&mut app, 8, Some(other));
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: other,
+            active_session_id: 7,
+            width: 1120.0,
+            height: 720.0,
+        });
+        for (press, shown) in [
+            (tab_key(false), 8),
+            (tab_key(false), 7),
+            (tab_key(true), 8),
+            (digit_key(1), 7),
+            (digit_key(2), 8),
+            (digit_key(3), 8),
+        ] {
+            press_in_window(&mut app, other, press, false);
+            assert_eq!(app.detached_windows[0].active_session_id, shown);
+        }
+        press_in_window(&mut app, other, new_terminal_key(), false);
+        assert_eq!(app.sessions.last().unwrap().owner_window, Some(other));
+        press_in_window(&mut app, other, close_key(), false);
+        assert!(app.sessions.iter().all(|t| t.id < 10));
+        assert_eq!(app.active_tab, ActiveTab::Session(1));
+    }
+
+    #[test]
+    fn window_shortcuts_wait_while_a_dialog_is_open() {
+        let (mut app, win) = app_with_tabs();
+        app.command_palette.open = true;
+        for press in [
+            digit_key(2),
+            tab_key(false),
+            close_key(),
+            new_terminal_key(),
+            ai_key(),
+        ] {
+            press_in_window(&mut app, win, press, false);
+        }
+        assert_eq!(app.active_tab, ActiveTab::Session(1));
+        assert_eq!(app.sessions.len(), 2);
+        assert!(!app.ai_panel.open);
+        assert!(app.command_palette.query.is_empty());
+    }
+
+    #[test]
+    fn a_remote_desktop_with_the_keyboard_keeps_the_shortcuts() {
+        let (mut app, win) = app_with_tabs();
+        let id = save_vnc(&mut app, "desk", "127.0.0.1");
+        let _ = app.update(Message::OpenRemoteDesktop(id));
+        app.remote_tabs[0].status = RemoteStatus::Connected;
+        let remote = app.active_tab;
+        app.terminal_keyboard_focused = true; // As after a click on the picture.
+        let presses = [
+            digit_key(1),
+            tab_key(false),
+            close_key(),
+            new_terminal_key(),
+            ai_key(),
+        ];
+        for press in presses {
+            press_in_window(&mut app, win, press, false);
+        }
+        press_settings_shortcut(&mut app);
+        let _ = app.update(Message::GlobalKeyPressed(
+            keyboard::Key::Character("b".into()),
+            close_key().2 | keyboard::Modifiers::SHIFT,
+        ));
+        assert_eq!(app.active_tab, remote);
+        assert_eq!((app.sessions.len(), app.remote_tabs.len()), (2, 1));
+        assert!(!app.ai_panel.open && !app.broadcast.enabled);
+
+        // Another window has its own keyboard.
+        let other = window::Id::unique();
+        push_session(&mut app, 7, Some(other));
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: other,
+            active_session_id: 7,
+            width: 1120.0,
+            height: 720.0,
+        });
+        assert!(!app.remote_keeps_shortcuts(other));
+
+        // Walking past a remote desktop must not get stuck there: it takes the
+        // keyboard when it is clicked.
+        let _ = app.update(Message::ActivateTab(ActiveTab::Log(3)));
+        press_in_window(&mut app, win, tab_key(false), false);
+        assert_eq!(app.active_tab, remote);
+        press_in_window(&mut app, win, tab_key(false), false);
+        assert_eq!(app.active_tab, ActiveTab::Vaults);
+
+        // A failed connection has nobody to send keys to.
+        let _ = app.update(Message::ActivateTab(remote));
+        app.terminal_keyboard_focused = true;
+        app.remote_tabs[0].status = RemoteStatus::Failed("refused".to_string());
+        press_in_window(&mut app, win, close_key(), false);
+        assert!(app.remote_tabs.is_empty());
+    }
+
+    #[test]
+    fn window_shortcuts_type_nothing_into_text_fields() {
+        let (mut app, win) = app_with_tabs();
+        let _ = app.update(Message::ToggleAiPanel);
+        let (ch, code, modifiers) = digit_key(2);
+        let press = |modifiers| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ch.into()),
+                modified_key: keyboard::Key::Character(ch.into()),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: Some(ch.into()),
+                repeat: false,
+            })
+        };
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            [1200.0, 800.0],
+            app.view_window(win),
+        );
+        ui.click(WidgetId::new(crate::views::ai_panel::AI_COMPOSER_WIDGET_ID))
+            .expect("the AI composer");
+        ui.simulate([press(keyboard::Modifiers::NONE), press(modifiers)]);
+        let typed: Vec<Message> = ui
+            .into_messages()
+            .filter(|m| matches!(m, Message::AiComposerAction(a) if a.is_edit()))
+            .collect();
+        assert_eq!(typed.len(), 1, "{typed:?}");
     }
 
     #[test]

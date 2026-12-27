@@ -9,6 +9,7 @@ mod paths;
 mod remote;
 mod session_bridge;
 mod session_logger;
+mod shortcuts;
 #[cfg(feature = "smoke-test")]
 mod smoke;
 mod state;

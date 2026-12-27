@@ -9,7 +9,7 @@ use iced::widget::{button, column, container, rich_text, row, space, span, text,
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
 use crate::icons;
-use crate::input::{shortcut_hint, ShortcutHint};
+use crate::input::{shortcut_hint, LISTED_SHORTCUTS};
 use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
@@ -1290,41 +1290,6 @@ fn view_logs_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
 }
 
 fn view_shortcuts_settings<'a>(palette: Palette) -> Element<'a, Message> {
-    let is_macos = cfg!(target_os = "macos");
-    let rows_data: [(&'static str, &'static str); 13] = if is_macos {
-        [
-            ("New local terminal", "⌘T"),
-            ("Close tab", "⌘W"),
-            ("Split right", "⌘D"),
-            ("Split down", "⌘⇧D"),
-            ("Broadcast input", "⌘⇧B"),
-            ("Toggle AI Assistant", "⌘⌥A"),
-            ("Command palette", "⌘K / ⌘⇧P"),
-            ("Next tab", "Ctrl+Tab"),
-            ("Previous tab", "Ctrl+Shift+Tab"),
-            ("Go to tab 1–9", "⌘1 … ⌘9"),
-            ("Find in terminal", "⌘F"),
-            ("Copy / paste in terminal", "⌘C / ⌘V"),
-            ("Settings", shortcut_hint(ShortcutHint::Settings, true)),
-        ]
-    } else {
-        [
-            ("New local terminal", "Ctrl+Shift+T"),
-            ("Close tab", "Ctrl+Shift+W"),
-            ("Split right", "Ctrl+Shift+D"),
-            ("Split down", "Ctrl+Shift+E"),
-            ("Broadcast input", "Ctrl+Shift+B"),
-            ("Toggle AI Assistant", "Ctrl+Alt+A"),
-            ("Command palette", "Ctrl+K / Ctrl+Shift+P"),
-            ("Next tab", "Ctrl+Tab"),
-            ("Previous tab", "Ctrl+Shift+Tab"),
-            ("Go to tab 1–9", "Alt+1 … Alt+9"),
-            ("Find in terminal", "Ctrl+Shift+F"),
-            ("Copy / paste in terminal", "Ctrl+Shift+C / Ctrl+Shift+V"),
-            ("Settings", shortcut_hint(ShortcutHint::Settings, false)),
-        ]
-    };
-
     let header = container(
         row![
             text("ACTION")
@@ -1347,7 +1312,8 @@ fn view_shortcuts_settings<'a>(palette: Palette) -> Element<'a, Message> {
     });
 
     let mut table = Column::new().width(Length::Fill).push(header);
-    for (action, keys) in rows_data {
+    for (action, hint) in LISTED_SHORTCUTS {
+        let keys = shortcut_hint(hint, cfg!(target_os = "macos"));
         let kbd_pill = container(
             text(keys)
                 .size(12.0)
