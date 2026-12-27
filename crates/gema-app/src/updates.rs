@@ -336,6 +336,8 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 "Open sessions stay connected until you restart.".to_string()
             } else if app.updates.can_install {
                 "Your system asks for your administrator password before installing. Open sessions stay connected until you restart.".to_string()
+            } else if cfg!(target_os = "macos") {
+                "Gema cannot replace itself here. Move it to the Applications folder, or download the new version from the release page.".to_string()
             } else {
                 "This copy was not installed from the package, so it cannot update itself. Download the new version from the release page.".to_string()
             },
