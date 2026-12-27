@@ -1,0 +1,6 @@
+- Closing a local terminal while it prints a lot no longer freezes the session.
+- Files: deleting or renaming a link no longer touches the file it points to, and names that start or end with a space work correctly.
+- Security: a server can no longer choose the folder of a download, and the AI assistant opens exactly the file that was checked.
+- The AI assistant does not overwrite a file when it cannot make a backup first.
+- Fonts are now part of the app, so text looks the same on every computer.
+- The Ctrl+, shortcut now opens Settings.
