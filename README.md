@@ -8,10 +8,11 @@ Hosts, terminals, SFTP, port forwarding, VNC/RDP, snippets and notes in one wind
 with optional end-to-end encrypted sync to a server you run yourself.
 
 [![Latest release](https://img.shields.io/github/v/release/paradoxicalx/Gema-Terminal?color=1b68ff)](https://github.com/paradoxicalx/Gema-Terminal/releases/latest)
-![Platform](https://img.shields.io/badge/platform-Linux-1b68ff)
-![Rust](https://img.shields.io/badge/Rust-stable-1b68ff?logo=rust)
+[![Checks](https://github.com/paradoxicalx/Gema-Terminal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/paradoxicalx/Gema-Terminal/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-1b68ff)](#platform-support)
+[![License](https://img.shields.io/badge/license-MIT-1b68ff)](LICENSE)
 
-[Install](#install) · [Getting started](#getting-started) · [User guide](#user-guide) · [Security](#security) · [Team Sync server](#team-sync-server) · [Development](#development)
+[Install](#install) · [Getting started](#getting-started) · [User guide](#user-guide) · [Troubleshooting](#troubleshooting) · [Security](#security) · [Team Sync server](#team-sync-server) · [Development](#development)
 
 <img src="docs/images/terminal.png" alt="Three terminal panes side by side in Gema Terminal" width="880">
 
@@ -20,6 +21,7 @@ with optional end-to-end encrypted sync to a server you run yourself.
 ## Why Gema
 
 - **Native, not a web page.** The interface is drawn by the GPU with [Iced](https://iced.rs) and `wgpu`. There is no Electron and no bundled browser.
+- **The same on three systems.** One program for Linux, Windows and macOS, with the shortcuts and the keychain of each system.
 - **Secrets stay in your OS keychain.** Passwords, private keys and tokens are never written to disk as plain text. Without a keychain, Gema asks when you connect.
 - **No telemetry.** Gema connects only to what you ask it to: your hosts, your sync server, your AI provider, and GitHub when you check for updates.
 
@@ -29,13 +31,15 @@ with optional end-to-end encrypted sync to a server you run yourself.
 | --- | --- |
 | **Connections** | SSH, Mosh, Telnet, serial ports and local shells. Jump hosts, HTTP CONNECT and SOCKS5 proxies, SSH agent and agent forwarding |
 | **Terminal** | Tabs, split panes, multiple windows, search, broadcast input to several panes, autocomplete from history, 22 color themes |
-| **Files** | Dual-pane SFTP browser with transfers and a built-in editor |
+| **Files** | Dual-pane SFTP browser with a transfer queue, folder comparison, permissions and a built-in editor |
+| **Keys** | Create Ed25519, ECDSA and RSA keys, import existing keys and certificates, use FIDO2 security keys through your SSH agent |
 | **Remote desktop** | VNC and RDP in their own list, connected directly or through one of your SSH hosts |
 | **Port forwarding** | Local (`-L`), remote (`-R`) and dynamic SOCKS (`-D`) tunnels |
 | **Productivity** | Snippets with variables, Markdown notes, command palette, session logs, server health view |
 | **Built-in browser** | Opens pages through a Chromium-based browser installed on your computer, with separate profiles |
 | **AI assistant** | Optional. Works with Ollama, OpenAI, Anthropic, Gemini or a compatible server, using your own key |
-| **Team Sync** | Shared vaults, end-to-end encrypted, on your own server |
+| **Hermes Agent** | Optional. Starts [Hermes Agent](https://hermesagent.com) if it is installed, and lists its conversations and skills |
+| **Team Sync** | Shared vaults, end-to-end encrypted, on your own server. Live terminal sharing by link |
 | **Import** | `~/.ssh/config`, `known_hosts`, Termius, Tabby, PuTTY, MobaXterm, SecureCRT, CSV, Lintas, Ansible inventories, AWS EC2, DigitalOcean and Google Cloud |
 
 <table>
@@ -112,8 +116,9 @@ Some features use programs that are not part of the package:
 | Feature | Needs |
 | --- | --- |
 | Saved passwords on Linux | A keychain service, such as GNOME Keyring or KWallet |
-| Mosh | `mosh` on your computer and on the server |
-| Built-in browser | Chrome, Chromium, Brave or Edge |
+| Mosh | `mosh` on your computer and on the server. On macOS, Gema finds it when it was installed with Homebrew |
+| Built-in browser | Chrome, Chromium or Edge, or Brave on Linux and macOS. Without one, Gema shows a simple reader view |
+| FIDO2 security keys | An SSH agent that has the key loaded. On Windows, Gema talks to Pageant |
 
 ### Updating
 
@@ -138,7 +143,7 @@ Copies built this way do not update themselves; pull the new source instead.
 3. **Save the host.** Choose **New host** to keep the address, login, group and tags. Hosts inherit the username, port and identity of their group unless you set their own.
 4. **Bring your existing setup.** Open the menu next to **New host** and choose **Import** for SSH config, Termius, Tabby, PuTTY and other clients. Backups and cloud inventories are imported in **Settings → Data**.
 
-Press <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere to search hosts, snippets and commands.
+Press <kbd>Ctrl</kbd>+<kbd>K</kbd> (<kbd>⌘</kbd>+<kbd>K</kbd> on macOS) anywhere to search hosts, snippets and commands.
 
 <img src="docs/images/command-palette.png" alt="Command palette with a list of commands" width="720">
 
@@ -146,19 +151,36 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere to search hosts, snippets and comman
 
 ### Keyboard shortcuts
 
-| Action | Linux |
-| --- | --- |
-| Command palette | `Ctrl+K` or `Ctrl+Shift+P` |
-| New local terminal | `Ctrl+Shift+T` |
-| Close tab | `Ctrl+Shift+W` |
-| Split right / down | `Ctrl+Shift+D` / `Ctrl+Shift+E` |
-| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| Go to tab 1–9 | `Alt+1` … `Alt+9` |
-| Find in terminal | `Ctrl+Shift+F` |
-| Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
-| Broadcast input | `Ctrl+Shift+B` |
-| AI assistant | `Ctrl+Alt+A` |
-| Settings | `Ctrl+,` |
+| Action | Linux and Windows | macOS |
+| --- | --- | --- |
+| Command palette | `Ctrl+K` or `Ctrl+Shift+P` | `⌘K` or `⌘⇧P` |
+| New local terminal | `Ctrl+Shift+T` | `⌘T` |
+| Close pane or tab | `Ctrl+Shift+W` | `⌘W` |
+| Split right / down | `Ctrl+Shift+D` / `Ctrl+Shift+E` | `⌘D` / `⌘⇧D` |
+| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Go to tab 1–9 | `Alt+1` … `Alt+9` | `⌘1` … `⌘9` |
+| Find in terminal | `Ctrl+Shift+F` | `⌘F` |
+| Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `⌘C` / `⌘V` |
+| Broadcast input | `Ctrl+Shift+B` | `⌘⇧B` |
+| AI assistant | `Ctrl+Alt+A` | `⌘⌥A` |
+| Settings | `Ctrl+,` | `⌘,` |
+| File editor: save / find / format | `Ctrl+S` / `Ctrl+F` / `Shift+Alt+F` | `⌘S` / `⌘F` / `⌥⇧F` |
+
+The same list is in **Settings → Shortcuts**.
+
+### Keys and identities
+
+Open **Keychain** in the sidebar. A **key** is an SSH key you generate or import. An **identity** is a username with a password or key that several hosts can share, so you change it in one place.
+
+Gema cannot create FIDO2 keys itself. Create one with `ssh-keygen -t ed25519-sk`, load it into your SSH agent, and Gema signs in through the agent.
+
+### Files (SFTP)
+
+Open the **SFTP** tab at the top, or right-click a host and choose **Connect via SFTP**. One side shows your computer, the other the server.
+
+- **Transfers** copy one file at a time between your computer and a server. Folders, and copies directly between two servers, are not supported yet.
+- **Compare** marks files that exist on one side only or differ in size.
+- **Edit in Gema** opens a file in the built-in editor and saves it back to where it came from.
 
 ### Remote Desktop (VNC and RDP)
 
@@ -191,6 +213,10 @@ A host can also run a snippet automatically after it connects.
 | **Remote** (`-R`) | Let the server reach a service on your computer |
 | **Dynamic** (`-D`) | Use the server as a SOCKS proxy |
 
+### Built-in browser
+
+Open **Browser** in the sidebar to reach web panels of your servers. Each saved profile keeps its own cookies and logins. **Quick Incognito** forgets them when you close the tab.
+
 ### AI assistant
 
 The assistant is optional and uses the provider and key you set in **Settings → AI Assistant**. Every command it proposes is sorted by risk, and a command Gema does not recognize counts as critical.
@@ -204,28 +230,51 @@ The assistant is optional and uses the provider and key you set in **Settings �
 
 Critical commands always need your approval. On hosts tagged `prod` or `production`, Autopilot starts only after you type the host name. What you send to the assistant goes to your chosen provider; with Ollama it can stay on your computer.
 
+On Windows the assistant also works in local Command Prompt and PowerShell sessions. It accepts fewer commands as harmless there, so it asks more often.
+
+### Team vaults and live sharing
+
+Both need a [Team Sync server](#team-sync-server) and an account on it, which you create in **Settings → Team & Sync**.
+
+- **Team vaults:** create one from the vault menu at the top of the sidebar, invite people with a code, then share the key of the vault with each member. Members can be admins, editors or viewers.
+- **Live sharing:** the share button above a terminal creates a link that opens in a web browser. It is view-only unless you allow typing, expires after 15 minutes to 4 hours, and can have a passcode. It is [not end-to-end encrypted](#security).
+
 ### Backup and your data
 
 **Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password.
 
-| What | Linux | Windows |
-| --- | --- | --- |
-| Hosts, notes, settings | `~/.local/share/gema-terminal/vault.db` | `%LOCALAPPDATA%\gema-terminal\vault.db` |
-| Session logs | `~/.local/share/gema-terminal/logs/sessions` | `%LOCALAPPDATA%\gema-terminal\logs\sessions` |
-| Passwords and keys | Your OS keychain | Credential Manager |
+| What | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Data folder | `~/.local/share/gema-terminal` | `%LOCALAPPDATA%\gema-terminal` | `~/Library/Application Support/gema-terminal` |
+| Passwords and keys | Your keychain service | Credential Manager | Keychain |
 
-Session logs are on by default and contain the output of your terminals. You can turn them off, or change how long they are kept, in **Settings → Logs**.
+In the data folder, `vault.db` holds your hosts, notes and settings, and `logs/sessions` holds the session logs. Copying `vault.db` does not copy your passwords; use an export for that.
+
+Session logs are on by default and contain the output of your terminals. They are deleted after 30 days unless you save them. You can turn them off, or change how long they are kept, in **Settings → Logs**.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `GEMA_DATA_DIR` | Use another data folder, for example to try something without touching your vault |
 | `GEMA_BROWSER_BIN` | Path of the browser used by the built-in browser |
 
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| Gema asks for the password every time | It found no keychain. On Linux, install and unlock GNOME Keyring or KWallet. **Settings → Keychain** shows the status |
+| Red warning that a host key has changed | Cancel, and ask whoever runs the server whether it was reinstalled. Choose **Replace and Continue** only if the new fingerprint is confirmed |
+| Mosh does not start | Install `mosh` on both computers and allow UDP ports 60000–61000 on the server |
+| The built-in browser shows only simple text | Install one of the [supported browsers](#other-programs), or set `GEMA_BROWSER_BIN` to its path |
+| Server health shows nothing or only part of the values | It reads them the way Linux provides them. Other systems may show only part, and it is not available for your own computer on Windows |
+| Windows or macOS blocks the installation | Follow the steps for [Windows](#windows-beta) or [macOS](#macos-beta). Do not switch off the protection |
+
+Something else? [Open an issue](https://github.com/paradoxicalx/Gema-Terminal/issues) with your system, the version from **Settings → About**, and the steps that lead to the problem. Leave out host names, passwords and logs with private content.
+
 ## Security
 
 - **Keychain only.** Secrets are stored in the OS keychain and wiped from memory after use where the libraries allow it. There is no plain-text fallback.
 - **Strict host keys.** A known server that presents a different key triggers a red warning, with **Cancel** as the default. Imports never replace a key you already trust.
-- **Private files.** On Linux, log folders are readable only by you (`0700`), as are the logs (`0600`). On Windows an access list limits them to your account and the system.
+- **Private files.** On Linux and macOS, log folders are readable only by you (`0700`), as are the logs (`0600`). On Windows an access list limits them to your account and the system.
 - **Untrusted output.** Text, clipboard contents and images from remote computers are limited and checked before use.
 - **Signed updates.** Updates carry an Ed25519 signature. A file that does not match, or a version that is not newer, is refused.
 - **Encrypted sync.** Vaults are encrypted on your device with X25519 and AES-256-GCM. The server stores only ciphertext.
@@ -281,11 +330,13 @@ The interface is separate from the engines, so most of the code can be tested wi
 | [`gema-sync`](crates/gema-sync) | Team Sync client |
 | [`gema-server`](crates/gema-server) | Team Sync server |
 | [`gema-update`](crates/gema-update) | Signed updates |
+| [`gema-fs`](crates/gema-fs) | Private files, with permissions on Linux and macOS and access lists on Windows |
+| [`gema-macos`](crates/gema-macos) | Position of the macOS window buttons |
 | [`vendor/vnc-rs`](vendor/vnc-rs) | Patched copy of `vnc-rs` ([changes](vendor/vnc-rs/GEMA-CHANGES.md)) |
 
 ### Checks
 
-All of these must pass before a change is merged:
+All of these must pass on Linux, Windows and macOS before a change is merged. GitHub runs them for every pull request:
 
 ```bash
 cargo fmt --all -- --check
@@ -293,6 +344,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test -p vnc-rs --lib --tests
 ```
+
+After changing dependencies, also run `packaging/third-party-licenses.py`, which updates [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
 To run your build without touching your own vault:
 
