@@ -1,0 +1,5 @@
+- New: Gema for Windows and macOS, both as a beta. They are tested automatically but hardly used by people yet, and have no code signing certificate, so Windows and macOS show a warning at the first start. The README explains what to do: https://github.com/paradoxicalx/Gema-Terminal#install
+- The terminal now uses the font that you choose in Settings.
+- All shortcuts on the Shortcuts page work. On Linux and Windows, Alt+1 to Alt+9 now switch tabs and no longer reach programs such as tmux.
+- An open file dialog no longer keeps Gema running after you quit.
+- Gema is now available under the MIT license. The licenses of all software inside it are part of every package.
