@@ -24,6 +24,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  # As in a release: only then is Gema a window program on Windows.
+  CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: false
 
 defaults:
   run:
