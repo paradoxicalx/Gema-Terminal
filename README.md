@@ -51,7 +51,7 @@ with optional end-to-end encrypted sync to a server you run yourself.
 | --- | --- |
 | **Linux** x86-64 | Supported. Built, tested and packaged as `.deb` for Debian-based distributions |
 | **Windows** 10 (1809) and 11, x86-64 | Beta. Installed and tested automatically, but hardly used by people yet. [Testers are welcome](docs/windows-beta-checklist.md) |
-| **macOS** | Planned. The code is built and tested automatically there, but there is no release yet and the app has not been tried by hand |
+| **macOS** 11 or newer, Apple and Intel processors | Beta. Installed and tested automatically on macOS 15, but not used by people yet. [Testers are welcome](docs/macos-beta-checklist.md) |
 
 ## Install
 
@@ -85,6 +85,26 @@ Some Windows 11 computers use **Smart App Control**, which blocks programs witho
 
 Uninstalling Gema in the Windows settings keeps your hosts and saved passwords.
 
+### macOS (beta)
+
+1. Download the file that ends in `_universal.dmg` from the [latest release](https://github.com/paradoxicalx/Gema-Terminal/releases/latest). It works on Macs with Apple and Intel processors.
+2. The beta has no Apple certificate, so macOS cannot tell you who made it. Check at least that the download is intact: open Terminal and compare the result with the `sha256` shown next to the file on the release page.
+
+   ```bash
+   shasum -a 256 ~/Downloads/gema-terminal_*_universal.dmg
+   ```
+
+   With the [GitHub CLI](https://cli.github.com) you can also check that GitHub built it from this repository, as described for Windows.
+
+3. Open the file and drag **Gema Terminal** to **Applications**.
+4. Start Gema. macOS says that it could not check the app. Close that message, open **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**. Do this only if the two values are the same. A computer managed by a company may not offer it.
+
+You do not have to switch off any protection of macOS, and please do not.
+
+After an update macOS may ask again whether Gema may use its saved passwords, because without a certificate every version looks like a new app. Choose **Always Allow** if you have just updated Gema.
+
+Moving Gema to the Trash keeps your hosts and saved passwords.
+
 ### Other programs
 
 Some features use programs that are not part of the package:
@@ -97,7 +117,7 @@ Some features use programs that are not part of the package:
 
 ### Updating
 
-Versions from 1.2.0 on can update themselves. Open **Settings → About** and choose **Check for updates**. Gema checks the signature of the new version before it installs anything. On Linux your system asks for your administrator password. On Windows Gema has to close for the installation, so it asks you first and starts again afterwards. Automatic daily checks are off until you turn them on.
+Versions from 1.2.0 on can update themselves. Open **Settings → About** and choose **Check for updates**. Gema checks the signature of the new version before it installs anything. On Linux your system asks for your administrator password. On Windows Gema has to close for the installation, so it asks you first and starts again afterwards. On macOS open sessions continue until you restart Gema, and it has to be in the Applications folder. Automatic daily checks are off until you turn them on.
 
 ### Build from source
 
@@ -288,13 +308,13 @@ packaging/linux/build-deb.sh
 
 This writes the `.deb` to `dist/` and needs `dpkg-deb` and `rsvg-convert`.
 
-The Windows setup needs a Windows computer with [Inno Setup 6](https://jrsoftware.org/isinfo.php): `packaging\windows\build-installer.ps1`. Without one, start the workflow **Windows installer** on GitHub and download the result.
+The Windows setup needs a Windows computer with [Inno Setup 6](https://jrsoftware.org/isinfo.php): `packaging\windows\build-installer.ps1`. Without one, start the workflow **Windows installer** on GitHub and download the result. The macOS disk image needs a Mac with Xcode's command line tools: `packaging/macos/build-dmg.sh`, or the workflow **macOS package**.
 
 Releases are built by GitHub Actions, so maintainers do not compile them:
 
 1. Set the new version in `Cargo.toml`, describe it in `packaging/release/notes-X.Y.Z.txt`, and push to `main`.
-2. Push a tag with the same version: `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub runs all checks, builds the packages for Linux and Windows and saves them as a draft release.
-3. Run `packaging/release/publish-release.sh X.Y.Z`. It downloads the draft, verifies that GitHub built both packages from that exact commit, signs the update information with the key on your computer, and publishes it after you confirm.
+2. Push a tag with the same version: `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub runs all checks, builds the packages for Linux, Windows and macOS and saves them as a draft release.
+3. Run `packaging/release/publish-release.sh X.Y.Z`. It downloads the draft, verifies that GitHub built all packages from that exact commit, signs the update information with the key on your computer, and publishes it after you confirm.
 
 The signing key is never stored on GitHub.
 
