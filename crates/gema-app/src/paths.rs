@@ -13,7 +13,7 @@ pub fn resolve_data_dir() -> PathBuf {
         std::env::var("GEMA_DATA_DIR").ok().as_deref(),
         std::env::var("XDG_DATA_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
-        std::env::var("APPDATA").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
         std::env::var("USERPROFILE").ok().as_deref(),
     )
 }
@@ -22,7 +22,7 @@ pub(crate) fn resolve_data_dir_from(
     gema_data_dir: Option<&str>,
     xdg_data_home: Option<&str>,
     home: Option<&str>,
-    app_data: Option<&str>,
+    local_app_data: Option<&str>,
     user_profile: Option<&str>,
 ) -> PathBuf {
     if let Some(custom) = gema_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -40,7 +40,7 @@ pub(crate) fn resolve_data_dir_from(
     }
 
     if cfg!(target_os = "windows") {
-        let base = app_data
+        let base = local_app_data
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -48,7 +48,7 @@ pub(crate) fn resolve_data_dir_from(
                 user_profile
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
         return base.join("gema-terminal");
