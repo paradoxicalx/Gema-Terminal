@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes THIRD-PARTY-LICENSES.txt, which the Linux and Windows packages contain.
+"""Writes THIRD-PARTY-LICENSES.txt, which all packages of Gema contain.
 
 Run it after changing dependencies. With --check it only compares, as CI does.
 """
@@ -12,7 +12,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD-PARTY-LICENSES.txt"
-TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+TARGETS = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
 LICENSE_FILE = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicense)", re.I)
 NOTICE_FILE = re.compile(r"(copyright|notice)", re.I)
 LINE = "=" * 80

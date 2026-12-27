@@ -18704,7 +18704,7 @@ fn resolve_picker_initial_path(raw: Option<&str>, mode: NativePickerMode) -> Opt
 }
 
 /// Name and extensions of a filter such as `Backup | *.gema.json *.json`.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn filter_extensions(filter: &str) -> (&str, Vec<&str>) {
     let (name, patterns) = filter.split_once('|').unwrap_or((filter, ""));
     let extensions = patterns
@@ -18714,7 +18714,7 @@ fn filter_extensions(filter: &str) -> (&str, Vec<&str>) {
     (name.trim(), extensions)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_native_picker(
     title: &str,
     initial_path: Option<&str>,
@@ -18737,9 +18737,12 @@ fn run_native_picker(
     | NativePickerMode::SaveFile { filter: Some(f) } = mode
     {
         let (name, extensions) = filter_extensions(f);
-        dialog = dialog
-            .add_filter(name, &extensions)
-            .add_filter("All files", &["*"]);
+        // The macOS dialog cannot offer "All files", only grey out the others.
+        if cfg!(windows) {
+            dialog = dialog
+                .add_filter(name, &extensions)
+                .add_filter("All files", &["*"]);
+        }
     }
     let chosen = match mode {
         NativePickerMode::OpenFile { .. } => dialog.pick_file(),
@@ -18751,7 +18754,7 @@ fn run_native_picker(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_native_picker(
     title: &str,
     initial_path: Option<&str>,

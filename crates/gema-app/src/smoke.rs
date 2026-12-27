@@ -246,6 +246,17 @@ impl Smoke {
 
     fn next_step(&mut self) -> Task<SmokeMessage> {
         let Some(step) = self.remaining.next() else {
+            if cfg!(any(windows, target_os = "macos")) {
+                // For the picture of the desktop. An open dialog stops the app on
+                // macOS, so another thread has to end it.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(4));
+                    eprintln!("SMOKE DONE");
+                    std::thread::sleep(HOLD);
+                    std::process::exit(0);
+                });
+                return self.app.update(Message::ImportBrowseFile).map(from_app);
+            }
             eprintln!("SMOKE DONE");
             return after(HOLD, SmokeMessage::Exit);
         };

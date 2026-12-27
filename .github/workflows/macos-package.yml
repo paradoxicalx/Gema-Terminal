@@ -1,0 +1,63 @@
+# Builds the macOS disk image and installs, updates and removes it for real.
+# Started by hand it gives testers a package without a release: open the run and
+# download "macos-package".
+name: macOS package
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    paths:
+      - packaging/macos/**
+      - crates/gema-update/**
+      - .github/workflows/macos-package.yml
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1 # same as in ci.yml
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: packaging/macos/build-dmg.sh
+      - run: cargo test --locked -p gema-update --lib --no-run
+      - name: Install, update and remove it
+        timeout-minutes: 10
+        run: |
+          NEW="$(ls dist/gema-terminal_*_universal.dmg)"
+          VERSION="$(basename "$NEW" | sed 's/^gema-terminal_\(.*\)_universal\.dmg$/\1/')"
+          packaging/macos/build-dmg.sh --skip-build --version 0.0.1
+          UPDATE_TEST="$(cargo test --locked -p gema-update --lib --no-run --message-format json 2>/dev/null \
+            | python3 -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')"
+          export UPDATE_TEST
+          packaging/macos/test-dmg.sh "$NEW" dist/gema-terminal_0.0.1_universal.dmg "$VERSION"
+          rm dist/gema-terminal_0.0.1_universal.dmg
+          shasum -a 256 "$NEW"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-pictures
+          path: pictures
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-package
+          path: dist/gema-terminal_*_universal.dmg
+          if-no-files-found: error
+          retention-days: 14

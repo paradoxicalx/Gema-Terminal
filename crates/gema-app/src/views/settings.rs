@@ -61,6 +61,8 @@ impl fmt::Display for AiModeOption {
 
 const VERSION_LABEL: &str = if cfg!(windows) {
     concat!("Version ", env!("CARGO_PKG_VERSION"), " (Windows beta)")
+} else if cfg!(target_os = "macos") {
+    concat!("Version ", env!("CARGO_PKG_VERSION"), " (macOS beta)")
 } else {
     concat!("Version ", env!("CARGO_PKG_VERSION"))
 };

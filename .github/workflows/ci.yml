@@ -39,7 +39,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           cargo fmt --all -- --check
-          shellcheck packaging/release/*.sh packaging/linux/*.sh
+          shellcheck packaging/release/*.sh packaging/linux/*.sh packaging/macos/*.sh
           packaging/release/test-release-scripts.sh
           packaging/third-party-licenses.py --check
       - run: cargo clippy --locked --all-targets -- -D warnings

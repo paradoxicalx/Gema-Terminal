@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
-use super::INSTALLED_BINARY;
 use crate::{Release, UpdateError};
+
+/// Where the package puts the app; also what is started after an update.
+pub(super) const INSTALLED_BINARY: &str = "/usr/bin/gema-terminal";
 
 /// Runs as root. The file sits in the user's folder, where it could be swapped
 /// between our check and the installation, so root takes its own copy and

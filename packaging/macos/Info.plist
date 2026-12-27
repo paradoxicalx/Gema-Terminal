@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: build-dmg.sh fills in the version. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Gema Terminal</string>
+    <key>CFBundleDisplayName</key>
+    <string>Gema Terminal</string>
+    <!-- Never change it: macOS and the updates of Gema recognize the app by it. -->
+    <key>CFBundleIdentifier</key>
+    <string>io.github.paradoxicalx.gema-terminal</string>
+    <key>CFBundleExecutable</key>
+    <string>gema-terminal</string>
+    <key>CFBundleIconFile</key>
+    <string>gema-terminal</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- Finder starts apps without the folders of Homebrew, where mosh is, and
+         without a text encoding, which shells need for letters such as é. -->
+    <key>LSEnvironment</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LC_CTYPE</key>
+        <string>UTF-8</string>
+    </dict>
+</dict>
+</plist>

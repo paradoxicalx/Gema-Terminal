@@ -76,8 +76,14 @@ impl LocalPtySession {
             })
             .map_err(|err| GemaError::Pty(format!("failed to open PTY: {err}")))?;
 
+        let default_shell = config.program.is_none();
         let program = config.program.unwrap_or_else(default_shell_program);
         let mut cmd = CommandBuilder::new(program);
+        // Terminals on macOS start login shells. People set up their PATH there,
+        // and an app started from Finder has only that of the system.
+        if default_shell && cfg!(target_os = "macos") {
+            cmd.arg("-l");
+        }
         cmd.args(&config.args);
         if let Some(cwd) = &config.cwd {
             cmd.cwd(cwd);

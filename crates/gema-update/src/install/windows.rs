@@ -5,13 +5,11 @@
 //! held open from the check until it has started: nothing can change it then.
 
 use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use sha2::{Digest, Sha256};
-
+use super::check_file;
 use crate::{storage, Installer, Release, UpdateError};
 
 const FILE_SHARE_READ: u32 = 1;
@@ -66,26 +64,14 @@ fn open_verified(path: &Path, installer: &Installer) -> Result<File, UpdateError
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .map_err(storage)?;
-    let mut hash = Sha256::new();
-    let mut size = 0;
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(storage)?;
-        if count == 0 {
-            break;
-        }
-        size += count as u64;
-        hash.update(&buffer[..count]);
-    }
-    if size != installer.size || hex::encode(hash.finalize()) != installer.sha256 {
-        return Err(UpdateError::BadFile);
-    }
+    check_file(&mut file, installer)?;
     Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::path::PathBuf;
     use std::time::Duration;
 

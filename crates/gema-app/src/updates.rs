@@ -226,7 +226,13 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
                     UpdateStatus::Installed(release.version)
                 }
                 Err(UpdateError::Cancelled) => UpdateStatus::Available(release),
-                Err(err) => UpdateStatus::Failed(err, Some(release)),
+                Err(err) => {
+                    // macOS may refuse it every time. Offer the download instead.
+                    if cfg!(target_os = "macos") && matches!(err, UpdateError::Install(_)) {
+                        app.updates.can_install = false;
+                    }
+                    UpdateStatus::Failed(err, Some(release))
+                }
             };
             Task::none()
         }
@@ -244,13 +250,14 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
             if !matches!(app.updates.status, UpdateStatus::Installed(_)) {
                 return Task::none();
             }
-            // Started after a moment so this process has let go of the vault.
-            let started = std::process::Command::new("/bin/sh")
-                .args(["-c", "sleep 1; exec \"$0\"", gema_update::INSTALLED_BINARY])
-                .stdin(std::process::Stdio::null())
-                .spawn();
-            match started {
-                Ok(_) => app.quit(),
+            // On Windows the app has quit before it could get here.
+            #[cfg(windows)]
+            {
+                Task::none()
+            }
+            #[cfg(not(windows))]
+            match gema_update::restart() {
+                Ok(()) => app.quit(),
                 Err(err) => {
                     app.set_toast(ToastTone::Danger, format!("Could not restart: {err}"));
                     Task::none()
@@ -325,6 +332,8 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
                 "There is no installer for this system yet.".to_string()
             } else if app.updates.can_install && app.updates.quits_to_install {
                 "Nothing is installed until you confirm after the download.".to_string()
+            } else if app.updates.can_install && cfg!(target_os = "macos") {
+                "Open sessions stay connected until you restart.".to_string()
             } else if app.updates.can_install {
                 "Your system asks for your administrator password before installing. Open sessions stay connected until you restart.".to_string()
             } else {
@@ -351,6 +360,8 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
             format!("Installing version {}…", release.version),
             if app.updates.quits_to_install {
                 "Gema closes in a moment.".to_string()
+            } else if cfg!(target_os = "macos") {
+                "This takes a moment.".to_string()
             } else {
                 "Confirm with your administrator password in the system dialog.".to_string()
             },
