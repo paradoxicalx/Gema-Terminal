@@ -53,6 +53,10 @@ function Test-Everything([string]$Dir, [string[]]$DirOption) {
     Check 'the Start menu has an entry' (Test-Path -LiteralPath $shortcut)
     Check 'the program has the right version' ((Get-Item -LiteralPath $program).VersionInfo.ProductVersion -eq $Version)
 
+    # Both setups contain the same program. Only a changed one shows whether the
+    # update replaces it. Data after the end of a program is ignored.
+    [IO.File]::AppendAllText($program, 'old')
+
     $first = Start-Process -FilePath $program -PassThru
     $second = Start-Process -FilePath $program -PassThru
     Start-Sleep 10
@@ -61,14 +65,16 @@ function Test-Everything([string]$Dir, [string[]]$DirOption) {
     Save-Desktop "running-$($DirOption.Count)"
 
     $update = Start-Process $New -ArgumentList (@('/SILENT', '/UPDATE=1') + $DirOption) -PassThru
-    Start-Sleep 5
+    # Setup asks after 10 seconds, and nobody would answer here.
+    Start-Sleep 4
     Check 'an update waits for Gema' (-not $update.HasExited -and (Get-InstalledVersion) -eq '0.0.1')
     Stop-Process $first
-    Start-Sleep 5
+    Start-Sleep 3
     Check 'an update waits for the second Gema too' (-not $update.HasExited -and (Get-InstalledVersion) -eq '0.0.1')
     Stop-Process $second
     Check 'the update finishes' ($update.WaitForExit(60000) -and $update.ExitCode -eq 0)
     Check 'the new version is registered' ((Get-InstalledVersion) -eq $Version)
+    Check 'the program was replaced' ((Get-FileHash -LiteralPath $program).Hash -eq (Get-FileHash 'target\release\gema-app.exe').Hash)
     Check 'Gema starts again' (Wait-For 20 { (Get-Gema).Count -eq 1 })
     Start-Sleep 5
     Check 'and keeps running' ((Get-Gema).Count -eq 1)

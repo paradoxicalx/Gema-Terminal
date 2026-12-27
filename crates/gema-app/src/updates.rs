@@ -4,7 +4,7 @@
 //! it. Nothing is contacted unless the user presses the button or switched on
 //! the daily check, and nothing is downloaded or installed without a click.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -173,10 +173,10 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
             Task::perform(
                 async move {
                     let dir = resolve_data_dir().join("updates");
-                    // Setup cannot delete itself on Windows. Only old downloads are here.
-                    let _ = std::fs::remove_dir_all(&dir);
                     ensure_private_dir(&dir)
                         .map_err(|err| UpdateError::Storage(err.to_string()))?;
+                    let name = release.installer.as_ref().map(|i| i.name.as_str());
+                    remove_old_downloads(&dir, name.unwrap_or_default());
                     Updater::official()?
                         .download(&release, &dir, &progress)
                         .await
@@ -260,6 +260,16 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
     }
 }
 
+/// Setup cannot delete itself on Windows, so earlier versions are still here.
+/// The same version stays: another Gema window may be about to install it.
+fn remove_old_downloads(dir: &Path, current: &str) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name() != current {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn start_installing(app: &mut GemaApp, release: Release, package: PathBuf) -> Task<Message> {
     app.updates.status = UpdateStatus::Installing(release.clone());
     Task::perform(
@@ -334,7 +344,7 @@ pub fn view_card(app: &GemaApp, palette: Palette) -> Element<'_, Message> {
         }
         UpdateStatus::Ready(release, _) => (
             format!("Version {} is ready to install", release.version),
-            "Gema closes to install the update and starts again. All open sessions end."
+            "Gema closes to install the update and starts again. All open sessions end. Close other Gema windows too."
                 .to_string(),
         ),
         UpdateStatus::Installing(release) => (
@@ -605,6 +615,16 @@ mod tests {
         assert!(matches!(app.updates.status, UpdateStatus::Available(_)));
         send(&mut app, UpdateMsg::Restart);
         assert!(download_page("9.0.0").ends_with("/releases/tag/v9.0.0"));
+    }
+
+    #[test]
+    fn a_download_that_another_window_may_install_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, current] = ["gema-1.exe", "gema-2.exe"].map(|name| dir.path().join(name));
+        std::fs::write(&old, "").unwrap();
+        std::fs::write(&current, "").unwrap();
+        remove_old_downloads(dir.path(), "gema-2.exe");
+        assert!(!old.exists() && current.exists());
     }
 
     #[test]

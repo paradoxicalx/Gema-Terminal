@@ -69,11 +69,13 @@ with optional end-to-end encrypted sync to a server you run yourself.
 ### Windows (beta)
 
 1. Download the file that ends in `_x64-setup.exe` from the [latest release](https://github.com/paradoxicalx/Gema-Terminal/releases/latest).
-2. The beta has no code signing certificate yet, so Windows cannot tell you who made it. Check the file yourself: open PowerShell in your download folder and compare the result with the `sha256` shown next to the file on the release page.
+2. The beta has no code signing certificate yet, so Windows cannot tell you who made it. Check at least that the download is intact: open PowerShell in your download folder and compare the result with the `sha256` shown next to the file on the release page. Capital and small letters mean the same.
 
    ```powershell
    Get-FileHash .\gema-terminal_*_x64-setup.exe
    ```
+
+   With the [GitHub CLI](https://cli.github.com) you can also check that GitHub built it from this repository: `gh attestation verify FILE --repo paradoxicalx/Gema-Terminal`.
 
 3. Start the file. If SmartScreen says that it protected your PC, choose **More info**, then **Run anyway**. Do this only if the two values are the same.
 

@@ -18644,11 +18644,19 @@ fn spawn_native_picker(
     map_msg: fn(NativePickerOutcome) -> Message,
 ) -> Task<Message> {
     Task::perform(
-        tokio::task::spawn_blocking(move || {
-            run_native_picker(title, initial_path.as_deref(), mode)
-        }),
+        on_own_thread(move || run_native_picker(title, initial_path.as_deref(), mode)),
         move |res| map_msg(res.unwrap_or(NativePickerOutcome::Unavailable)),
     )
+}
+
+/// For work that waits for the user. Tokio's blocking threads would keep Gema
+/// alive after quitting for as long as a dialog is open.
+async fn on_own_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    result.await.ok()
 }
 
 fn resolve_picker_initial_path(raw: Option<&str>, mode: NativePickerMode) -> Option<String> {
@@ -23506,6 +23514,26 @@ mod tests {
             NativePickerOutcome::Unavailable,
         ));
         assert!(app.toasts.len() > toasts_before);
+    }
+
+    #[test]
+    fn an_open_dialog_does_not_keep_gema_running() {
+        let (close_dialog, dialog) = std::sync::mpsc::channel::<()>();
+        let (quit, has_quit) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (opened, is_open) = std::sync::mpsc::channel();
+            runtime.spawn(on_own_thread(move || {
+                opened.send(()).unwrap();
+                let _ = dialog.recv();
+            }));
+            is_open.recv().unwrap();
+            drop(runtime);
+            quit.send(()).unwrap();
+        });
+        let result = has_quit.recv_timeout(std::time::Duration::from_secs(3));
+        drop(close_dialog);
+        assert!(result.is_ok(), "quitting waited for the dialog");
     }
 
     #[test]

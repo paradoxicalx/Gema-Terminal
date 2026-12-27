@@ -2669,6 +2669,10 @@ async fn run_pty_event_loop(
 }
 
 async fn collect_local_host_metrics() -> Result<ServerMetrics, String> {
+    // The probe reads Linux files, and a shell from Git would open a console.
+    if cfg!(windows) {
+        return Err("Health metrics of this computer are not available on Windows".to_string());
+    }
     let future = tokio::task::spawn_blocking(|| {
         std::process::Command::new("sh")
             .arg("-c")

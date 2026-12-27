@@ -13,6 +13,7 @@ tail -c 32 "$WORK/pub.der" | base64 > "$WORK/key.pub"
 export GEMA_SIGNING_KEY="$WORK/key.pem" GEMA_UPDATE_PUBKEY="$WORK/key.pub" GEMA_RELEASE_OUT="$WORK/out"
 
 mkdir -p "$WORK/deb/DEBIAN"
+chmod g-s "$WORK/deb/DEBIAN" # inherited when TMPDIR is a folder with the setgid bit
 printf 'Package: gema-terminal\nVersion: 9.9.9\nArchitecture: amd64\nMaintainer: Test <test@example.com>\nDescription: Test\n' \
     > "$WORK/deb/DEBIAN/control"
 DEB="$WORK/gema-terminal_9.9.9_amd64.deb"

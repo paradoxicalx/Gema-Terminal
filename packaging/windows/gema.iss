@@ -99,7 +99,7 @@ begin
   Result := '';
   QuietSeconds := 0;
   if IsUpdate then
-    QuietSeconds := 30;
+    QuietSeconds := 10;
   if not WaitUntilGemaIsClosed(QuietSeconds) then
     Result := 'Gema is still running. Nothing was changed.';
 end;
