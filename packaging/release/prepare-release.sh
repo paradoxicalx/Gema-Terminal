@@ -2,10 +2,10 @@
 # Builds the Linux package and signs the update information for one release.
 # Nothing is uploaded: the command to publish is printed at the end.
 #
-#   packaging/release/prepare-release.sh NOTES.txt [--deb FILE] [--windows FILE]
+#   packaging/release/prepare-release.sh NOTES.txt [--deb FILE] [--windows FILE] [--macos FILE]
 #
-# --deb signs an already built package instead of building one. --windows adds
-# the Windows setup of the same version, which only GitHub Actions can build.
+# --deb signs an already built package instead of building one. --windows and
+# --macos add the packages of the same version that only GitHub Actions can build.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -16,14 +16,16 @@ OUT="${GEMA_RELEASE_OUT:-$ROOT_DIR/dist/release}"
 fail() { echo "$*" >&2; exit 1; }
 
 NOTES="${1:-}"
-[ -f "$NOTES" ] || fail "Usage: $0 NOTES.txt [--deb FILE] [--windows FILE]"
+[ -f "$NOTES" ] || fail "Usage: $0 NOTES.txt [--deb FILE] [--windows FILE] [--macos FILE]"
 shift
 DEB=""
 SETUP=""
+DMG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --deb) DEB="${2:?--deb needs a file}" ;;
         --windows) SETUP="${2:?--windows needs a file}" ;;
+        --macos) DMG="${2:?--macos needs a file}" ;;
         *) fail "Unknown option $1." ;;
     esac
     shift 2
@@ -49,9 +51,12 @@ esac
 if [ -n "$SETUP" ] && [ "$(basename "$SETUP")" != "gema-terminal_${VERSION}_x64-setup.exe" ]; then
     fail "$(basename "$SETUP") is not the Windows setup of version $VERSION."
 fi
+if [ -n "$DMG" ] && [ "$(basename "$DMG")" != "gema-terminal_${VERSION}_universal.dmg" ]; then
+    fail "$(basename "$DMG") is not the macOS disk image of version $VERSION."
+fi
 
 mkdir -p "$OUT"
-rm -f -- "$OUT"/gema-terminal_*.deb "$OUT"/gema-terminal_*-setup.exe "$OUT/update.json" "$OUT/update.json.sig" "$OUT/notes.txt"
+rm -f -- "$OUT"/gema-terminal_*.deb "$OUT"/gema-terminal_*-setup.exe "$OUT"/gema-terminal_*.dmg "$OUT/update.json" "$OUT/update.json.sig" "$OUT/notes.txt"
 cp -- "$DEB" "$OUT/"
 cp -- "$NOTES" "$OUT/notes.txt"
 DEB="$OUT/$(basename "$DEB")"
@@ -59,6 +64,11 @@ PACKAGES=("$PLATFORM" "$DEB")
 if [ -n "$SETUP" ]; then
     cp -- "$SETUP" "$OUT/"
     PACKAGES+=("windows-x86_64" "$OUT/$(basename "$SETUP")")
+fi
+if [ -n "$DMG" ]; then
+    cp -- "$DMG" "$OUT/"
+    # One app for both processors.
+    PACKAGES+=("macos-aarch64" "$OUT/$(basename "$DMG")" "macos-x86_64" "$OUT/$(basename "$DMG")")
 fi
 
 python3 -I - "$VERSION" "$NOTES" "${PACKAGES[@]}" > "$OUT/update.json" <<'PY'

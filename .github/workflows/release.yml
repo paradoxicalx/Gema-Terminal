@@ -1,7 +1,7 @@
-# Pushing a tag such as v1.2.0 tests that commit, builds the packages for Linux and
-# Windows and leaves them in a draft release. The draft is signed and published from the owner's
-# computer with packaging/release/publish-release.sh: the signing key is never
-# stored on GitHub.
+# Pushing a tag such as v1.2.0 tests that commit, builds the packages for Linux,
+# Windows and macOS and leaves them in a draft release. The draft is signed and
+# published from the owner's computer with packaging/release/publish-release.sh:
+# the signing key is never stored on GitHub.
 name: Release draft
 
 on:
@@ -22,10 +22,14 @@ jobs:
     needs: checks
     uses: ./.github/workflows/windows-installer.yml
 
-  # Also attests the Windows setup: publish-release.sh accepts only files that
-  # this workflow vouches for, not the one that it calls.
+  # Not after the checks, because a Mac can take long to get.
+  macos:
+    uses: ./.github/workflows/macos-package.yml
+
+  # Also attests the other packages: publish-release.sh accepts only files that
+  # this workflow vouches for, not those that it calls.
   linux:
-    needs: [checks, windows]
+    needs: [checks, windows, macos]
     # The oldest supported runner, so the app also starts on older systems.
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -53,12 +57,17 @@ jobs:
         with:
           name: windows-installer
           path: dist
-      - run: test -f "dist/gema-terminal_${VERSION}_x64-setup.exe"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-package
+          path: dist
+      - run: test -f "dist/gema-terminal_${VERSION}_x64-setup.exe" && test -f "dist/gema-terminal_${VERSION}_universal.dmg"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/gema-terminal_*.deb
             dist/gema-terminal_*_x64-setup.exe
+            dist/gema-terminal_*_universal.dmg
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,4 +76,5 @@ jobs:
           gh release create "$TAG" --draft --verify-tag \
             --title "Gema Terminal $VERSION" \
             --notes-file "packaging/release/notes-$VERSION.txt" \
-            dist/gema-terminal_*.deb "dist/gema-terminal_${VERSION}_x64-setup.exe"
+            dist/gema-terminal_*.deb "dist/gema-terminal_${VERSION}_x64-setup.exe" \
+            "dist/gema-terminal_${VERSION}_universal.dmg"

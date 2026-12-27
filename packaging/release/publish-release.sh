@@ -30,13 +30,14 @@ echo "==> Downloading the packages"
 gh release download "$TAG" --repo "$REPO" --pattern 'gema-terminal_*' --dir "$WORK/draft"
 DEB="$WORK/draft/gema-terminal_${VERSION}_amd64.deb"
 SETUP="$WORK/draft/gema-terminal_${VERSION}_x64-setup.exe"
-for FILE in "$DEB" "$SETUP"; do
+DMG="$WORK/draft/gema-terminal_${VERSION}_universal.dmg"
+for FILE in "$DEB" "$SETUP" "$DMG"; do
     [ -f "$FILE" ] || fail "The draft does not contain $(basename "$FILE")."
 done
 [ "$(dpkg-deb -f "$DEB" Version)" = "$VERSION" ] || fail "The package has a different version."
 
 echo "==> Checking that GitHub built them from commit ${COMMIT:0:12}"
-for FILE in "$DEB" "$SETUP"; do
+for FILE in "$DEB" "$SETUP" "$DMG"; do
     gh attestation verify "$FILE" --repo "$REPO" \
         --signer-workflow "$REPO/.github/workflows/release.yml" \
         --source-digest "$COMMIT" --source-ref "refs/tags/$TAG" \
@@ -47,7 +48,7 @@ done
 git show "$COMMIT:packaging/release/notes-$VERSION.txt" > "$WORK/notes.txt"
 echo "==> Signing (enter the passphrase of your signing key)"
 GEMA_RELEASE_OUT="$WORK/out" "$ROOT_DIR/packaging/release/prepare-release.sh" \
-    "$WORK/notes.txt" --deb "$DEB" --windows "$SETUP" >/dev/null
+    "$WORK/notes.txt" --deb "$DEB" --windows "$SETUP" --macos "$DMG" >/dev/null
 
 echo
 echo "Gema Terminal $VERSION is signed. These notes are shown to everyone:"

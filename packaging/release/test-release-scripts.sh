@@ -20,6 +20,8 @@ DEB="$WORK/gema-terminal_9.9.9_amd64.deb"
 dpkg-deb --build --root-owner-group "$WORK/deb" "$DEB" >/dev/null
 SETUP="$WORK/gema-terminal_9.9.9_x64-setup.exe"
 echo "setup" > "$SETUP"
+DMG="$WORK/gema-terminal_9.9.9_universal.dmg"
+echo "image" > "$DMG"
 echo "- Test" > "$WORK/notes.txt"
 prepare() { "$HERE/prepare-release.sh" "$WORK/notes.txt" --deb "$DEB" "$@" > "$WORK/log" 2>&1; }
 
@@ -41,18 +43,23 @@ PY
         -in "$WORK/out/update.json" -sigfile "$WORK/sig" >/dev/null || fail "the signature is wrong"
 }
 
-prepare --windows "$SETUP" || { cat "$WORK/log"; fail "both packages"; }
-check "linux-x86_64=$DEB" "windows-x86_64=$SETUP"
+prepare --windows "$SETUP" --macos "$DMG" || { cat "$WORK/log"; fail "all packages"; }
+check "linux-x86_64=$DEB" "windows-x86_64=$SETUP" "macos-aarch64=$DMG" "macos-x86_64=$DMG"
 
 # The leftovers of the run before must not end up in this release.
 prepare || { cat "$WORK/log"; fail "only Linux"; }
 check "linux-x86_64=$DEB"
 [ ! -e "$WORK/out/$(basename "$SETUP")" ] || fail "an old setup was kept"
+[ ! -e "$WORK/out/$(basename "$DMG")" ] || fail "an old disk image was kept"
 
-for name in gema-terminal_9.9.8_x64-setup.exe setup.exe; do
-    cp "$SETUP" "$WORK/$name"
+refuse() { # option file
+    echo "wrong" > "$WORK/$2"
     rm -rf "$WORK/out"
-    if prepare --windows "$WORK/$name"; then fail "$name was accepted"; fi
-    [ ! -e "$WORK/out/update.json.sig" ] || fail "$name was signed"
-done
+    if prepare "$1" "$WORK/$2"; then fail "$2 was accepted as $1"; fi
+    [ ! -e "$WORK/out/update.json.sig" ] || fail "$2 was signed"
+}
+refuse --windows gema-terminal_9.9.8_x64-setup.exe
+refuse --windows setup.exe
+refuse --macos gema-terminal_9.9.8_universal.dmg
+refuse --macos gema.dmg
 echo "Release scripts: ok"
