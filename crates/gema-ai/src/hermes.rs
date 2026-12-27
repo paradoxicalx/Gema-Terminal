@@ -1,5 +1,6 @@
 //! Local Hermes Agent discovery, read-only SQLite session inspection, and CLI launcher mapping.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,7 +121,7 @@ impl HermesService {
         }
 
         let lookup = if cfg!(windows) { "where" } else { "which" };
-        if let Ok(out) = Command::new(lookup).arg("hermes").output() {
+        if let Ok(out) = background_command(lookup).arg("hermes").output() {
             if out.status.success() {
                 if let Some(first) = String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -279,7 +280,7 @@ impl HermesService {
         let bin = self.find_binary().ok_or_else(|| {
             GemaError::NotFound("Hermes binary not found on this machine".to_string())
         })?;
-        let out = Command::new(bin)
+        let out = background_command(bin)
             .args(["sessions", "delete", "--yes", trimmed])
             .output()
             .map_err(|err| GemaError::Io(format!("failed to execute hermes delete: {err}")))?;
@@ -293,6 +294,20 @@ impl HermesService {
         }
         Ok(())
     }
+}
+
+/// A command that opens no console window of its own on Windows, where Gema has
+/// none that it could share.
+fn background_command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Where the Windows installer puts both the program and its data.
@@ -315,7 +330,7 @@ fn default_user_home() -> Option<PathBuf> {
 }
 
 fn query_binary_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("--version").output().ok()?;
+    let out = background_command(bin).arg("--version").output().ok()?;
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if raw.is_empty() {
         return None;
@@ -361,7 +376,7 @@ fn check_gateway_pid(home_dir: &Path) -> (bool, Option<u32>) {
     let alive = if cfg!(target_os = "linux") {
         PathBuf::from(format!("/proc/{pid}")).exists()
     } else if cfg!(unix) {
-        Command::new("kill")
+        background_command("kill")
             .args(["-0", &pid.to_string()])
             .status()
             .is_ok_and(|s| s.success())

@@ -1,5 +1,8 @@
 //! Gema Terminal desktop entrypoint (Iced 0.14 + wgpu + alacritty_terminal).
 
+// Without this Windows opens a console next to Gema. Debug builds keep it for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod ai_files;
 mod fonts;
 mod icons;
