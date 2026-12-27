@@ -28,7 +28,7 @@ if [ ! -x "$BIN_SRC" ]; then
 fi
 
 rm -rf "$DEB_ROOT"
-rm -f "$ROOT_DIR"/dist/${PKG_NAME}_*_${ARCH}.deb
+rm -f "$ROOT_DIR/dist/${PKG_NAME}_"*"_${ARCH}.deb"
 mkdir -p \
     "$DEB_ROOT/DEBIAN" \
     "$DEB_ROOT/usr/bin" \
