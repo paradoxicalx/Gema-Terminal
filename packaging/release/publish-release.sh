@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Signs and publishes a release that GitHub Actions built from a version tag.
-# Nothing is compiled here; only the finished package is downloaded.
+# Nothing is compiled here; only the finished packages are downloaded.
 #
 #   packaging/release/publish-release.sh 1.2.0
 set -euo pipefail
@@ -26,23 +26,28 @@ DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/d
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
-echo "==> Downloading the package"
-gh release download "$TAG" --repo "$REPO" --pattern 'gema-terminal_*.deb' --dir "$WORK/draft"
+echo "==> Downloading the packages"
+gh release download "$TAG" --repo "$REPO" --pattern 'gema-terminal_*' --dir "$WORK/draft"
 DEB="$WORK/draft/gema-terminal_${VERSION}_amd64.deb"
-[ -f "$DEB" ] || fail "The draft does not contain $(basename "$DEB")."
+SETUP="$WORK/draft/gema-terminal_${VERSION}_x64-setup.exe"
+for FILE in "$DEB" "$SETUP"; do
+    [ -f "$FILE" ] || fail "The draft does not contain $(basename "$FILE")."
+done
 [ "$(dpkg-deb -f "$DEB" Version)" = "$VERSION" ] || fail "The package has a different version."
 
-echo "==> Checking that GitHub built it from commit ${COMMIT:0:12}"
-gh attestation verify "$DEB" --repo "$REPO" \
-    --signer-workflow "$REPO/.github/workflows/release.yml" \
-    --source-digest "$COMMIT" --source-ref "refs/tags/$TAG" \
-    --deny-self-hosted-runners >/dev/null \
-    || fail "The package was not built by the release workflow from this commit. Nothing was signed."
+echo "==> Checking that GitHub built them from commit ${COMMIT:0:12}"
+for FILE in "$DEB" "$SETUP"; do
+    gh attestation verify "$FILE" --repo "$REPO" \
+        --signer-workflow "$REPO/.github/workflows/release.yml" \
+        --source-digest "$COMMIT" --source-ref "refs/tags/$TAG" \
+        --deny-self-hosted-runners >/dev/null \
+        || fail "$(basename "$FILE") was not built by the release workflow from this commit. Nothing was signed."
+done
 
 git show "$COMMIT:packaging/release/notes-$VERSION.txt" > "$WORK/notes.txt"
 echo "==> Signing (enter the passphrase of your signing key)"
 GEMA_RELEASE_OUT="$WORK/out" "$ROOT_DIR/packaging/release/prepare-release.sh" \
-    "$WORK/notes.txt" --deb "$DEB" >/dev/null
+    "$WORK/notes.txt" --deb "$DEB" --windows "$SETUP" >/dev/null
 
 echo
 echo "Gema Terminal $VERSION is signed. These notes are shown to everyone:"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Builds the installer and signs the update information for one release.
+# Builds the Linux package and signs the update information for one release.
 # Nothing is uploaded: the command to publish is printed at the end.
 #
-#   packaging/release/prepare-release.sh NOTES.txt [--deb FILE]
+#   packaging/release/prepare-release.sh NOTES.txt [--deb FILE] [--windows FILE]
 #
-# --deb signs an already built package instead of building one.
+# --deb signs an already built package instead of building one. --windows adds
+# the Windows setup of the same version, which only GitHub Actions can build.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -15,9 +16,18 @@ OUT="${GEMA_RELEASE_OUT:-$ROOT_DIR/dist/release}"
 fail() { echo "$*" >&2; exit 1; }
 
 NOTES="${1:-}"
-[ -f "$NOTES" ] || fail "Usage: $0 NOTES.txt [--deb FILE]"
+[ -f "$NOTES" ] || fail "Usage: $0 NOTES.txt [--deb FILE] [--windows FILE]"
+shift
 DEB=""
-if [ "${2:-}" = "--deb" ]; then DEB="${3:?--deb needs a file}"; fi
+SETUP=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --deb) DEB="${2:?--deb needs a file}" ;;
+        --windows) SETUP="${2:?--windows needs a file}" ;;
+        *) fail "Unknown option $1." ;;
+    esac
+    shift 2
+done
 
 [ -f "$KEY" ] || fail "No signing key at $KEY. Run packaging/release/create-signing-key.sh first."
 PUBLIC="$(grep -v '^[[:space:]]*\(#\|$\)' "$PUB" | head -n 1 || true)"
@@ -36,25 +46,37 @@ case "$(dpkg-deb -f "$DEB" Architecture)" in
     *) fail "Unsupported package architecture." ;;
 esac
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Version $VERSION is not major.minor.patch."
+if [ -n "$SETUP" ] && [ "$(basename "$SETUP")" != "gema-terminal_${VERSION}_x64-setup.exe" ]; then
+    fail "$(basename "$SETUP") is not the Windows setup of version $VERSION."
+fi
 
 mkdir -p "$OUT"
-rm -f -- "$OUT"/gema-terminal_*.deb "$OUT/update.json" "$OUT/update.json.sig" "$OUT/notes.txt"
+rm -f -- "$OUT"/gema-terminal_*.deb "$OUT"/gema-terminal_*-setup.exe "$OUT/update.json" "$OUT/update.json.sig" "$OUT/notes.txt"
 cp -- "$DEB" "$OUT/"
 cp -- "$NOTES" "$OUT/notes.txt"
 DEB="$OUT/$(basename "$DEB")"
+PACKAGES=("$PLATFORM" "$DEB")
+if [ -n "$SETUP" ]; then
+    cp -- "$SETUP" "$OUT/"
+    PACKAGES+=("windows-x86_64" "$OUT/$(basename "$SETUP")")
+fi
 
-python3 -I - "$VERSION" "$PLATFORM" "$DEB" "$NOTES" > "$OUT/update.json" <<'PY'
+python3 -I - "$VERSION" "$NOTES" "${PACKAGES[@]}" > "$OUT/update.json" <<'PY'
 import hashlib, json, os, sys
-version, platform, deb, notes = sys.argv[1:]
-data = open(deb, "rb").read()
+version, notes, *packages = sys.argv[1:]
+
+def describe(path):
+    data = open(path, "rb").read()
+    return {
+        "name": os.path.basename(path),
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
 json.dump({
     "version": version,
     "notes": open(notes, encoding="utf-8").read().strip(),
-    "files": {platform: {
-        "name": os.path.basename(deb),
-        "size": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-    }},
+    "files": {system: describe(path) for system, path in zip(packages[::2], packages[1::2])},
 }, sys.stdout, indent=2, ensure_ascii=False)
 PY
 
@@ -75,4 +97,4 @@ echo
 echo "Release $VERSION is ready in $OUT"
 echo "Commit and push the source first, then publish with:"
 echo
-echo "  gh release create v$VERSION --title \"Gema Terminal $VERSION\" --notes-file \"$OUT/notes.txt\" \"$DEB\" \"$OUT/update.json\" \"$OUT/update.json.sig\""
+echo "  gh release create v$VERSION --title \"Gema Terminal $VERSION\" --notes-file \"$OUT/notes.txt\" \"$OUT\"/gema-terminal_* \"$OUT/update.json\" \"$OUT/update.json.sig\""
