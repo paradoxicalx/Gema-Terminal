@@ -1,0 +1,59 @@
+# Builds the Windows installer and installs, updates and removes it for real.
+# Started by hand it gives testers an installer without a release: open the run
+# and download "windows-installer".
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    paths:
+      - packaging/windows/**
+      - crates/gema-update/**
+      - .github/workflows/windows-installer.yml
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1 # same as in ci.yml
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - run: packaging\windows\build-installer.ps1
+      - name: Install, update and remove it
+        timeout-minutes: 10
+        run: |
+          $new = Get-Item dist\gema-terminal_*_x64-setup.exe
+          $version = $new.Name -replace '^gema-terminal_(.+)_x64-setup\.exe$', '$1'
+          packaging\windows\build-installer.ps1 -SkipBuild -Version 0.0.1
+          $old = 'dist\gema-terminal_0.0.1_x64-setup.exe'
+          packaging\windows\test-installer.ps1 -New $new -Old $old -Version $version
+          Remove-Item $old
+          Get-FileHash $new
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installer-pictures
+          path: pictures
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-installer
+          path: dist/gema-terminal_*_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14
