@@ -25,6 +25,8 @@ const TERMINAL_COMMAND: &str = if cfg!(windows) {
     "uname -sm; echo iiiiiiii; echo MMMMMMMM; echo '┌──┐│ok│└──┘ ✓ → █'; echo GEMA_$((40+2))\r"
 };
 
+const SYSTEM_FONTS: &str = "Consolas, Menlo, Inconsolata, \"Ubuntu Mono\", monospace";
+
 const POLL: Duration = Duration::from_millis(250);
 const TERMINAL_POLLS: u32 = 120;
 /// Time for the workflow to take a picture of the whole desktop.
@@ -88,6 +90,26 @@ fn steps() -> Vec<Step> {
         vec![Message::ToggleTheme],
     ));
     steps.push(Step::new("other theme hosts", vault(VaultSection::Hosts)));
+    // Fonts of the system instead of the bundled one, narrower than it where possible.
+    steps.push(Step::new(
+        "system font settings",
+        vec![
+            Message::SetTerminalFontPreset(SYSTEM_FONTS.into()),
+            Message::ActivateTab(ActiveTab::Settings),
+            Message::SelectSettingsSection(SettingsSection::Terminal),
+        ],
+    ));
+    steps.push(Step::new(
+        "system font terminal",
+        vec![Message::OpenNewLocalTab],
+    ));
+    steps.push(Step {
+        wait_for: Some(TERMINAL_MARKER),
+        ..Step::new(
+            "system font output",
+            vec![Message::InsertCommandInActivePane(TERMINAL_COMMAND.into())],
+        )
+    });
     steps
 }
 

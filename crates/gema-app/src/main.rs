@@ -13,6 +13,7 @@ mod shortcuts;
 #[cfg(feature = "smoke-test")]
 mod smoke;
 mod state;
+mod terminal_font;
 mod terminal_view;
 mod theme;
 mod updates;

@@ -847,13 +847,39 @@ impl AiAgentMode {
     }
 }
 
+/// The font that ships with the app.
+const DEFAULT_TERMINAL_FONT: &str = "Noto Sans Mono, monospace";
+/// The default of Lintas and of Gema up to 1.2. It had no effect in Gema, but every vault
+/// stores it, so it does not mean that the user chose these fonts.
+const OLD_DEFAULT_TERMINAL_FONT: &str = "Menlo, Consolas, \"DejaVu Sans Mono\", monospace";
+
+fn terminal_font_family<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    let family = String::deserialize(value)?;
+    Ok(if family == OLD_DEFAULT_TERMINAL_FONT {
+        DEFAULT_TERMINAL_FONT.to_string()
+    } else {
+        family
+    })
+}
+
+/// The sizes that Settings offers.
+const TERMINAL_FONT_SIZES: std::ops::RangeInclusive<u16> = 10..=26;
+
+/// An imported file may hold any number, and a size of 0 would mean endless columns.
+fn terminal_font_size<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u16, D::Error> {
+    let size = u16::deserialize(value)?;
+    Ok(size.clamp(*TERMINAL_FONT_SIZES.start(), *TERMINAL_FONT_SIZES.end()))
+}
+
 /// Application preferences compatible with `Lintas-Terminal`'s `DEFAULT_SETTINGS`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub theme: ThemePreference,
     pub terminal_theme: String,
+    #[serde(deserialize_with = "terminal_font_family")]
     pub terminal_font_family: String,
+    #[serde(deserialize_with = "terminal_font_size")]
     pub terminal_font_size: u16,
     pub terminal_line_height: f32,
     pub cursor_style: CursorStylePref,
@@ -889,7 +915,7 @@ impl Default for Settings {
         Self {
             theme: ThemePreference::Dark,
             terminal_theme: "termius-dark".to_string(),
-            terminal_font_family: "Menlo, Consolas, \"DejaVu Sans Mono\", monospace".to_string(),
+            terminal_font_family: DEFAULT_TERMINAL_FONT.to_string(),
             terminal_font_size: 14,
             terminal_line_height: 1.2,
             cursor_style: CursorStylePref::Block,
@@ -947,6 +973,38 @@ mod tests {
         assert!(!rendered.contains("BEGIN OPENSSH PRIVATE KEY"));
         assert!(!rendered.contains("my-passphrase"));
         assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn the_old_default_font_list_becomes_the_new_default() {
+        let family = |json: &str| {
+            serde_json::from_str::<Settings>(json)
+                .unwrap()
+                .terminal_font_family
+        };
+        let new_default = "Noto Sans Mono, monospace";
+        assert_eq!(Settings::default().terminal_font_family, new_default);
+        // Every vault stores it, also when the user never chose a font, and it had no effect.
+        assert_eq!(
+            family(r#"{"terminalFontFamily":"Menlo, Consolas, \"DejaVu Sans Mono\", monospace"}"#),
+            new_default
+        );
+        assert_eq!(family("{}"), new_default);
+        let chosen = "Fira Code, Menlo, Consolas, monospace";
+        assert_eq!(
+            family(&format!(r#"{{"terminalFontFamily":"{chosen}"}}"#)),
+            chosen
+        );
+    }
+
+    #[test]
+    fn a_stored_or_imported_font_size_stays_in_range() {
+        // A size of 0 would ask for a terminal with endless columns.
+        for (stored, expected) in [(0, 10), (9, 10), (16, 16), (27, 26), (65_535, 26)] {
+            let json = format!(r#"{{"terminalFontSize":{stored}}}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.terminal_font_size, expected, "{stored}");
+        }
     }
 
     #[test]

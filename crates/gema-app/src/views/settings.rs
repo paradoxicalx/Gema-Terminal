@@ -12,6 +12,7 @@ use crate::icons;
 use crate::input::{shortcut_hint, LISTED_SHORTCUTS};
 use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
+use crate::terminal_font::{available_presets, PRESET_FAMILIES};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
 use crate::views::{
     card_style, field_card_style, ghost_btn, h_divider, modern_dropdown, modern_field,
@@ -21,44 +22,18 @@ use crate::views::{
 
 const SETTINGS_NAV_WIDTH: f32 = 240.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FontPresetOption {
-    value: &'static str,
-    label: &'static str,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FontPresetOption(&'static str);
 
 impl fmt::Display for FontPresetOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label)
+        f.write_str(self.0)?;
+        if self.0 == PRESET_FAMILIES[0] {
+            f.write_str(" (included)")?;
+        }
+        Ok(())
     }
 }
-
-const FONT_PRESETS: [FontPresetOption; 6] = [
-    FontPresetOption {
-        value: "Menlo, Consolas, \"DejaVu Sans Mono\", monospace",
-        label: "System Default (Menlo / Consolas)",
-    },
-    FontPresetOption {
-        value: "JetBrains Mono, Menlo, Consolas, monospace",
-        label: "JetBrains Mono",
-    },
-    FontPresetOption {
-        value: "Fira Code, Menlo, Consolas, monospace",
-        label: "Fira Code",
-    },
-    FontPresetOption {
-        value: "Cascadia Code, Consolas, monospace",
-        label: "Cascadia Code",
-    },
-    FontPresetOption {
-        value: "Source Code Pro, monospace",
-        label: "Source Code Pro",
-    },
-    FontPresetOption {
-        value: "Ubuntu Mono, monospace",
-        label: "Ubuntu Mono",
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AiProviderOption {
@@ -600,14 +575,7 @@ fn view_terminal_palette_card<'a>(
 fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let preview = resolve_terminal_theme(Some(&app.settings.terminal_theme), app.theme_mode);
     let font_size = app.settings.terminal_font_size.clamp(10, 24) as f32;
-    let first_font = app
-        .settings
-        .terminal_font_family
-        .split(',')
-        .next()
-        .unwrap_or("Monospace")
-        .trim()
-        .trim_matches('"');
+    let terminal_font = app.terminal_font.regular();
 
     let dot = |color: Color| {
         container(space::horizontal())
@@ -662,7 +630,8 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 dot(preview.ansi[2]),
                 text(format!(
                     "preview — {} {}px",
-                    first_font, app.settings.terminal_font_size
+                    app.terminal_font.name(),
+                    app.settings.terminal_font_size
                 ))
                 .size(11.0)
                 .color(preview.ansi[8]),
@@ -675,10 +644,10 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 span::<(), Font>("~/project").color(preview.ansi[4]),
                 span::<(), Font>("$ ls -la").color(preview.foreground),
             ])
-            .font(Font::MONOSPACE)
+            .font(terminal_font)
             .size(font_size),
             text("drwxr-xr-x  4 user team 4096 Oct 30 12:00 .")
-                .font(Font::MONOSPACE)
+                .font(terminal_font)
                 .size(font_size)
                 .color(preview.ansi[8]),
             rich_text::<(), Message, iced::Theme, iced::Renderer>([
@@ -686,13 +655,13 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 span::<(), Font>("  2 user team 4096 ").color(preview.foreground),
                 span::<(), Font>("src/").color(preview.ansi[3]),
             ])
-            .font(Font::MONOSPACE)
+            .font(terminal_font)
             .size(font_size),
             rich_text::<(), Message, iced::Theme, iced::Renderer>([
                 span::<(), Font>("-rw-r--r--").color(preview.ansi[5]),
                 span::<(), Font>("  1 user team  256 README.md").color(preview.foreground),
             ])
-            .font(Font::MONOSPACE)
+            .font(terminal_font)
             .size(font_size),
             row![
                 rich_text::<(), Message, iced::Theme, iced::Renderer>([
@@ -701,7 +670,7 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                     span::<(), Font>("~/project").color(preview.ansi[4]),
                     span::<(), Font>("$ ").color(preview.foreground),
                 ])
-                .font(Font::MONOSPACE)
+                .font(terminal_font)
                 .size(font_size),
                 cursor_glyph,
             ]
@@ -724,10 +693,15 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
     });
 
     // Card 1: Typography & Font
-    let selected_preset = FONT_PRESETS
+    let presets: Vec<_> = available_presets()
         .iter()
-        .find(|p| p.value == app.settings.terminal_font_family)
-        .cloned();
+        .copied()
+        .map(FontPresetOption)
+        .collect();
+    let selected_preset = presets
+        .iter()
+        .copied()
+        .find(|preset| preset.0 == app.terminal_font.name());
     let lh_seg = segmented_control(
         palette,
         vec![
@@ -768,13 +742,9 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
         palette,
         column![
             card_heading("Typography & Font", palette),
-            modern_dropdown(
-                "Font preset",
-                FONT_PRESETS.to_vec(),
-                selected_preset,
-                palette,
-                |opt| Message::SetTerminalFontPreset(opt.value.to_string()),
-            ),
+            modern_dropdown("Font preset", presets, selected_preset, palette, |opt| {
+                Message::SetTerminalFontPreset(format!("{}, monospace", opt.0))
+            },),
             modern_field(
                 "Font family",
                 false,
