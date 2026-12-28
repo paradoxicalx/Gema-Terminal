@@ -4,13 +4,13 @@
 //! selection cannot scroll, and does not tell how far it is scrolled, which the
 //! line numbers have to know. This widget uses the same text engine.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::advanced::graphics::text::Editor as RawEditor;
 use iced::advanced::input_method::{self, InputMethod};
-use iced::advanced::text::editor::{Cursor, Line, Selection};
+use iced::advanced::text::editor::{Cursor, Line, Position, Selection};
 use iced::advanced::text::{self, Editor as _, Highlighter as _, Renderer as _};
 use iced::advanced::widget::{self, operation, tree, Tree};
 use iced::advanced::{layout, mouse, renderer, Clipboard, Layout, Renderer as _, Shell, Widget};
@@ -23,12 +23,16 @@ use crate::editor_commands::LineEdit;
 use crate::views::code_highlight::{format_code_highlight, CodeHighlightSettings, CodeHighlighter};
 
 /// Width of a character compared to the font size, as good as all fonts have it.
-const MONOSPACE_ADVANCE: f32 = 0.605;
+pub const MONOSPACE_ADVANCE: f32 = 0.605;
 const BLINK: Duration = Duration::from_millis(500);
 const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The text of an editor with its cursor and scroll position.
-pub struct EditorContent(RefCell<RawEditor>);
+pub struct EditorContent {
+    raw: RefCell<RawEditor>,
+    /// The next layout shows the cursor in the middle if it is out of view.
+    centers_cursor: Cell<bool>,
+}
 
 /// The part of a text that is in view, in lines and parts of lines.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,27 +43,79 @@ pub struct VisibleLines {
 
 impl EditorContent {
     pub fn with_text(text: &str) -> Self {
-        Self(RefCell::new(RawEditor::with_text(text)))
+        Self {
+            raw: RefCell::new(RawEditor::with_text(text)),
+            centers_cursor: Cell::new(false),
+        }
     }
 
     pub fn perform(&mut self, action: Action) {
-        self.0.get_mut().perform(action);
+        self.raw.get_mut().perform(action);
     }
 
     pub fn move_to(&mut self, cursor: Cursor) {
-        self.0.get_mut().move_to(cursor);
+        self.raw.get_mut().move_to(cursor);
+    }
+
+    /// Selects from `start` to `end` and brings the end into view.
+    pub fn select_and_show(&mut self, start: Position, end: Position) {
+        // The text engine only looks for a cursor that has moved.
+        for position in [start, end] {
+            self.move_to(Cursor {
+                position,
+                selection: Some(start),
+            });
+        }
+        self.centers_cursor.set(true);
+    }
+
+    fn lay_out(
+        &self,
+        size: Size,
+        font_size: f32,
+        line_height: f32,
+        wrap: bool,
+        highlighter: &mut CodeHighlighter,
+    ) {
+        let mut editor = self.raw.borrow_mut();
+        let mut update = |editor: &mut RawEditor| {
+            editor.update(
+                size,
+                Font::MONOSPACE,
+                Pixels(font_size),
+                text::LineHeight::Absolute(Pixels(line_height)),
+                if wrap {
+                    text::Wrapping::WordOrGlyph
+                } else {
+                    text::Wrapping::None
+                },
+                highlighter,
+            );
+            let scroll = editor.buffer().scroll();
+            (scroll.line, scroll.vertical)
+        };
+        let scroll = editor.buffer().scroll();
+        let before = (scroll.line, scroll.vertical);
+        let after = update(&mut editor);
+        // The text engine scrolls no further than to the edge of the view.
+        if self.centers_cursor.take() && after != before {
+            let half = (size.height / line_height / 2.0) as i32;
+            let lines = if after > before { half } else { -half };
+            editor.perform(Action::Scroll { lines });
+            update(&mut editor);
+        }
     }
 
     pub fn cursor(&self) -> Cursor {
-        self.0.borrow().cursor()
+        self.raw.borrow().cursor()
     }
 
     pub fn line_count(&self) -> usize {
-        self.0.borrow().line_count()
+        self.raw.borrow().line_count()
     }
 
     pub fn line(&self, index: usize) -> Option<Line<'static>> {
-        self.0.borrow().line(index).map(|line| Line {
+        self.raw.borrow().line(index).map(|line| Line {
             text: line.text.into_owned().into(),
             ending: line.ending,
         })
@@ -70,7 +126,7 @@ impl EditorContent {
     }
 
     pub fn text(&self) -> String {
-        let editor = self.0.borrow();
+        let editor = self.raw.borrow();
         let count = editor.line_count();
         let mut text = String::new();
         for index in 0..count {
@@ -86,7 +142,7 @@ impl EditorContent {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        self.0.borrow().copy().filter(|text| !text.is_empty())
+        self.raw.borrow().copy().filter(|text| !text.is_empty())
     }
 
     /// Replaces the bytes from `start` to `end`. Both must be outside of line breaks.
@@ -99,8 +155,8 @@ impl EditorContent {
         self.perform(Action::Edit(Edit::Paste(Arc::new(new.to_string()))));
     }
 
-    fn position_at(&self, offset: usize) -> iced::advanced::text::editor::Position {
-        let editor = self.0.borrow();
+    fn position_at(&self, offset: usize) -> Position {
+        let editor = self.raw.borrow();
         let mut rest = offset;
         let last = editor.line_count().saturating_sub(1);
         for index in 0..last {
@@ -108,7 +164,7 @@ impl EditorContent {
                 break;
             };
             if rest <= line.text.len() {
-                return iced::advanced::text::editor::Position {
+                return Position {
                     line: index,
                     column: rest,
                 };
@@ -116,7 +172,7 @@ impl EditorContent {
             rest = rest.saturating_sub(line.text.len() + ending_text(line.ending).len());
         }
         let length = editor.line(last).map_or(0, |line| line.text.len());
-        iced::advanced::text::editor::Position {
+        Position {
             line: last,
             column: rest.min(length),
         }
@@ -137,7 +193,7 @@ impl EditorContent {
         }
         let last = edit.first + edit.removed.saturating_sub(1);
         let end = self.line(last).map_or(0, |line| line.text.len());
-        let position = |line, column| iced::advanced::text::editor::Position { line, column };
+        let position = |line, column| Position { line, column };
         self.move_to(Cursor {
             position: position(last, end),
             selection: Some(position(edit.first, 0)),
@@ -155,7 +211,7 @@ impl EditorContent {
     }
 
     pub fn visible_lines(&self) -> VisibleLines {
-        let height = self.0.borrow().bounds().height;
+        let height = self.raw.borrow().bounds().height;
         let rows = self.rows_in_view();
         let Some((first, top, tall)) = rows.first().copied() else {
             return VisibleLines {
@@ -178,7 +234,7 @@ impl EditorContent {
 
     /// Line, top and height of everything in view. Wrapped lines are higher.
     fn rows_in_view(&self) -> Vec<(usize, f32, f32)> {
-        let editor = self.0.borrow();
+        let editor = self.raw.borrow();
         let height = editor.bounds().height;
         let buffer = editor.buffer();
         let row = buffer.metrics().line_height;
@@ -200,7 +256,7 @@ impl EditorContent {
     /// count as one row, so that wrapped text may need another step.
     pub fn scroll_to_line(&mut self, target: usize) {
         let rows = {
-            let editor = self.0.borrow();
+            let editor = self.raw.borrow();
             let buffer = editor.buffer();
             let top = buffer.scroll().line;
             let rows: usize = buffer
@@ -222,14 +278,14 @@ impl EditorContent {
     }
 
     fn is_selected(&self, position: Point) -> bool {
-        match self.0.borrow().selection() {
+        match self.raw.borrow().selection() {
             Selection::Range(areas) => areas.iter().any(|area| area.contains(position)),
             Selection::Caret(_) => false,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
+        self.raw.borrow().is_empty()
     }
 }
 
@@ -259,6 +315,7 @@ fn drag_target(pointer: Point, size: Size, line_height: f32) -> (i32, Point) {
 }
 
 pub struct CodeEditor<'a, Message> {
+    pub id: widget::Id,
     pub content: &'a EditorContent,
     pub font_size: f32,
     pub line_height: f32,
@@ -333,7 +390,7 @@ impl operation::Focusable for State {
 
 impl<Message> CodeEditor<'_, Message> {
     fn highlight_text(&self, state: &State, theme: &iced::Theme) {
-        self.content.0.borrow_mut().highlight(
+        self.content.raw.borrow_mut().highlight(
             Font::MONOSPACE,
             &mut *state.highlighter.borrow_mut(),
             |highlight| format_code_highlight(highlight, theme),
@@ -480,7 +537,7 @@ impl<Message> CodeEditor<'_, Message> {
         if !self.accepts_keys || !state.focus.as_ref().is_some_and(|f| f.window_focused) {
             return InputMethod::Disabled;
         }
-        let position = match self.content.0.borrow().selection() {
+        let position = match self.content.raw.borrow().selection() {
             Selection::Caret(position) => position,
             Selection::Range(areas) => areas.first().copied().unwrap_or_default().position(),
         };
@@ -530,16 +587,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CodeEditor<'_, Me
             state.settings = self.highlight;
         }
         let size = limits.width(self.width).height(Length::Fill).max();
-        self.content.0.borrow_mut().update(
+        self.content.lay_out(
             size,
-            Font::MONOSPACE,
-            Pixels(self.font_size),
-            text::LineHeight::Absolute(Pixels(self.line_height)),
-            if self.wrap {
-                text::Wrapping::WordOrGlyph
-            } else {
-                text::Wrapping::None
-            },
+            self.font_size,
+            self.line_height,
+            self.wrap,
             highlighter,
         );
         layout::Node::new(size)
@@ -689,7 +741,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CodeEditor<'_, Me
                 ..bounds
             };
             renderer.fill_editor(
-                &self.content.0.borrow(),
+                &self.content.raw.borrow(),
                 bounds.position(),
                 self.style.value,
                 clip,
@@ -697,7 +749,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CodeEditor<'_, Me
         }
 
         let offset = bounds.position() - Point::ORIGIN;
-        match self.content.0.borrow().selection() {
+        match self.content.raw.borrow().selection() {
             Selection::Caret(position) => {
                 let caret = Rectangle::new(position + offset, Size::new(1.0, self.line_height));
                 let shown = state.focus.as_ref().is_some_and(Focus::shows_cursor);
@@ -739,7 +791,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for CodeEditor<'_, Me
         operation: &mut dyn widget::Operation,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        operation.focusable(None, layout.bounds(), state);
+        operation.focusable(Some(&self.id), layout.bounds(), state);
     }
 }
 
@@ -824,7 +876,6 @@ impl<'a, Message: 'a> From<LineNumbers<'a>> for Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced::advanced::text::editor::Position;
 
     fn laid_out(text: &str, size: Size, wrap: bool) -> EditorContent {
         let content = EditorContent::with_text(text);
@@ -837,7 +888,7 @@ mod tests {
             language: crate::views::code_highlight::CodeLanguage::PlainText,
             dark: true,
         };
-        content.0.borrow_mut().update(
+        content.raw.borrow_mut().update(
             size,
             Font::MONOSPACE,
             Pixels(13.0),
@@ -889,7 +940,7 @@ mod tests {
         lay_out(&content, size, true);
         assert_eq!(content.line_tops()[0], (0, -20.0));
         content.scroll_to_line(1);
-        assert!(content.0.borrow().buffer().scroll().vertical > 0.0);
+        assert!(content.raw.borrow().buffer().scroll().vertical > 0.0);
     }
 
     #[test]

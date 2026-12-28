@@ -65,6 +65,14 @@ impl SftpServer {
     }
 }
 
+/// Where the search found its text: the line and the bytes in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FindMatch {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
 pub struct SftpEditorDoc {
     pub window_id: window::Id,
     pub side: SftpPaneSide,
@@ -82,7 +90,7 @@ pub struct SftpEditorDoc {
     pub line_count: usize,
     pub byte_count: usize,
     pub longest_line_cols: usize,
-    pub cached_find_matches: usize,
+    pub find_matches: Vec<FindMatch>,
     pub show_find: bool,
     pub find_query: String,
     pub find_match_index: usize,
@@ -97,6 +105,13 @@ pub struct SftpEditorDoc {
     /// Texts on their way to the server, with the connection that takes them.
     pub saving: Vec<(u64, String)>,
     history: History,
+}
+
+/// How many characters wide `text` is shown.
+pub fn text_columns(text: &str) -> usize {
+    text.chars().fold(0, |columns, ch| {
+        columns + if ch == '\t' { 4 - (columns % 4) } else { 1 }
+    })
 }
 
 pub const EDITOR_WINDOW_SIZE: Size = Size::new(920.0, 680.0);
@@ -128,7 +143,7 @@ impl SftpEditorDoc {
             line_count: 1,
             byte_count: 0,
             longest_line_cols: 0,
-            cached_find_matches: 0,
+            find_matches: Vec::new(),
             show_find: false,
             find_query: String::new(),
             find_match_index: 0,
@@ -179,11 +194,7 @@ impl SftpEditorDoc {
                 LineEnding::Lf | LineEnding::Cr => 1,
                 LineEnding::None => 0,
             };
-            let mut cols = 0usize;
-            for ch in line.text.chars() {
-                cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
-            }
-            max_cols = max_cols.max(cols);
+            max_cols = max_cols.max(text_columns(&line.text));
         }
         self.line_count = count.max(1);
         self.byte_count = bytes;
@@ -193,15 +204,74 @@ impl SftpEditorDoc {
 
     pub fn refresh_find_matches(&mut self) {
         if !self.show_find || self.find_query.is_empty() {
-            self.cached_find_matches = 0;
+            self.find_matches.clear();
             return;
         }
         let needle = self.find_query.to_ascii_lowercase();
-        self.cached_find_matches = self
-            .content
-            .lines()
-            .map(|line| line.text.to_ascii_lowercase().matches(&needle).count())
-            .sum();
+        self.find_matches.clear();
+        for (line, content) in self.content.lines().enumerate() {
+            let text = content.text.to_ascii_lowercase();
+            let found = text.match_indices(&needle).map(|(start, _)| FindMatch {
+                line,
+                start,
+                end: start + needle.len(),
+            });
+            self.find_matches.extend(found);
+        }
+    }
+
+    /// Searches for `query` and selects the first match from the cursor on.
+    pub fn find(&mut self, query: String) {
+        self.find_query = query;
+        self.find_match_index = 0;
+        self.refresh_find_matches();
+        let (start, _) = self.selected_range();
+        self.select_match(self.first_match_from(start));
+    }
+
+    /// Selects the match after or before the cursor, and starts over at the end.
+    pub fn find_next(&mut self, forward: bool) {
+        let (start, end) = self.selected_range();
+        let index = if forward {
+            self.first_match_from(end)
+        } else {
+            self.find_matches
+                .iter()
+                .rposition(|found| (found.line, found.end) <= start)
+                .unwrap_or(self.find_matches.len().saturating_sub(1))
+        };
+        self.select_match(index);
+    }
+
+    fn first_match_from(&self, place: (usize, usize)) -> usize {
+        self.find_matches
+            .iter()
+            .position(|found| (found.line, found.start) >= place)
+            .unwrap_or(0)
+    }
+
+    fn select_match(&mut self, index: usize) {
+        let Some(&FindMatch { line, start, end }) = self.find_matches.get(index) else {
+            return;
+        };
+        self.find_match_index = index;
+        self.history.end_step();
+        self.content.select_and_show(
+            Position {
+                line,
+                column: start,
+            },
+            Position { line, column: end },
+        );
+    }
+
+    /// Line and column where the selection starts and ends.
+    fn selected_range(&self) -> ((usize, usize), (usize, usize)) {
+        let cursor = self.content.cursor();
+        let place = |position: Position| (position.line, position.column);
+        let position = place(cursor.position);
+        let anchor = cursor.selection.map_or(position, place);
+        (position.min(anchor), position.max(anchor))
     }
 
     /// Runs an action of the text area.

@@ -3524,6 +3524,17 @@ pub fn modern_input_resting<'a>(
     secure: bool,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
+    resting_text_input(placeholder, value, palette, secure, on_input).into()
+}
+
+/// `modern_input_resting` for inputs that need more, such as an ID.
+pub fn resting_text_input<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    palette: Palette,
+    secure: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> text_input::TextInput<'a, Message> {
     text_input(placeholder, value)
         .secure(secure)
         .on_input(on_input)
@@ -3555,7 +3566,6 @@ pub fn modern_input_resting<'a>(
                 selection: palette.selection_bg,
             }
         })
-        .into()
 }
 
 pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {

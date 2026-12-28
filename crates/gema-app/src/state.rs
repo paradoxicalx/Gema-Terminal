@@ -17413,22 +17413,23 @@ impl GemaApp {
                         ed.find_match_index = 0;
                     }
                     ed.refresh_find_matches();
+                    return operation::focus(if ed.show_find {
+                        crate::views::sftp::editor_find_id(win_id)
+                    } else {
+                        crate::views::sftp::editor_text_id(win_id)
+                    });
                 }
             }
             Message::SftpEditorFindQuery(win_id, q) => {
                 if let Some(ed) = self.sftp_editor_mut(win_id) {
-                    ed.find_query = q;
-                    ed.find_match_index = 0;
-                    ed.refresh_find_matches();
+                    ed.find(q);
+                    return crate::views::sftp::scroll_sideways_to_match(ed);
                 }
             }
             Message::SftpEditorFindStep(win_id, delta) => {
                 if let Some(ed) = self.sftp_editor_mut(win_id) {
-                    if !ed.find_query.is_empty() && ed.cached_find_matches > 0 {
-                        let total = ed.cached_find_matches;
-                        let idx = (ed.find_match_index as isize + delta).rem_euclid(total as isize);
-                        ed.find_match_index = idx as usize;
-                    }
+                    ed.find_next(delta > 0);
+                    return crate::views::sftp::scroll_sideways_to_match(ed);
                 }
             }
             Message::SftpEditorZoom(win_id, delta) => {
@@ -23660,43 +23661,277 @@ mod tests {
         (app, window, temp)
     }
 
+    /// Runs the real view of an editor window without a screen.
+    struct EditorDriver {
+        window: window::Id,
+        renderer: iced::Renderer,
+        cache: iced_test::runtime::user_interface::Cache,
+    }
+
+    impl EditorDriver {
+        const SIZE: Size = Size::new(920.0, 680.0);
+
+        fn new(window: window::Id) -> Self {
+            let renderer = iced::futures::executor::block_on(
+                <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                    iced::Font::MONOSPACE,
+                    iced::Pixels(14.0),
+                    Some("tiny-skia"),
+                ),
+            )
+            .expect("headless renderer");
+            Self {
+                window,
+                renderer,
+                cache: Default::default(),
+            }
+        }
+
+        fn with_ui<T>(
+            &mut self,
+            app: &GemaApp,
+            action: impl FnOnce(
+                &mut iced_test::runtime::UserInterface<'_, Message, iced::Theme, iced::Renderer>,
+                &mut iced::Renderer,
+            ) -> T,
+        ) -> T {
+            let mut ui = iced_test::runtime::UserInterface::build(
+                app.view_window(self.window),
+                Self::SIZE,
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            );
+            let result = action(&mut ui, &mut self.renderer);
+            self.cache = ui.into_cache();
+            result
+        }
+
+        /// Sends an event and applies the messages that it causes.
+        fn send(&mut self, app: &mut GemaApp, position: Point, event: &iced::Event) {
+            let mut messages = Vec::new();
+            self.with_ui(app, |ui, renderer| {
+                let _ = ui.update(
+                    std::slice::from_ref(event),
+                    iced::advanced::mouse::Cursor::Available(position),
+                    renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut messages,
+                );
+            });
+            for message in messages {
+                self.update(app, message);
+            }
+        }
+
+        /// Applies a message with what it does to widgets, such as moving the focus.
+        fn update(&mut self, app: &mut GemaApp, message: Message) {
+            use iced::futures::{FutureExt, StreamExt};
+            use iced_test::runtime::{task, Action};
+
+            let Some(mut actions) = task::into_stream(app.update(message)) else {
+                return;
+            };
+            while let Some(Some(action)) = actions.next().now_or_never() {
+                if let Action::Widget(mut operation) = action {
+                    self.with_ui(app, |ui, renderer| ui.operate(renderer, &mut *operation));
+                }
+            }
+        }
+
+        fn press(&mut self, app: &mut GemaApp, key: keyboard::Key, text: Option<&str>) {
+            let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::NONE,
+                text: text.map(Into::into),
+                repeat: false,
+            });
+            self.send(app, Point::ORIGIN, &event);
+        }
+
+        fn type_keys(&mut self, app: &mut GemaApp, text: &str) {
+            for ch in text.chars() {
+                let ch = ch.to_string();
+                self.press(app, keyboard::Key::Character(ch.as_str().into()), Some(&ch));
+            }
+        }
+
+        /// How far the text is scrolled to the right.
+        fn scrolled_right(&mut self, app: &GemaApp) -> f32 {
+            struct Furthest(f32);
+            impl iced::advanced::widget::Operation for Furthest {
+                fn traverse(
+                    &mut self,
+                    operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+                ) {
+                    operate(self);
+                }
+                fn scrollable(
+                    &mut self,
+                    _id: Option<&WidgetId>,
+                    _bounds: iced::Rectangle,
+                    _content_bounds: iced::Rectangle,
+                    translation: iced::Vector,
+                    _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+                ) {
+                    self.0 = self.0.max(translation.x);
+                }
+            }
+            let mut furthest = Furthest(0.0);
+            self.with_ui(app, |ui, renderer| ui.operate(renderer, &mut furthest));
+            furthest.0
+        }
+    }
+
     /// Runs `steps` against the real view of the editor window. Each step is a
     /// mouse position and the events to send there; messages are applied after it.
     fn drive_editor(app: &mut GemaApp, window: window::Id, steps: &[(Point, iced::Event)]) {
-        use iced::advanced::{clipboard, mouse::Cursor};
-        use iced_test::runtime::{user_interface::Cache, UserInterface};
-
-        let size = Size::new(920.0, 680.0);
-        let mut renderer = iced::futures::executor::block_on(
-            <iced::Renderer as iced::advanced::renderer::Headless>::new(
-                iced::Font::MONOSPACE,
-                iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ),
-        )
-        .expect("headless renderer");
-        let mut cache = Cache::default();
+        let mut driver = EditorDriver::new(window);
         for (position, event) in steps {
-            let mut messages = Vec::new();
-            {
-                let view = app.view_window(window);
-                let mut ui = UserInterface::build(view, size, cache, &mut renderer);
-                let _ = ui.update(
-                    std::slice::from_ref(event),
-                    Cursor::Available(*position),
-                    &mut renderer,
-                    &mut clipboard::Null,
-                    &mut messages,
-                );
-                cache = ui.into_cache();
-            }
-            for message in messages {
-                let _ = app.update(message);
-            }
+            driver.send(app, *position, event);
         }
         // Lays the last changes out.
-        let view = app.view_window(window);
-        let _ = UserInterface::build(view, size, cache, &mut renderer);
+        driver.with_ui(app, |_, _| {});
+    }
+
+    /// The line of the selected match, which has to be in view with lines around it.
+    fn shown_match(driver: &mut EditorDriver, app: &GemaApp, expected: &str) -> usize {
+        driver.with_ui(app, |_, _| {});
+        let content = &app.sftp_editors[0].content;
+        assert_eq!(content.selected_text().as_deref(), Some(expected));
+        let line = content.cursor().position.line;
+        let view = content.visible_lines();
+        let above = line as f32 - view.top;
+        assert!(
+            above >= 3.0 && above <= view.count - 4.0,
+            "line {line} is not well in view: {view:?}"
+        );
+        line
+    }
+
+    #[test]
+    fn searching_selects_the_match_and_scrolls_to_it() {
+        let text: Vec<String> = (0..300)
+            .map(|i| match i {
+                100 | 200 | 250 => format!("{} Needle {i}", "é wrapped".repeat(30)),
+                _ => format!("line {i} {}", "word ".repeat(i % 40)),
+            })
+            .collect();
+        let (mut app, window, _temp) = app_with_editor("long.txt", &text.join("\n"));
+        let mut driver = EditorDriver::new(window);
+        driver.update(&mut app, Message::SftpEditorToggleFind(window));
+        for query in ["n", "need", "needle"] {
+            driver.update(
+                &mut app,
+                Message::SftpEditorFindQuery(window, query.to_string()),
+            );
+        }
+        assert_eq!(shown_match(&mut driver, &app, "Needle"), 100);
+        for (step, line) in [(1, 200), (1, 250), (1, 100), (-1, 250), (-1, 200)] {
+            driver.update(&mut app, Message::SftpEditorFindStep(window, step));
+            assert_eq!(shown_match(&mut driver, &app, "Needle"), line);
+        }
+
+        // It comes back after the text was scrolled away from it.
+        driver.update(
+            &mut app,
+            Message::SftpEditorFindQuery(window, "needle 200".to_string()),
+        );
+        app.sftp_editors[0].content.scroll_to_line(0);
+        driver.with_ui(&app, |_, _| {});
+        driver.update(&mut app, Message::SftpEditorFindStep(window, 1));
+        assert_eq!(shown_match(&mut driver, &app, "Needle 200"), 200);
+        assert!(!app.sftp_editors[0].dirty);
+    }
+
+    #[test]
+    fn searching_goes_on_from_the_cursor() {
+        let (mut app, window, _temp) = app_with_editor("a.txt", "ab ab\nab\nab");
+        let selected = |app: &GemaApp| {
+            let ed = &app.sftp_editors[0];
+            let cursor = ed.content.cursor();
+            let start = cursor.selection.expect("a match is selected");
+            (start.line, start.column, ed.find_match_index)
+        };
+        let click_on_line = |app: &mut GemaApp, line| {
+            app.sftp_editors[0]
+                .content
+                .perform(text_editor::Action::Move(
+                    text_editor::Motion::DocumentStart,
+                ));
+            for _ in 0..line {
+                app.sftp_editors[0]
+                    .content
+                    .perform(text_editor::Action::Move(text_editor::Motion::Down));
+            }
+        };
+        drive_editor(&mut app, window, &[]);
+        click_on_line(&mut app, 1);
+        let _ = app.update(Message::SftpEditorToggleFind(window));
+        let _ = app.update(Message::SftpEditorFindQuery(window, "ab".into()));
+        assert_eq!(selected(&app), (1, 0, 2));
+        let _ = app.update(Message::SftpEditorFindStep(window, -1));
+        assert_eq!(selected(&app), (0, 3, 1));
+        click_on_line(&mut app, 2);
+        let _ = app.update(Message::SftpEditorFindStep(window, 1));
+        assert_eq!(selected(&app), (2, 0, 3));
+
+        // Nothing found: the selection stays.
+        let _ = app.update(Message::SftpEditorFindQuery(window, "abc".into()));
+        let _ = app.update(Message::SftpEditorFindStep(window, 1));
+        assert_eq!(selected(&app), (2, 0, 0));
+    }
+
+    #[test]
+    fn searching_scrolls_sideways_when_lines_are_not_wrapped() {
+        let text = format!("start\n{}needle", "x".repeat(400));
+        let (mut app, window, _temp) = app_with_editor("wide.txt", &text);
+        run(&mut app, window, EditorCommand::ToggleWrap);
+        let mut driver = EditorDriver::new(window);
+        driver.update(&mut app, Message::SftpEditorToggleFind(window));
+        driver.update(
+            &mut app,
+            Message::SftpEditorFindQuery(window, "needle".into()),
+        );
+        let right = driver.scrolled_right(&app);
+        // 400 characters of 8.2 pixels, less the 830 pixels in view.
+        assert!((2450.0..3280.0).contains(&right), "{right}");
+        driver.update(
+            &mut app,
+            Message::SftpEditorFindQuery(window, "start".into()),
+        );
+        assert_eq!(driver.scrolled_right(&app), 0.0);
+    }
+
+    #[test]
+    fn find_takes_the_keyboard_and_gives_it_back() {
+        let (mut app, window, _temp) = app_with_editor("a.txt", "abc\nabc");
+        let mut driver = EditorDriver::new(window);
+        let on_text = Point::new(300.0, 300.0);
+        let click = mouse::Event::ButtonPressed(mouse::Button::Left);
+        driver.send(&mut app, on_text, &iced::Event::Mouse(click));
+
+        driver.update(
+            &mut app,
+            Message::SftpEditorCommand(window, EditorCommand::Find),
+        );
+        driver.type_keys(&mut app, "bc");
+        let ed = &app.sftp_editors[0];
+        assert_eq!((ed.find_query.as_str(), ed.dirty), ("bc", false));
+        let line = |app: &GemaApp| app.sftp_editors[0].content.cursor().position.line;
+        let first = line(&app);
+        let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
+        driver.press(&mut app, enter, None);
+        assert_ne!(line(&app), first, "Enter goes to the next match");
+
+        // Typing goes on in the text once the search is closed.
+        driver.update(&mut app, Message::SftpEditorToggleFind(window));
+        driver.type_keys(&mut app, "X");
+        assert!(app.sftp_editors[0].content.text().contains("aX"));
     }
 
     #[test]

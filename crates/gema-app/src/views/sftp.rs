@@ -14,15 +14,15 @@ use iced::widget::{
 };
 use iced::{
     mouse, window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Point,
-    Rectangle, Size,
+    Rectangle, Size, Task,
 };
 
-use crate::code_editor::{CodeEditor, EditorContent, LineNumbers};
+use crate::code_editor::{CodeEditor, EditorContent, LineNumbers, MONOSPACE_ADVANCE};
 use crate::icons;
 use crate::input::{editor_shortcut, match_editor_shortcut, EditorCommand};
 use crate::os_badge::view_os_badge;
 use crate::session_bridge::SftpPaneSide;
-use crate::sftp_editor::SftpEditorDoc;
+use crate::sftp_editor::{text_columns, SftpEditorDoc};
 use crate::state::{
     entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpModalState,
     SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
@@ -31,9 +31,9 @@ use crate::theme::{Palette, ThemeMode};
 use crate::views::code_highlight::{CodeHighlightSettings, CodeLanguage};
 use crate::views::{
     centered_icon, dialog_shell, dropdown_menu_card, field_card_style, h_divider, modern_field,
-    modern_input_resting, modern_scrollable, modern_scrollable_horizontal, modern_toggler,
-    pill_btn, search_input_box, toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider,
-    FONT_MEDIUM, FONT_SEMIBOLD,
+    modern_scrollable, modern_scrollable_horizontal, modern_toggler, pill_btn, resting_text_input,
+    search_input_box, toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider, FONT_MEDIUM,
+    FONT_SEMIBOLD,
 };
 
 pub fn view_sftp_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -2426,7 +2426,7 @@ pub fn view_sftp_editor_window<'a>(
         let total_matches = if editor.find_query.is_empty() {
             0
         } else {
-            editor.cached_find_matches
+            editor.find_matches.len()
         };
         let match_label = if editor.find_query.is_empty() {
             "0 matches".to_string()
@@ -2442,13 +2442,17 @@ pub fn view_sftp_editor_window<'a>(
         let find_bar = container(
             row![
                 icons::icon(icons::SEARCH, 13.5, palette.fg_muted),
-                container(modern_input_resting(
-                    "Find in file…",
-                    &editor.find_query,
-                    palette,
-                    false,
-                    move |q| Message::SftpEditorFindQuery(win_id, q),
-                ))
+                container(
+                    resting_text_input(
+                        "Find in file…",
+                        &editor.find_query,
+                        palette,
+                        false,
+                        move |q| Message::SftpEditorFindQuery(win_id, q),
+                    )
+                    .id(editor_find_id(win_id))
+                    .on_submit(Message::SftpEditorFindStep(win_id, 1)),
+                )
                 .width(Length::Fixed(240.0)),
                 text(match_label)
                     .size(11.5)
@@ -2547,6 +2551,7 @@ pub fn view_sftp_editor_window<'a>(
     });
 
     let editor_widget = CodeEditor {
+        id: editor_text_id(win_id),
         content: &editor.content,
         font_size: editor.font_size,
         line_height: metrics.line_height,
@@ -2590,6 +2595,7 @@ pub fn view_sftp_editor_window<'a>(
                 left: 12.0,
             });
         modern_scrollable_horizontal(code_wrap, palette)
+            .id(editor_scroll_id(win_id))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -3106,6 +3112,55 @@ fn visual_line_columns(line: &str) -> usize {
         }
     }
     cols
+}
+
+pub(crate) fn editor_find_id(window: window::Id) -> iced::widget::Id {
+    format!("editor-find-{window}").into()
+}
+
+pub(crate) fn editor_text_id(window: window::Id) -> iced::widget::Id {
+    format!("editor-text-{window}").into()
+}
+
+fn editor_scroll_id(window: window::Id) -> iced::widget::Id {
+    format!("editor-scroll-{window}").into()
+}
+
+/// Lines that are not wrapped can hide the current match on the right.
+pub(crate) fn scroll_sideways_to_match(editor: &SftpEditorDoc) -> Task<Message> {
+    let Some(found) = editor.find_matches.get(editor.find_match_index) else {
+        return Task::none();
+    };
+    let Some(line) = editor
+        .content
+        .line(found.line)
+        .filter(|_| !editor.wrap_lines)
+    else {
+        return Task::none();
+    };
+    let view = compute_editor_layout_metrics_from_cols(
+        editor.longest_line_cols,
+        editor.line_count,
+        editor.font_size,
+        editor.window_width,
+        editor.wrap_lines,
+    )
+    .viewport_code_width;
+    let right_of =
+        |end| text_columns(&line.text[..end]) as f32 * editor.font_size * MONOSPACE_ADVANCE;
+    let (left, right) = (right_of(found.start), right_of(found.end));
+    let x = if right <= view {
+        0.0
+    } else {
+        (left + right - view) / 2.0
+    };
+    iced::widget::operation::scroll_to(
+        editor_scroll_id(editor.window_id),
+        scrollable::AbsoluteOffset {
+            x: Some(x),
+            y: None,
+        },
+    )
 }
 
 fn compute_editor_layout_metrics_from_cols(
