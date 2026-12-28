@@ -2247,7 +2247,11 @@ pub fn view_sftp_editor_window<'a>(
     let (stacked_header, max_name_chars, max_path_chars) =
         editor_header_char_limits(editor.window_width, editor.is_local);
     let display_filename = truncate_middle_ellipsis(&editor.filename, max_name_chars);
-    let display_path = truncate_middle_ellipsis(&editor.path, max_path_chars);
+    let full_path = match &editor.server {
+        Some(server) => format!("{}: {}", server.label, editor.path),
+        None => editor.path.clone(),
+    };
+    let display_path = truncate_middle_ellipsis(&full_path, max_path_chars);
 
     let mut title_row = row![
         icons::icon(icons::FILE_TEXT, 18.0, palette.primary_blue),

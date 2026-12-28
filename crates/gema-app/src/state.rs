@@ -118,7 +118,7 @@ use crate::session_bridge::{
     VncTunnelPlan,
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
-use crate::sftp_editor::{SftpEditorDoc, EDITOR_WINDOW_SIZE};
+use crate::sftp_editor::{SftpEditorDoc, SftpServer, EDITOR_WINDOW_SIZE};
 use crate::terminal_font::TerminalFont;
 use crate::terminal_view::TerminalMessage;
 use crate::theme::{resolve_terminal_theme, TerminalThemeDef, ThemeMode, TERMINAL_THEMES};
@@ -1341,6 +1341,8 @@ pub fn entry_kind_label(entry: &FileEntry) -> String {
 
 pub struct SftpPaneState {
     pub mode: SftpPaneMode,
+    /// The server of the connection that was started last.
+    pub server: Option<SftpServer>,
     pub generation: u64,
     pub current_path: String,
     pub path_input: String,
@@ -1368,10 +1370,19 @@ pub struct SftpPaneState {
 }
 
 impl SftpPaneState {
+    /// The server that takes commands now.
+    fn connected_server(&self) -> Option<&SftpServer> {
+        match self.mode {
+            SftpPaneMode::Remote { .. } => self.server.as_ref(),
+            _ => None,
+        }
+    }
+
     fn new_local(home_dir: &Path) -> Self {
         let initial = home_dir.to_string_lossy().to_string();
         Self {
             mode: SftpPaneMode::Local,
+            server: None,
             generation: 0,
             current_path: initial.clone(),
             path_input: initial,
@@ -1402,6 +1413,7 @@ impl SftpPaneState {
     fn new_disconnected() -> Self {
         Self {
             mode: SftpPaneMode::Disconnected,
+            server: None,
             generation: 0,
             current_path: String::new(),
             path_input: String::new(),
@@ -16999,11 +17011,15 @@ impl GemaApp {
                         self.sftp_close_pane_transport(side);
                         self.sftp.next_generation += 1;
                         let gen_id = self.sftp.next_generation;
+                        let route = jumps.iter().map(|hop| &hop.config.connection);
+                        let server =
+                            SftpServer::new(host.label.clone(), route.chain([&config.connection]));
                         let pane = self.sftp.pane_mut(side);
                         pane.mode = SftpPaneMode::Connecting {
                             host_id: host.id.clone(),
                             host_label: host.label.clone(),
                         };
+                        pane.server = Some(server);
                         pane.generation = gen_id;
                         pane.entries.clear();
                         pane.selected_path = None;
@@ -17529,10 +17545,15 @@ impl GemaApp {
         text: String,
         is_local: bool,
     ) -> Task<Message> {
+        let server = if is_local {
+            None
+        } else {
+            self.sftp.pane(side).connected_server().cloned()
+        };
         if let Some(existing) = self
             .sftp_editors
             .iter()
-            .find(|e| e.side == side && e.path == path && e.is_local == is_local)
+            .find(|e| e.shows(side, &path, server.as_ref()))
         {
             return window::gain_focus(existing.window_id);
         }
@@ -17547,7 +17568,8 @@ impl GemaApp {
             platform_specific: gema_window_platform_specific(),
             ..window::Settings::default()
         });
-        let doc = SftpEditorDoc::new(window_id, side, path, filename, text, is_local);
+        let mut doc = SftpEditorDoc::new(window_id, side, path, filename, text, is_local);
+        doc.server = server;
         self.sftp_editors.push(doc);
         open_task.discard()
     }
@@ -17667,11 +17689,11 @@ impl GemaApp {
             return;
         }
         let pane = self.sftp.pane(ed.side);
-        let connection = match pane.mode {
-            SftpPaneMode::Remote { .. } => pane.cmd_tx.as_ref(),
-            _ => None,
-        };
-        let Some(connection) = connection else {
+        if let Err(refusal) = ed.check_server(pane.connected_server()) {
+            ed.error = Some(refusal);
+            return;
+        }
+        let Some(connection) = pane.cmd_tx.as_ref() else {
             ed.error = Some("Remote SFTP session is disconnected".to_string());
             return;
         };
@@ -17740,10 +17762,11 @@ impl GemaApp {
                 }
             }
             SftpPaneMode::Remote { .. } => {
+                let server = self.sftp.pane(side).connected_server();
                 if let Some(existing) = self
                     .sftp_editors
                     .iter()
-                    .find(|e| e.side == side && e.path == entry.path && !e.is_local)
+                    .find(|e| !e.is_local && e.shows(side, &entry.path, server))
                 {
                     return window::gain_focus(existing.window_id);
                 }
@@ -23881,6 +23904,7 @@ mod tests {
             host_id: "h".into(),
             host_label: "h".into(),
         };
+        pane.server = Some(SftpServer::new("h".into(), []));
         pane.cmd_tx = Some(tx);
         pane.generation = 7;
         let _ =
@@ -23908,6 +23932,132 @@ mod tests {
         let _ = app.update(Message::SftpEditorSaveAndClose(window));
         let _ = app.update(saved(Ok(())));
         assert_eq!(app.sftp_editors.len(), 1, "saved and closed");
+    }
+
+    /// Saves a host at `address`; nothing listens there.
+    fn sftp_test_host(app: &mut GemaApp, id: Option<String>, address: &str) -> String {
+        let host = app.store.save_host(HostInput {
+            id,
+            label: address.into(),
+            address: address.into(),
+            port: Some(1),
+            username: Some("me".into()),
+            ..HostInput::default()
+        });
+        app.refresh_vault();
+        host.unwrap().id
+    }
+
+    /// Connects the right pane to `host` and returns what is sent to that server.
+    fn connect_right_pane(
+        app: &mut GemaApp,
+        host: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<SftpCommand> {
+        let side = SftpPaneSide::Right;
+        let _ = app.update(Message::SftpConnectHost(side, host.into()));
+        let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::Bridge(BridgeEvent::SftpConnected {
+            side,
+            generation: app.sftp.right.generation,
+            cmd_tx,
+            cwd: "/".into(),
+            entries: Vec::new(),
+        }));
+        commands
+    }
+
+    /// The right pane's server sends `/r.txt`; returns the window it is shown in.
+    fn open_remote_file(app: &mut GemaApp, text: &str) -> window::Id {
+        let _ = app.update(Message::Bridge(BridgeEvent::SftpFileLoaded {
+            side: SftpPaneSide::Right,
+            generation: app.sftp.right.generation,
+            path: "/r.txt".into(),
+            filename: "r.txt".into(),
+            content: text.into(),
+        }));
+        app.sftp_editors.last().expect("an editor").window_id
+    }
+
+    fn written_text(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<SftpCommand>,
+    ) -> Option<String> {
+        std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| match command {
+            SftpCommand::WriteText { content, .. } => Some(content),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_remote_file_is_never_saved_to_another_server() {
+        let mut app = test_app();
+        let first = sftp_test_host(&mut app, None, "127.0.0.1");
+        let second = sftp_test_host(&mut app, None, "127.0.0.2");
+        let _first_server = connect_right_pane(&mut app, &first);
+        let window = open_remote_file(&mut app, "r");
+        type_text(&mut app, window, "x");
+
+        let mut second_server = connect_right_pane(&mut app, &second);
+        let _ = app.update(Message::SftpEditorSaveAndClose(window));
+        assert_eq!(written_text(&mut second_server), None);
+        let ed = &app.sftp_editors[0];
+        assert!(ed.dirty && ed.saving.is_empty() && !ed.closes_when_saved);
+        assert_eq!(ed.content.text(), "xr");
+        let error = ed.error.as_deref().expect("the refusal is shown");
+        assert!(
+            error.contains("127.0.0.1") && error.contains("127.0.0.2"),
+            "{error}"
+        );
+
+        // Back on its own server, the file can be saved.
+        let mut first_server = connect_right_pane(&mut app, &first);
+        run(&mut app, window, EditorCommand::Save);
+        assert_eq!(written_text(&mut first_server).as_deref(), Some("xr"));
+        assert_eq!(app.sftp_editors[0].error, None);
+    }
+
+    #[tokio::test]
+    async fn a_remote_file_is_not_saved_after_its_host_was_given_another_address() {
+        let mut app = test_app();
+        let host = sftp_test_host(&mut app, None, "127.0.0.1");
+        let _old_server = connect_right_pane(&mut app, &host);
+        let window = open_remote_file(&mut app, "r");
+        type_text(&mut app, window, "x");
+
+        sftp_test_host(&mut app, Some(host.clone()), "127.0.0.2");
+        let mut new_server = connect_right_pane(&mut app, &host);
+        run(&mut app, window, EditorCommand::Save);
+        assert_eq!(written_text(&mut new_server), None);
+        assert!(app.sftp_editors[0].dirty && app.sftp_editors[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_same_path_on_another_server_opens_its_own_editor() {
+        let mut app = test_app();
+        let first = sftp_test_host(&mut app, None, "127.0.0.1");
+        let second = sftp_test_host(&mut app, None, "127.0.0.2");
+        let _first_server = connect_right_pane(&mut app, &first);
+        let _ = open_remote_file(&mut app, "first");
+
+        let mut second_server = connect_right_pane(&mut app, &second);
+        let entry = FileEntry {
+            name: "r.txt".into(),
+            path: "/r.txt".into(),
+            kind: EntryKind::File,
+            size: 6,
+            mode: None,
+            modified_epoch: None,
+        };
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Right, entry));
+        assert!(
+            matches!(second_server.try_recv(), Ok(SftpCommand::ReadText { .. })),
+            "the file is read from the second server"
+        );
+        let window = open_remote_file(&mut app, "second");
+        assert_eq!(app.sftp_editors.len(), 2);
+        assert_eq!(app.sftp_editors[1].content.text(), "second");
+        type_text(&mut app, window, "x");
+        run(&mut app, window, EditorCommand::Save);
+        assert_eq!(written_text(&mut second_server).as_deref(), Some("xsecond"));
     }
 
     #[test]

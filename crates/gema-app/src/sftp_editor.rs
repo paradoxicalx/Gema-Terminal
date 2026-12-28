@@ -1,5 +1,7 @@
 //! A file that is open in an editor window: its text, changes and commands.
 
+use gema_core::credentials::ResolvedConnection;
+use gema_core::domain::ProxyType;
 use iced::advanced::text::editor::{Cursor, Position};
 use iced::widget::text_editor::{Action, Edit, LineEnding};
 use iced::{window, Point, Size};
@@ -11,6 +13,58 @@ use crate::input::EditorCommand;
 use crate::session_bridge::SftpPaneSide;
 use crate::views::code_highlight::{comment_syntax, CodeLanguage};
 
+/// The server behind an SFTP connection. Two connections with the same route
+/// lead to the same server, so a file may be saved through a later one.
+#[derive(Debug, Clone)]
+pub struct SftpServer {
+    pub label: String,
+    /// Every host on the way, the server itself last.
+    route: Vec<SftpHop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SftpHop {
+    host_id: String,
+    address: String,
+    port: u16,
+    username: Option<String>,
+    proxy: Option<(ProxyType, Option<String>, Option<u16>)>,
+}
+
+impl SftpServer {
+    pub fn new<'a>(label: String, route: impl IntoIterator<Item = &'a ResolvedConnection>) -> Self {
+        let route = route
+            .into_iter()
+            .map(|hop| SftpHop {
+                host_id: hop.host_id.clone(),
+                address: hop.host.clone(),
+                port: hop.port,
+                username: hop.username.clone(),
+                proxy: hop
+                    .proxy_type
+                    .map(|kind| (kind, hop.proxy_host.clone(), hop.proxy_port)),
+            })
+            .collect();
+        Self { label, route }
+    }
+
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        self.route == other.route
+    }
+
+    /// Why a file of this server is not saved while its pane shows `other`.
+    fn refusal(&self, other: &Self) -> String {
+        let (own, other_label) = (&self.label, &other.label);
+        let same_host =
+            self.route.last().map(|hop| &hop.host_id) == other.route.last().map(|hop| &hop.host_id);
+        if same_host {
+            format!("Not saved: the connection settings of '{own}' changed after this file was opened. Copy your text and open the file again.")
+        } else {
+            format!("Not saved: this file is from '{own}', but the pane is now connected to '{other_label}'. Connect it to '{own}' again to save.")
+        }
+    }
+}
+
 pub struct SftpEditorDoc {
     pub window_id: window::Id,
     pub side: SftpPaneSide,
@@ -19,6 +73,8 @@ pub struct SftpEditorDoc {
     pub content: EditorContent,
     pub original_text: String,
     pub is_local: bool,
+    /// Where a remote file came from, the only server it is saved to.
+    pub server: Option<SftpServer>,
     pub wrap_lines: bool,
     pub font_size: f32,
     pub window_width: f32,
@@ -64,6 +120,7 @@ impl SftpEditorDoc {
             content,
             original_text: text,
             is_local,
+            server: None,
             wrap_lines: true,
             font_size: 13.5,
             window_width: EDITOR_WINDOW_SIZE.width,
@@ -85,6 +142,29 @@ impl SftpEditorDoc {
         };
         doc.recompute_metrics();
         doc
+    }
+
+    /// Whether this is the file at `path` of `server`, or of this computer.
+    pub fn shows(&self, side: SftpPaneSide, path: &str, server: Option<&SftpServer>) -> bool {
+        let same_place = match (&self.server, server) {
+            (Some(own), Some(other)) => own.is_same_server(other),
+            (None, None) => self.is_local,
+            _ => false,
+        };
+        same_place && self.side == side && self.path == path
+    }
+
+    /// Refuses to save through a connection to any server but the file's own.
+    pub fn check_server(&self, connected: Option<&SftpServer>) -> Result<(), String> {
+        match (&self.server, connected) {
+            (Some(own), Some(other)) if own.is_same_server(other) => Ok(()),
+            (Some(own), Some(other)) => Err(own.refusal(other)),
+            (Some(own), None) => Err(format!(
+                "Not saved: '{0}' is disconnected. Connect the pane to '{0}' again to save.",
+                own.label
+            )),
+            (None, _) => Err("Not saved: the server of this file is unknown.".to_string()),
+        }
     }
 
     pub fn recompute_metrics(&mut self) {
