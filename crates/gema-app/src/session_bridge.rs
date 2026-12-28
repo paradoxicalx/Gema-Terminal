@@ -822,6 +822,13 @@ pub enum BridgeEvent {
         message: String,
         refresh_cwd: bool,
     },
+    /// A file of the editor was written, or not.
+    SftpFileSaved {
+        side: SftpPaneSide,
+        generation: u64,
+        path: String,
+        result: Result<(), String>,
+    },
     SftpFileLoaded {
         side: SftpPaneSide,
         generation: u64,
@@ -1936,23 +1943,13 @@ impl SessionBridge {
                         }
                     }
                     SftpCommand::WriteText { path, content } => {
-                        match client.write_text(&path, &content).await {
-                            Ok(()) => {
-                                let _ = event_tx.send(BridgeEvent::SftpActionDone {
-                                    side,
-                                    generation,
-                                    message: "Saved remote file".to_string(),
-                                    refresh_cwd: true,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(BridgeEvent::SftpError {
-                                    side,
-                                    generation,
-                                    message: err.to_string(),
-                                });
-                            }
-                        }
+                        let result = client.write_text(&path, &content).await;
+                        let _ = event_tx.send(BridgeEvent::SftpFileSaved {
+                            side,
+                            generation,
+                            path,
+                            result: result.map_err(|err| err.to_string()),
+                        });
                     }
                     SftpCommand::Transfer {
                         transfer_id,

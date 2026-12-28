@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ai_files;
+mod code_editor;
+mod editor_commands;
 mod fonts;
 mod icons;
 mod input;
@@ -12,6 +14,7 @@ mod paths;
 mod remote;
 mod session_bridge;
 mod session_logger;
+mod sftp_editor;
 mod shortcuts;
 #[cfg(feature = "smoke-test")]
 mod smoke;

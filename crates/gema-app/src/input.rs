@@ -40,6 +40,115 @@ impl WindowShortcut {
     }
 }
 
+/// What the file editor can do, from its menu or by keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    ToggleComment,
+    Indent,
+    Outdent,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLine,
+    DeleteLine,
+    Format,
+    ToggleWrap,
+    Save,
+    Revert,
+}
+
+/// The keys to show for an editor command on this system.
+pub fn editor_shortcut(command: EditorCommand, is_macos: bool) -> Option<&'static str> {
+    let (macos, others) = match command {
+        EditorCommand::Undo => ("⌘Z", "Ctrl+Z"),
+        EditorCommand::Redo => ("⌘⇧Z", "Ctrl+Y"),
+        EditorCommand::Cut => ("⌘X", "Ctrl+X"),
+        EditorCommand::Copy => ("⌘C", "Ctrl+C"),
+        EditorCommand::Paste => ("⌘V", "Ctrl+V"),
+        EditorCommand::SelectAll => ("⌘A", "Ctrl+A"),
+        EditorCommand::Find => ("⌘F", "Ctrl+F"),
+        EditorCommand::ToggleComment => ("⌘/", "Ctrl+/"),
+        EditorCommand::Indent => ("Tab", "Tab"),
+        EditorCommand::Outdent => ("⇧Tab", "Shift+Tab"),
+        EditorCommand::MoveLineUp => ("⌥↑", "Alt+↑"),
+        EditorCommand::MoveLineDown => ("⌥↓", "Alt+↓"),
+        EditorCommand::DuplicateLine => ("⌥⇧↓", "Shift+Alt+↓"),
+        EditorCommand::DeleteLine => ("⌘⇧K", "Ctrl+Shift+K"),
+        EditorCommand::Format => ("⌥⇧F", "Shift+Alt+F"),
+        EditorCommand::ToggleWrap => ("⌥Z", "Alt+Z"),
+        EditorCommand::Save => ("⌘S", "Ctrl+S"),
+        // Throws all changes away, which no key should do by accident.
+        EditorCommand::Revert => return None,
+    };
+    Some(if is_macos { macos } else { others })
+}
+
+/// Returns the editor command of a key press. `modified_key` is the key with its
+/// modifiers applied: some keyboards type `/` with Shift.
+pub fn match_editor_shortcut(
+    key: &Key,
+    modified_key: &Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: Modifiers,
+    is_macos: bool,
+) -> Option<EditorCommand> {
+    let primary = if is_macos {
+        Modifiers::LOGO
+    } else {
+        Modifiers::CTRL
+    };
+    let slash = Key::Character("/".into());
+    if (modifiers == primary && *key == slash)
+        || (modifiers == primary | Modifiers::SHIFT && *modified_key == slash)
+    {
+        return Some(EditorCommand::ToggleComment);
+    }
+    if let Key::Named(named) = key {
+        return match named {
+            Named::Tab if modifiers.is_empty() => Some(EditorCommand::Indent),
+            Named::Tab if modifiers == Modifiers::SHIFT => Some(EditorCommand::Outdent),
+            Named::ArrowUp if modifiers == Modifiers::ALT => Some(EditorCommand::MoveLineUp),
+            Named::ArrowDown if modifiers == Modifiers::ALT => Some(EditorCommand::MoveLineDown),
+            Named::ArrowDown if modifiers == Modifiers::ALT | Modifiers::SHIFT => {
+                Some(EditorCommand::DuplicateLine)
+            }
+            _ => None,
+        };
+    }
+    let letter = key.to_latin(physical_key)?.to_ascii_lowercase();
+    if modifiers == primary {
+        match letter {
+            'z' => Some(EditorCommand::Undo),
+            'y' if !is_macos => Some(EditorCommand::Redo),
+            'x' => Some(EditorCommand::Cut),
+            'c' => Some(EditorCommand::Copy),
+            'v' => Some(EditorCommand::Paste),
+            'a' => Some(EditorCommand::SelectAll),
+            'f' => Some(EditorCommand::Find),
+            's' => Some(EditorCommand::Save),
+            _ => None,
+        }
+    } else if modifiers == primary | Modifiers::SHIFT {
+        match letter {
+            'z' => Some(EditorCommand::Redo),
+            'k' => Some(EditorCommand::DeleteLine),
+            _ => None,
+        }
+    } else if modifiers == Modifiers::ALT | Modifiers::SHIFT {
+        (letter == 'f').then_some(EditorCommand::Format)
+    } else if modifiers == Modifiers::ALT {
+        (letter == 'z').then_some(EditorCommand::ToggleWrap)
+    } else {
+        None
+    }
+}
+
 /// Shortcuts named in the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutHint {
@@ -56,9 +165,6 @@ pub enum ShortcutHint {
     Broadcast,
     SplitRight,
     SplitDown,
-    EditorSave,
-    EditorFind,
-    EditorFormat,
 }
 
 /// The keys to show for `hint` on this system.
@@ -77,9 +183,6 @@ pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
         ShortcutHint::Broadcast => ("⌘⇧B", "Ctrl+Shift+B"),
         ShortcutHint::SplitRight => ("⌘D", "Ctrl+Shift+D"),
         ShortcutHint::SplitDown => ("⌘⇧D", "Ctrl+Shift+E"),
-        ShortcutHint::EditorSave => ("⌘S", "Ctrl+S"),
-        ShortcutHint::EditorFind => ("⌘F", "Ctrl+F"),
-        ShortcutHint::EditorFormat => ("⌥⇧F", "Shift+Alt+F"),
     };
     if is_macos {
         macos
@@ -471,9 +574,6 @@ mod tests {
             (ShortcutHint::Broadcast, "⌘⇧B", "Ctrl+Shift+B"),
             (ShortcutHint::SplitRight, "⌘D", "Ctrl+Shift+D"),
             (ShortcutHint::SplitDown, "⌘⇧D", "Ctrl+Shift+E"),
-            (ShortcutHint::EditorSave, "⌘S", "Ctrl+S"),
-            (ShortcutHint::EditorFind, "⌘F", "Ctrl+F"),
-            (ShortcutHint::EditorFormat, "⌥⇧F", "Shift+Alt+F"),
         ] {
             assert_eq!(shortcut_hint(hint, true), macos);
             assert_eq!(shortcut_hint(hint, false), others);
@@ -865,8 +965,14 @@ mod tests {
                 None => break,
             }
         }
-        if rest == "Tab" {
-            return (Key::Named(Named::Tab), Physical::Code(Code::Tab), modifiers);
+        for (name, key, code) in [
+            ("Tab", Named::Tab, Code::Tab),
+            ("↑", Named::ArrowUp, Code::ArrowUp),
+            ("↓", Named::ArrowDown, Code::ArrowDown),
+        ] {
+            if rest == name {
+                return (Key::Named(key), Physical::Code(code), modifiers);
+            }
         }
         assert_eq!(rest.chars().count(), 1, "unknown key in {shown:?}");
         let physical = match rest.parse::<usize>() {
@@ -878,6 +984,56 @@ mod tests {
             physical,
             modifiers,
         )
+    }
+
+    #[test]
+    fn every_editor_shortcut_does_what_the_menu_says() {
+        use EditorCommand::*;
+        for is_macos in [true, false] {
+            for command in [
+                Undo,
+                Redo,
+                Cut,
+                Copy,
+                Paste,
+                SelectAll,
+                Find,
+                ToggleComment,
+                Indent,
+                Outdent,
+                MoveLineUp,
+                MoveLineDown,
+                DuplicateLine,
+                DeleteLine,
+                Format,
+                ToggleWrap,
+                Save,
+            ] {
+                let shown = editor_shortcut(command, is_macos).expect("it has a shortcut");
+                let (key, physical, modifiers) = parse_keys(shown);
+                assert_eq!(
+                    match_editor_shortcut(&key, &key, physical, modifiers, is_macos),
+                    Some(command),
+                    "{shown}"
+                );
+            }
+        }
+        // On a German keyboard `/` is Shift+7.
+        let press = |key: &str, modified: &str, modifiers| {
+            match_editor_shortcut(
+                &Key::Character(key.into()),
+                &Key::Character(modified.into()),
+                Physical::Code(Code::Digit7),
+                modifiers,
+                false,
+            )
+        };
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(press("7", "/", ctrl_shift), Some(ToggleComment));
+        assert_eq!(press("/", "?", ctrl_shift), None);
+        // AltGr is Ctrl+Alt on Windows and types characters.
+        assert_eq!(press("z", "z", Modifiers::CTRL | Modifiers::ALT), None);
+        assert_eq!(press("z", "z", Modifiers::NONE), None);
     }
 
     #[test]

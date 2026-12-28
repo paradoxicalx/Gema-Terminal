@@ -27,6 +27,55 @@ pub enum CodeLanguage {
     PlainText,
 }
 
+/// How a language marks lines as comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentSyntax {
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+/// The comment syntax of a file, or `None` when it has no comments or is unknown.
+pub fn comment_syntax(filename: &str) -> Option<CommentSyntax> {
+    let name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match extension {
+        "jsonc" | "scss" | "less" => return Some(CommentSyntax::Line("//")),
+        "ini" => return Some(CommentSyntax::Line(";")),
+        "lua" | "hs" => return Some(CommentSyntax::Line("--")),
+        // Files that the highlighter does not know.
+        "rb" | "pl" | "r" | "ps1" | "tf" | "list" | "rules" => {
+            return Some(CommentSyntax::Line("#"))
+        }
+        _ => {}
+    }
+    match CodeLanguage::from_filename(filename) {
+        CodeLanguage::Rust
+        | CodeLanguage::TypeScript
+        | CodeLanguage::JavaScript
+        | CodeLanguage::Go
+        | CodeLanguage::CStyle => Some(CommentSyntax::Line("//")),
+        CodeLanguage::Python
+        | CodeLanguage::Toml
+        | CodeLanguage::Yaml
+        | CodeLanguage::IniConfig
+        | CodeLanguage::Shell
+        | CodeLanguage::RouterOs => Some(CommentSyntax::Line("#")),
+        CodeLanguage::Sql => Some(CommentSyntax::Line("--")),
+        CodeLanguage::Css => Some(CommentSyntax::Block("/*", "*/")),
+        CodeLanguage::Markup | CodeLanguage::Markdown => Some(CommentSyntax::Block("<!--", "-->")),
+        CodeLanguage::PlainText
+            if matches!(name.as_str(), "gemfile" | "rakefile" | "vagrantfile") =>
+        {
+            Some(CommentSyntax::Line("#"))
+        }
+        CodeLanguage::Json | CodeLanguage::PlainText => None,
+    }
+}
+
 impl CodeLanguage {
     pub fn from_filename(filename: &str) -> Self {
         let basename = Path::new(filename)
@@ -1155,6 +1204,35 @@ mod tests {
             CodeLanguage::from_filename("notes.txt"),
             CodeLanguage::PlainText
         );
+    }
+
+    #[test]
+    fn comment_syntax_follows_the_file_and_json_has_none() {
+        use CommentSyntax::{Block, Line};
+        for (name, syntax) in [
+            ("main.rs", Some(Line("//"))),
+            ("index.php", Some(Line("//"))),
+            ("settings.jsonc", Some(Line("//"))),
+            ("style.scss", Some(Line("//"))),
+            ("deploy.sh", Some(Line("#"))),
+            ("Dockerfile", Some(Line("#"))),
+            ("nginx.conf", Some(Line("#"))),
+            (".env", Some(Line("#"))),
+            ("app.yml", Some(Line("#"))),
+            ("Gemfile", Some(Line("#"))),
+            ("sources.list", Some(Line("#"))),
+            ("php.ini", Some(Line(";"))),
+            ("dump.sql", Some(Line("--"))),
+            ("init.lua", Some(Line("--"))),
+            ("style.css", Some(Block("/*", "*/"))),
+            ("index.html", Some(Block("<!--", "-->"))),
+            ("README.md", Some(Block("<!--", "-->"))),
+            ("data.json", None),
+            ("notes.txt", None),
+            ("unknown", None),
+        ] {
+            assert_eq!(comment_syntax(name), syntax, "{name}");
+        }
     }
 
     #[test]

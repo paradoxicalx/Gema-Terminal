@@ -256,6 +256,14 @@ pub fn handle(app: &mut GemaApp, message: UpdateMsg) -> Task<Message> {
                 Task::none()
             }
             #[cfg(not(windows))]
+            if app.has_unsaved_editors() {
+                app.set_toast(
+                    ToastTone::Warning,
+                    "Save or close the edited files first, then restart Gema.",
+                );
+                return Task::none();
+            }
+            #[cfg(not(windows))]
             match gema_update::restart() {
                 Ok(()) => app.quit(),
                 Err(err) => {

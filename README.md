@@ -164,9 +164,20 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> (<kbd>⌘</kbd>+<kbd>K</kbd> on macOS) anywhe
 | Broadcast input | `Ctrl+Shift+B` | `⌘⇧B` |
 | AI assistant | `Ctrl+Alt+A` | `⌘⌥A` |
 | Settings | `Ctrl+,` | `⌘,` |
-| File editor: save / find / format | `Ctrl+S` / `Ctrl+F` / `Shift+Alt+F` | `⌘S` / `⌘F` / `⌥⇧F` |
 
-The same list is in **Settings → Shortcuts**.
+In the file editor:
+
+| Action | Linux and Windows | macOS |
+| --- | --- | --- |
+| Save / find / format | `Ctrl+S` / `Ctrl+F` / `Shift+Alt+F` | `⌘S` / `⌘F` / `⌥⇧F` |
+| Undo / redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` | `⌘Z` / `⌘⇧Z` |
+| Comment or uncomment lines | `Ctrl+/` | `⌘/` |
+| Indent / outdent lines | `Tab` / `Shift+Tab` | `Tab` / `⇧Tab` |
+| Move line up / down | `Alt+↑` / `Alt+↓` | `⌥↑` / `⌥↓` |
+| Duplicate / delete line | `Shift+Alt+↓` / `Ctrl+Shift+K` | `⌥⇧↓` / `⌘⇧K` |
+| Word wrap | `Alt+Z` | `⌥Z` |
+
+**Settings → Shortcuts** lists the first table, and the right-click menu of the editor the second.
 
 ### Keys and identities
 
@@ -180,7 +191,7 @@ Open the **SFTP** tab at the top, or right-click a host and choose **Connect via
 
 - **Transfers** copy one file at a time between your computer and a server. Folders, and copies directly between two servers, are not supported yet.
 - **Compare** marks files that exist on one side only or differ in size.
-- **Edit in Gema** opens a file in the built-in editor and saves it back to where it came from.
+- **Edit in Gema** opens a file in the built-in editor and saves it back to where it came from. Right-click the text for all commands. Commenting uses the signs of the file type and is off for files without comments, such as JSON. Closing the window with unsaved changes asks first.
 
 ### Remote Desktop (VNC and RDP)
 

@@ -13,22 +13,22 @@ use iced::widget::{
     text_editor, Column, Row,
 };
 use iced::{
-    mouse, window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels,
-    Point, Rectangle, Size,
+    mouse, window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Point,
+    Rectangle, Size,
 };
 
+use crate::code_editor::{CodeEditor, EditorContent, LineNumbers};
 use crate::icons;
-use crate::input::{shortcut_hint, ShortcutHint};
+use crate::input::{editor_shortcut, match_editor_shortcut, EditorCommand};
 use crate::os_badge::view_os_badge;
 use crate::session_bridge::SftpPaneSide;
+use crate::sftp_editor::SftpEditorDoc;
 use crate::state::{
-    entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpEditorDoc,
-    SftpModalState, SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
+    entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpModalState,
+    SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
 };
 use crate::theme::{Palette, ThemeMode};
-use crate::views::code_highlight::{
-    format_code_highlight, CodeHighlightSettings, CodeHighlighter, CodeLanguage,
-};
+use crate::views::code_highlight::{CodeHighlightSettings, CodeLanguage};
 use crate::views::{
     centered_icon, dialog_shell, dropdown_menu_card, field_card_style, h_divider, modern_field,
     modern_input_resting, modern_scrollable, modern_scrollable_horizontal, modern_toggler,
@@ -2207,15 +2207,13 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
         .into()
 }
 
-pub fn sftp_code_editor_style(
-    palette: Palette,
-) -> impl Fn(&iced::Theme, text_editor::Status) -> text_editor::Style {
+fn sftp_code_editor_style(palette: Palette) -> text_editor::Style {
     let code_bg = if palette.mode == ThemeMode::Dark {
         Color::from_rgb8(0x13, 0x16, 0x22)
     } else {
         Color::WHITE
     };
-    move |_, _| text_editor::Style {
+    text_editor::Style {
         background: Background::Color(code_bg),
         border: Border::default(),
         placeholder: palette.fg_muted,
@@ -2338,7 +2336,7 @@ pub fn view_sftp_editor_window<'a>(
                 palette.fg
             },
             palette.border,
-            Message::SftpEditorToggleWrap(win_id),
+            Message::SftpEditorCommand(win_id, EditorCommand::ToggleWrap),
         ),
         pill_btn(
             Some(icons::CODE),
@@ -2347,7 +2345,7 @@ pub fn view_sftp_editor_window<'a>(
             palette.hover,
             palette.fg,
             palette.border,
-            Message::SftpEditorFormat(win_id),
+            Message::SftpEditorCommand(win_id, EditorCommand::Format),
         ),
         row![
             toolbar_icon_btn(
@@ -2376,7 +2374,7 @@ pub fn view_sftp_editor_window<'a>(
             palette.hover,
             palette.fg_muted,
             palette.border,
-            Message::SftpEditorRevert(win_id),
+            Message::SftpEditorCommand(win_id, EditorCommand::Revert),
         ),
         pill_btn(
             Some(icons::CHECK),
@@ -2385,13 +2383,7 @@ pub fn view_sftp_editor_window<'a>(
             palette.primary_btn_hover,
             Color::WHITE,
             Color::TRANSPARENT,
-            Message::SftpEditorSave(win_id),
-        ),
-        toolbar_icon_btn(
-            icons::CLOSE,
-            false,
-            palette,
-            Message::SftpEditorClose(win_id)
+            Message::SftpEditorCommand(win_id, EditorCommand::Save),
         ),
     ]
     .spacing(6)
@@ -2497,16 +2489,6 @@ pub fn view_sftp_editor_window<'a>(
         editor.window_width,
         editor.wrap_lines,
     );
-    let visible_rows = editor.visible_rows();
-    let (before_chunk, active_chunk, after_chunk) = build_visible_gutter_chunks(
-        |idx| editor.content.line(idx).map(|l| l.text.into_owned()),
-        line_count,
-        editor.scroll_top_line,
-        visible_rows,
-        cursor_pos.line,
-        editor.wrap_lines,
-        metrics.max_cols_per_line,
-    );
     let is_dark = palette.mode == ThemeMode::Dark;
     let code_bg = if is_dark {
         Color::from_rgb8(0x13, 0x16, 0x22)
@@ -2518,33 +2500,16 @@ pub fn view_sftp_editor_window<'a>(
     } else {
         Color::from_rgb8(0xF8, 0xFA, 0xFC)
     };
-    let line_height_abs = text::LineHeight::Absolute(Pixels(metrics.line_height));
-
-    let make_gutter_text = |content: String, color: Color| -> Element<'a, Message> {
-        text(content)
-            .font(Font::MONOSPACE)
-            .size(editor.font_size)
-            .line_height(line_height_abs)
-            .wrapping(text::Wrapping::None)
-            .width(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Right)
-            .color(color)
-            .into()
+    let line_numbers = LineNumbers {
+        content: &editor.content,
+        font_size: editor.font_size,
+        line_height: metrics.line_height,
+        color: palette.fg_muted,
+        current_color: palette.fg,
     };
 
-    let mut gutter_col = Column::new().spacing(0).width(Length::Fill);
-    if let Some(before) = before_chunk {
-        gutter_col = gutter_col.push(make_gutter_text(before, palette.fg_muted));
-    }
-    if let Some(active) = active_chunk {
-        gutter_col = gutter_col.push(make_gutter_text(active, palette.fg));
-    }
-    if let Some(after) = after_chunk {
-        gutter_col = gutter_col.push(make_gutter_text(after, palette.fg_muted));
-    }
-
     let gutter = mouse_area(
-        container(gutter_col)
+        container(line_numbers)
             .width(Length::Fixed(metrics.gutter_width))
             .height(Length::Fill)
             .clip(true)
@@ -2577,62 +2542,27 @@ pub fn view_sftp_editor_window<'a>(
         }
     });
 
-    let mut editor_widget = text_editor(&editor.content)
-        .placeholder("Empty file")
-        .font(Font::MONOSPACE)
-        .size(editor.font_size)
-        .line_height(line_height_abs)
-        .height(Length::Fill)
-        .padding(0)
-        .wrapping(if editor.wrap_lines {
-            text::Wrapping::WordOrGlyph
+    let editor_widget = CodeEditor {
+        content: &editor.content,
+        font_size: editor.font_size,
+        line_height: metrics.line_height,
+        width: if editor.wrap_lines {
+            Length::Fill
         } else {
-            text::Wrapping::None
-        })
-        .highlight_with::<CodeHighlighter>(
-            CodeHighlightSettings {
-                language: lang_kind,
-                dark: is_dark,
-            },
-            format_code_highlight,
-        )
-        .style(sftp_code_editor_style(palette))
-        .key_binding(move |key_press| {
-            if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
-                return None;
-            }
-            let modifiers = key_press.modifiers;
-            if matches!(
-                key_press.key.as_ref(),
-                keyboard::Key::Named(key::Named::Tab)
-            ) && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-            {
-                return Some(text_editor::Binding::Custom(Message::SftpEditorInsertTab(
-                    win_id,
-                )));
-            }
-            if matches!(
-                key_press.modified_key.as_ref(),
-                keyboard::Key::Named(key::Named::Enter)
-            ) && modifiers.is_empty()
-            {
-                return Some(text_editor::Binding::Custom(
-                    Message::SftpEditorAutoIndentEnter(win_id),
-                ));
-            }
-            if ((modifiers.alt() && modifiers.shift())
-                || (modifiers.command() && modifiers.shift()))
-                && key_press.key.to_latin(key_press.physical_key) == Some('f')
-            {
-                return Some(text_editor::Binding::Custom(Message::SftpEditorFormat(
-                    win_id,
-                )));
-            }
-            text_editor::Binding::from_key_press(key_press)
-        })
-        .on_action(move |action| Message::SftpEditorAction(win_id, action));
+            Length::Fixed(metrics.editor_content_width)
+        },
+        wrap: editor.wrap_lines,
+        highlight: CodeHighlightSettings {
+            language: lang_kind,
+            dark: is_dark,
+        },
+        style: sftp_code_editor_style(palette),
+        placeholder: "Empty file",
+        accepts_keys: !editor.confirms_close,
+        on_key: Box::new(move |press| editor_key_binding(press, win_id)),
+        on_action: Box::new(move |action| Message::SftpEditorAction(win_id, action)),
+        on_menu: Box::new(move |position| Message::SftpEditorOpenMenu(win_id, position)),
+    };
 
     let code_area: Element<'a, Message> = if editor.wrap_lines {
         container(editor_widget)
@@ -2646,7 +2576,6 @@ pub fn view_sftp_editor_window<'a>(
             })
             .into()
     } else {
-        editor_widget = editor_widget.width(metrics.editor_content_width);
         let code_wrap = container(editor_widget)
             .width(Length::Fixed(metrics.editor_content_width + 28.0))
             .height(Length::Fill)
@@ -2664,9 +2593,7 @@ pub fn view_sftp_editor_window<'a>(
 
     let v_scrollbar = canvas(EditorVerticalScrollbar {
         window_id: win_id,
-        total_lines: line_count,
-        visible_rows,
-        scroll_top_line: editor.scroll_top_line,
+        content: &editor.content,
         is_dark,
     })
     .width(Length::Fixed(10.0))
@@ -2695,7 +2622,11 @@ pub fn view_sftp_editor_window<'a>(
     }
 
     let is_macos = cfg!(target_os = "macos");
-    let status_text = if editor.dirty {
+    let status_text = if !editor.saving.is_empty() {
+        "Saving…".to_string()
+    } else if let Some(note) = editor.status_note.as_ref().filter(|_| editor.dirty) {
+        format!("Unsaved changes · {note}")
+    } else if editor.dirty {
         "Unsaved changes".to_string()
     } else if let Some(ref note) = editor.status_note {
         note.clone()
@@ -2745,9 +2676,9 @@ pub fn view_sftp_editor_window<'a>(
             text(format!(
                 "Wrap: {} · {} Save · {} Find · {} Format",
                 if editor.wrap_lines { "On" } else { "Off" },
-                shortcut_hint(ShortcutHint::EditorSave, is_macos),
-                shortcut_hint(ShortcutHint::EditorFind, is_macos),
-                shortcut_hint(ShortcutHint::EditorFormat, is_macos),
+                editor_shortcut(EditorCommand::Save, is_macos).unwrap_or_default(),
+                editor_shortcut(EditorCommand::Find, is_macos).unwrap_or_default(),
+                editor_shortcut(EditorCommand::Format, is_macos).unwrap_or_default(),
             ))
             .size(11.0)
             .color(palette.fg_muted),
@@ -2764,34 +2695,300 @@ pub fn view_sftp_editor_window<'a>(
 
     root_col = root_col.push(h_divider(palette.border)).push(footer);
 
-    container(root_col)
+    let page = container(root_col)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(palette.bg)),
             ..container::Style::default()
-        })
-        .into()
+        });
+    let on_top = if editor.confirms_close {
+        Some(view_unsaved_changes_dialog(editor, palette))
+    } else {
+        editor
+            .menu
+            .map(|position| view_editor_menu(editor, palette, position))
+    };
+    // Always a stack, so that the editor keeps its focus when something opens.
+    stack![page].push(on_top).into()
 }
 
-struct EditorVerticalScrollbar {
-    window_id: window::Id,
-    total_lines: usize,
-    visible_rows: usize,
-    scroll_top_line: usize,
-    is_dark: bool,
-}
+/// Turns a key press in the text area into an edit or a command.
+fn editor_key_binding(
+    press: text_editor::KeyPress,
+    win_id: window::Id,
+) -> Option<text_editor::Binding<Message>> {
+    use text_editor::Binding;
 
-impl EditorVerticalScrollbar {
-    fn line_for_y(&self, bounds: Rectangle, y: f32) -> usize {
-        let track_h = (bounds.height - 8.0).max(20.0);
-        let ratio = ((y - 4.0) / track_h).clamp(0.0, 1.0);
-        let max_top = self.total_lines.saturating_sub(self.visible_rows);
-        (ratio * max_top as f32).round() as usize
+    let run = |command| Some(Binding::Custom(Message::SftpEditorCommand(win_id, command)));
+    let command = match_editor_shortcut(
+        &press.key,
+        &press.modified_key,
+        press.physical_key,
+        press.modifiers,
+        cfg!(target_os = "macos"),
+    );
+    match command {
+        // The window handles these, also while the search field has the keyboard.
+        Some(EditorCommand::Save | EditorCommand::Find) => return None,
+        Some(EditorCommand::Indent) => {
+            return Some(Binding::Custom(Message::SftpEditorPressTab(win_id)))
+        }
+        Some(command) => return run(command),
+        None => {}
+    }
+    if press.modifiers.is_empty() && press.modified_key == keyboard::Key::Named(key::Named::Enter) {
+        return Some(Binding::Custom(Message::SftpEditorAutoIndentEnter(win_id)));
+    }
+    match Binding::from_key_press(press)? {
+        Binding::Copy => run(EditorCommand::Copy),
+        Binding::Cut => run(EditorCommand::Cut),
+        Binding::Paste => run(EditorCommand::Paste),
+        // Escape closes the menu or the search; typing goes on in the text.
+        Binding::Unfocus => None,
+        binding => Some(binding),
     }
 }
 
-impl canvas::Program<Message> for EditorVerticalScrollbar {
+/// The right-click menu of the editor, in groups.
+const EDITOR_MENU: [&[(&str, EditorCommand)]; 6] = [
+    &[("Undo", EditorCommand::Undo), ("Redo", EditorCommand::Redo)],
+    &[
+        ("Cut", EditorCommand::Cut),
+        ("Copy", EditorCommand::Copy),
+        ("Paste", EditorCommand::Paste),
+        ("Select All", EditorCommand::SelectAll),
+    ],
+    &[
+        ("Toggle Comment", EditorCommand::ToggleComment),
+        ("Indent Lines", EditorCommand::Indent),
+        ("Outdent Lines", EditorCommand::Outdent),
+    ],
+    &[
+        ("Move Line Up", EditorCommand::MoveLineUp),
+        ("Move Line Down", EditorCommand::MoveLineDown),
+        ("Duplicate Line", EditorCommand::DuplicateLine),
+        ("Delete Line", EditorCommand::DeleteLine),
+    ],
+    &[
+        ("Find", EditorCommand::Find),
+        ("Format Document", EditorCommand::Format),
+        ("Word Wrap", EditorCommand::ToggleWrap),
+    ],
+    &[
+        ("Save", EditorCommand::Save),
+        ("Revert to Saved", EditorCommand::Revert),
+    ],
+];
+const EDITOR_MENU_WIDTH: f32 = 264.0;
+const EDITOR_MENU_ROW: f32 = 27.0;
+const EDITOR_MENU_DIVIDER: f32 = 9.0;
+
+fn editor_menu_height() -> f32 {
+    let rows: usize = EDITOR_MENU.iter().map(|group| group.len()).sum();
+    rows as f32 * EDITOR_MENU_ROW + (EDITOR_MENU.len() - 1) as f32 * EDITOR_MENU_DIVIDER + 12.0
+}
+
+/// Where a menu of `size` fits inside `window` when it is opened at `click`. A
+/// window that is too low gets a lower menu, which then scrolls.
+fn menu_area(click: Point, size: Size, window: Size) -> Rectangle {
+    const MARGIN: f32 = 8.0;
+    let width = size.width.min(window.width - 2.0 * MARGIN).max(0.0);
+    let height = size.height.min(window.height - 2.0 * MARGIN).max(0.0);
+    Rectangle {
+        x: click.x.min(window.width - width - MARGIN).max(MARGIN),
+        y: click.y.min(window.height - height - MARGIN).max(MARGIN),
+        width,
+        height,
+    }
+}
+
+fn view_editor_menu<'a>(
+    editor: &'a SftpEditorDoc,
+    palette: Palette,
+    position: Point,
+) -> Element<'a, Message> {
+    let win_id = editor.window_id;
+    let is_macos = cfg!(target_os = "macos");
+    let mut list = Column::new().width(Length::Fill);
+    for (index, group) in EDITOR_MENU.iter().enumerate() {
+        if index > 0 {
+            list = list.push(
+                container(h_divider(palette.border))
+                    .padding([0, 6])
+                    .height(Length::Fixed(EDITOR_MENU_DIVIDER))
+                    .align_y(Alignment::Center),
+            );
+        }
+        for (label, command) in *group {
+            let enabled = editor.can_run(*command);
+            let fg = if enabled {
+                palette.fg
+            } else {
+                Color {
+                    a: 0.45,
+                    ..palette.fg_muted
+                }
+            };
+            let checked = *command == EditorCommand::ToggleWrap && editor.wrap_lines;
+            let mut line = row![text(*label)
+                .size(13.0)
+                .font(FONT_MEDIUM)
+                .color(fg)
+                .wrapping(text::Wrapping::None)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if checked {
+                line = line.push(icons::icon(icons::CHECK, 13.0, palette.primary_blue));
+            }
+            line = line.push(space::horizontal());
+            if let Some(keys) = editor_shortcut(*command, is_macos) {
+                line = line.push(
+                    text(keys)
+                        .size(11.5)
+                        .color(if enabled { palette.fg_muted } else { fg })
+                        .wrapping(text::Wrapping::None),
+                );
+            }
+            list = list.push(
+                button(container(line).center_y(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(EDITOR_MENU_ROW))
+                    .padding([0, 10])
+                    .on_press_maybe(enabled.then_some(Message::SftpEditorCommand(win_id, *command)))
+                    .style(move |_, status| button::Style {
+                        background: Some(Background::Color(
+                            if matches!(status, button::Status::Hovered) {
+                                palette.hover
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )),
+                        text_color: fg,
+                        border: Border {
+                            radius: 6.0.into(),
+                            ..Border::default()
+                        },
+                        ..button::Style::default()
+                    }),
+            );
+        }
+    }
+
+    let area = menu_area(
+        position,
+        Size::new(EDITOR_MENU_WIDTH, editor_menu_height()),
+        Size::new(editor.window_width, editor.window_height),
+    );
+    let menu_box = mouse_area(
+        container(modern_scrollable(list, palette))
+            .width(Length::Fixed(area.width))
+            .height(Length::Fixed(area.height))
+            .padding(6)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.dropdown_menu_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: palette.input_border,
+                    radius: 10.0.into(),
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(Message::NoOp)
+    .on_right_press(Message::NoOp);
+
+    mouse_area(
+        container(menu_box)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: area.y,
+                left: area.x,
+                ..Padding::ZERO
+            }),
+    )
+    .on_press(Message::SftpEditorCloseMenu(win_id))
+    .on_right_press(Message::SftpEditorCloseMenu(win_id))
+    .on_scroll(|_| Message::NoOp)
+    .into()
+}
+
+fn view_unsaved_changes_dialog<'a>(
+    editor: &'a SftpEditorDoc,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let win_id = editor.window_id;
+    let name = truncate_middle_ellipsis(&editor.filename, 40);
+    let body = text(format!(
+        "\u{201c}{name}\u{201d} has changes that are not saved. They are lost if you close without saving."
+    ))
+    .size(13.5)
+    .color(palette.fg);
+    let actions = row![
+        pill_btn(
+            None,
+            "Cancel",
+            palette.bg_input,
+            palette.hover,
+            palette.fg,
+            palette.border,
+            Message::SftpEditorCancelClose(win_id),
+        ),
+        pill_btn(
+            None,
+            "Don't Save",
+            palette.danger_bg,
+            palette.hover,
+            palette.danger,
+            Color::TRANSPARENT,
+            Message::SftpEditorClose(win_id),
+        ),
+        pill_btn(
+            None,
+            "Save and Close",
+            palette.primary_btn,
+            palette.primary_btn_hover,
+            Color::WHITE,
+            Color::TRANSPARENT,
+            Message::SftpEditorSaveAndClose(win_id),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    dialog_shell(
+        palette,
+        "Unsaved Changes",
+        460.0,
+        body.into(),
+        actions.into(),
+        Message::SftpEditorCancelClose(win_id),
+    )
+}
+
+struct EditorVerticalScrollbar<'a> {
+    window_id: window::Id,
+    content: &'a EditorContent,
+    is_dark: bool,
+}
+
+impl EditorVerticalScrollbar<'_> {
+    /// How many lines the view can scroll by, or `None` when all are in view.
+    fn scrollable_lines(&self) -> Option<f32> {
+        let hidden = self.content.line_count() as f32 - self.content.visible_lines().count;
+        (hidden > 0.01).then_some(hidden)
+    }
+
+    fn line_for_y(&self, bounds: Rectangle, y: f32) -> usize {
+        let track_h = (bounds.height - 8.0).max(20.0);
+        let ratio = ((y - 4.0) / track_h).clamp(0.0, 1.0);
+        // Rounded up, so that the end of the bar is the end of the text.
+        (ratio * self.scrollable_lines().unwrap_or(0.0)).ceil() as usize
+    }
+}
+
+impl canvas::Program<Message> for EditorVerticalScrollbar<'_> {
     type State = bool;
 
     fn update(
@@ -2801,7 +2998,7 @@ impl canvas::Program<Message> for EditorVerticalScrollbar {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if self.total_lines <= self.visible_rows || bounds.height <= 0.0 {
+        if self.scrollable_lines().is_none() || bounds.height <= 0.0 {
             *dragging = false;
             return None;
         }
@@ -2842,16 +3039,15 @@ impl canvas::Program<Message> for EditorVerticalScrollbar {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        if self.total_lines <= self.visible_rows || bounds.height <= 8.0 {
+        let Some(max_top) = self.scrollable_lines().filter(|_| bounds.height > 8.0) else {
             return Vec::new();
-        }
+        };
+        let view = self.content.visible_lines();
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let track_h = (bounds.height - 8.0).max(20.0);
-        let vis = self.visible_rows.max(1) as f32;
-        let total = self.total_lines.max(1) as f32;
-        let thumb_h = ((vis / total) * track_h).clamp(24.0, track_h);
-        let max_top = self.total_lines.saturating_sub(self.visible_rows).max(1) as f32;
-        let frac = (self.scroll_top_line as f32 / max_top).clamp(0.0, 1.0);
+        let share = view.count / (max_top + view.count);
+        let thumb_h = (share * track_h).clamp(24.0, track_h.max(24.0));
+        let frac = (view.top / max_top).clamp(0.0, 1.0);
         let thumb_y = 4.0 + frac * (track_h - thumb_h);
         let thumb_w = 5.0;
         let thumb_x = (bounds.width - thumb_w - 2.0).max(0.0);
@@ -2893,7 +3089,6 @@ struct EditorLayoutMetrics {
     gutter_width: f32,
     viewport_code_width: f32,
     editor_content_width: f32,
-    max_cols_per_line: usize,
 }
 
 #[cfg(test)]
@@ -2907,45 +3102,6 @@ fn visual_line_columns(line: &str) -> usize {
         }
     }
     cols
-}
-
-fn estimate_wrapped_visual_lines(line: &str, max_cols: usize) -> usize {
-    let mut cols = 0usize;
-    for ch in line.chars() {
-        cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
-    }
-    if cols == 0 || max_cols == 0 || cols <= max_cols {
-        return 1;
-    }
-    let mut rows = 1usize;
-    let mut cur = 0usize;
-    for word in line.split_inclusive(char::is_whitespace) {
-        let mut wcols = 0usize;
-        for ch in word.chars() {
-            wcols += if ch == '\t' { 4 - (wcols % 4) } else { 1 };
-        }
-        if cur > 0 && cur + wcols > max_cols {
-            rows += 1;
-            cur = 0;
-        }
-        if wcols > max_cols {
-            let full = wcols / max_cols;
-            let rem = wcols % max_cols;
-            if cur > 0 {
-                rows += 1;
-            }
-            rows += full.saturating_sub(1);
-            if rem > 0 {
-                rows += 1;
-                cur = rem;
-            } else {
-                cur = max_cols;
-            }
-        } else {
-            cur += wcols;
-        }
-    }
-    rows.max(1)
 }
 
 fn compute_editor_layout_metrics_from_cols(
@@ -2965,73 +3121,12 @@ fn compute_editor_layout_metrics_from_cols(
     } else {
         natural_width.max(viewport_code_width)
     };
-    let max_cols_per_line = (viewport_code_width / (font_size * 0.605)).floor().max(8.0) as usize;
     EditorLayoutMetrics {
         line_height,
         gutter_width,
         viewport_code_width,
         editor_content_width,
-        max_cols_per_line,
     }
-}
-
-fn build_visible_gutter_chunks(
-    line_at: impl Fn(usize) -> Option<String>,
-    line_count: usize,
-    scroll_top_line: usize,
-    visible_rows: usize,
-    cursor_line: usize,
-    wrap_lines: bool,
-    max_cols_per_line: usize,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let total_lines = line_count.max(1);
-    let clamped_cursor = cursor_line.min(total_lines - 1);
-    let start = scroll_top_line.min(total_lines - 1);
-    let end = (start + visible_rows.max(1) + 3).min(total_lines);
-
-    let mut before = Vec::new();
-    let mut active = Vec::new();
-    let mut after = Vec::new();
-
-    for idx in start..end {
-        let label = (idx + 1).to_string();
-        let vis = if wrap_lines {
-            let line_str = line_at(idx).unwrap_or_default();
-            estimate_wrapped_visual_lines(&line_str, max_cols_per_line)
-        } else {
-            1
-        };
-
-        let target = if idx < clamped_cursor {
-            &mut before
-        } else if idx == clamped_cursor {
-            &mut active
-        } else {
-            &mut after
-        };
-        target.push(label);
-        for _ in 1..vis {
-            target.push(" ".to_string());
-        }
-    }
-
-    (
-        if before.is_empty() {
-            None
-        } else {
-            Some(before.join("\n"))
-        },
-        if active.is_empty() {
-            None
-        } else {
-            Some(active.join("\n"))
-        },
-        if after.is_empty() {
-            None
-        } else {
-            Some(after.join("\n"))
-        },
-    )
 }
 
 fn truncate_middle_ellipsis(value: &str, max_chars: usize) -> String {
@@ -3137,13 +3232,7 @@ mod tests {
     fn sftp_editor_code_style_has_visible_fg_contrast_and_window_layout_avoids_scrollable_wrap() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = Palette::for_mode(mode);
-            let style_fn = sftp_code_editor_style(palette);
-            let theme = if mode == ThemeMode::Dark {
-                iced::Theme::Dark
-            } else {
-                iced::Theme::Light
-            };
-            let st = style_fn(&theme, text_editor::Status::Active);
+            let st = sftp_code_editor_style(palette);
             assert_ne!(st.background, Background::Color(st.value));
             assert_eq!(st.value, palette.fg);
             assert!((st.border.width - 0.0).abs() < f32::EPSILON);
@@ -3167,31 +3256,18 @@ mod tests {
     }
 
     #[test]
-    fn visible_gutter_chunks_slice_only_viewport_and_add_wrapped_continuations() {
-        // Large 5,000-line file only materializes the visible window starting at scroll_top_line.
-        let (before, active, after) = build_visible_gutter_chunks(
-            |i| Some(format!("line {i}")),
-            5000,
-            100,
-            30,
-            102,
-            false,
-            80,
-        );
-        assert_eq!(before.as_deref(), Some("101\n102"));
-        assert_eq!(active.as_deref(), Some("103"));
-        let after_str = after.expect("after lines");
-        let after_lines: Vec<&str> = after_str.lines().collect();
-        assert_eq!(after_lines.first().copied(), Some("104"));
-        assert_eq!(after_lines.len(), 30);
-
-        let lines = ["word ".repeat(30), "next".to_string()];
-        let (w_before, w_active, w_after) =
-            build_visible_gutter_chunks(|i| lines.get(i).cloned(), 2, 0, 20, 1, true, 40);
-        let before_str = w_before.expect("line 1 chunk");
-        assert!(before_str.starts_with("1\n "));
-        assert_eq!(w_active.as_deref(), Some("2"));
-        assert!(w_after.is_none());
+    fn the_editor_menu_stays_inside_the_window() {
+        let size = Size::new(EDITOR_MENU_WIDTH, editor_menu_height());
+        let window = Size::new(920.0, 680.0);
+        let free = menu_area(Point::new(100.0, 50.0), size, window);
+        assert_eq!((free.x, free.y), (100.0, 50.0));
+        assert_eq!(free.size(), size);
+        let corner = menu_area(Point::new(915.0, 675.0), size, window);
+        assert_eq!(corner.x + corner.width, 912.0);
+        assert_eq!(corner.y + corner.height, 672.0);
+        // The smallest editor window is lower than the menu.
+        let small = menu_area(Point::new(300.0, 300.0), size, Size::new(560.0, 380.0));
+        assert_eq!((small.y, small.height), (8.0, 364.0));
     }
 
     #[test]

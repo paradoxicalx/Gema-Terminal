@@ -101,10 +101,12 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::ai_files::{describe_error, read_local, write_local};
+use crate::code_editor::EditorContent;
 use crate::icons;
 use crate::input::{
     is_app_shortcut, is_broadcast_shortcut, is_command_palette_shortcut, is_settings_shortcut,
-    match_terminal_shortcut, shortcut_hint, ShortcutHint, TerminalShortcut, WindowShortcut,
+    match_terminal_shortcut, shortcut_hint, EditorCommand, ShortcutHint, TerminalShortcut,
+    WindowShortcut,
 };
 use crate::paths::{
     default_ai_logs_dir, default_session_logs_dir, default_vault_db_path, other_home_dir,
@@ -116,6 +118,7 @@ use crate::session_bridge::{
     VncTunnelPlan,
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
+use crate::sftp_editor::{SftpEditorDoc, EDITOR_WINDOW_SIZE};
 use crate::terminal_font::TerminalFont;
 use crate::terminal_view::TerminalMessage;
 use crate::theme::{resolve_terminal_theme, TerminalThemeDef, ThemeMode, TERMINAL_THEMES};
@@ -1505,131 +1508,6 @@ pub enum SftpModalState {
         side: SftpPaneSide,
         entry: FileEntry,
     },
-}
-
-pub struct SftpEditorDoc {
-    pub window_id: window::Id,
-    pub side: SftpPaneSide,
-    pub path: String,
-    pub filename: String,
-    pub content: text_editor::Content,
-    pub original_text: String,
-    pub is_local: bool,
-    pub wrap_lines: bool,
-    pub font_size: f32,
-    pub window_width: f32,
-    pub window_height: f32,
-    pub line_count: usize,
-    pub byte_count: usize,
-    pub longest_line_cols: usize,
-    pub cached_find_matches: usize,
-    pub scroll_top_line: usize,
-    pub show_find: bool,
-    pub find_query: String,
-    pub find_match_index: usize,
-    pub dirty: bool,
-    pub status_note: Option<String>,
-    pub error: Option<String>,
-}
-
-impl SftpEditorDoc {
-    pub fn line_height(&self) -> f32 {
-        (self.font_size * 1.45).round()
-    }
-
-    pub fn visible_rows(&self) -> usize {
-        let chrome = 58.0
-            + 36.0
-            + 24.0
-            + if self.show_find { 49.0 } else { 0.0 }
-            + if self.error.is_some() { 28.0 } else { 0.0 }
-            + if !self.wrap_lines { 10.0 } else { 0.0 };
-        ((self.window_height - chrome).max(120.0) / self.line_height())
-            .floor()
-            .max(1.0) as usize
-    }
-
-    pub fn max_scroll_top(&self) -> usize {
-        self.line_count.saturating_sub(self.visible_rows())
-    }
-
-    pub fn clamp_scroll_top(&mut self) {
-        self.scroll_top_line = self.scroll_top_line.min(self.max_scroll_top());
-    }
-
-    pub fn recompute_metrics(&mut self) {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        let mut max_cols = 0usize;
-        for line in self.content.lines() {
-            count += 1;
-            let text_ref = line.text.as_ref();
-            bytes += text_ref.len();
-            if line.ending != text_editor::LineEnding::None {
-                bytes += match line.ending {
-                    text_editor::LineEnding::CrLf | text_editor::LineEnding::LfCr => 2,
-                    text_editor::LineEnding::Lf | text_editor::LineEnding::Cr => 1,
-                    text_editor::LineEnding::None => 0,
-                };
-            }
-            let mut cols = 0usize;
-            for ch in text_ref.chars() {
-                if ch == '\t' {
-                    cols += 4 - (cols % 4);
-                } else {
-                    cols += 1;
-                }
-            }
-            if cols > max_cols {
-                max_cols = cols;
-            }
-        }
-        self.line_count = count.max(1);
-        self.byte_count = bytes;
-        self.longest_line_cols = max_cols;
-        self.refresh_find_matches();
-        self.clamp_scroll_top();
-    }
-
-    pub fn refresh_find_matches(&mut self) {
-        if !self.show_find || self.find_query.is_empty() {
-            self.cached_find_matches = 0;
-            return;
-        }
-        let needle = self.find_query.to_ascii_lowercase();
-        let mut total = 0usize;
-        for line in self.content.lines() {
-            total += line
-                .text
-                .as_ref()
-                .to_ascii_lowercase()
-                .match_indices(&needle)
-                .count();
-        }
-        self.cached_find_matches = total;
-    }
-
-    pub fn mark_edited(&mut self) {
-        self.recompute_metrics();
-        self.dirty = if self.byte_count != self.original_text.len() {
-            true
-        } else {
-            self.content.text() != self.original_text
-        };
-        self.status_note = None;
-        self.error = None;
-    }
-
-    pub fn sync_cursor_into_viewport(&mut self) {
-        let cur_line = self.content.cursor().position.line;
-        let vis = self.visible_rows();
-        if cur_line < self.scroll_top_line {
-            self.scroll_top_line = cur_line;
-        } else if cur_line >= self.scroll_top_line + vis {
-            self.scroll_top_line = cur_line + 1 - vis;
-        }
-        self.clamp_scroll_top();
-    }
 }
 
 static LAST_CURSOR_POS: Mutex<Option<(window::Id, Point)>> = Mutex::new(None);
@@ -3392,17 +3270,20 @@ pub enum Message {
     SftpModalInputChanged(String),
     SftpToggleChmodBit(u32),
     SftpEditorAction(window::Id, text_editor::Action),
-    SftpEditorInsertTab(window::Id),
+    SftpEditorCommand(window::Id, EditorCommand),
+    SftpEditorOpenMenu(window::Id, Point),
+    SftpEditorCloseMenu(window::Id),
+    SftpEditorPressTab(window::Id),
     SftpEditorAutoIndentEnter(window::Id),
     SftpEditorScrollToLine(window::Id, usize),
-    SftpEditorToggleWrap(window::Id),
     SftpEditorToggleFind(window::Id),
     SftpEditorFindQuery(window::Id, String),
     SftpEditorFindStep(window::Id, isize),
     SftpEditorZoom(window::Id, f32),
-    SftpEditorFormat(window::Id),
-    SftpEditorRevert(window::Id),
-    SftpEditorSave(window::Id),
+    WindowCloseRequested(window::Id),
+    SftpEditorCancelClose(window::Id),
+    SftpEditorSaveAndClose(window::Id),
+    /// Closes the window without saving.
     SftpEditorClose(window::Id),
     SftpSubmitModal,
     SftpCancelModal,
@@ -3700,6 +3581,9 @@ pub struct GemaApp {
     pub active_snippet_run: Option<SnippetRunModalState>,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
+    /// Gema ends once the last editor has closed.
+    pub quits_after_editors: bool,
+    pub main_window_closed: bool,
     pub detached_windows: Vec<DetachedTerminalWindow>,
     pub renaming_tab: Option<(u64, String)>,
     pub tab_drag: Option<TabDragState>,
@@ -3939,6 +3823,8 @@ impl GemaApp {
             active_snippet_run: None,
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
+            quits_after_editors: false,
+            main_window_closed: false,
             detached_windows: Vec::new(),
             renaming_tab: None,
             tab_drag: None,
@@ -4196,6 +4082,7 @@ impl GemaApp {
                 Subscription::none()
             },
             window::close_events().map(Message::WindowClosed),
+            window::close_requests().map(Message::WindowCloseRequested),
             crate::updates::subscription(self),
             keys,
             ui_events,
@@ -4374,7 +4261,6 @@ impl GemaApp {
                 if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
                     ed.window_width = width.max(560.0);
                     ed.window_height = height.max(380.0);
-                    ed.clamp_scroll_top();
                 } else if let Some(dw) = self
                     .detached_windows
                     .iter_mut()
@@ -4432,8 +4318,19 @@ impl GemaApp {
                 }
             }
             Message::Update(message) => return crate::updates::handle(self, message),
+            Message::WindowCloseRequested(win_id) => {
+                // Iced closes the other windows by itself.
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    if !ed.dirty {
+                        return self.close_sftp_editor(win_id);
+                    }
+                    ed.menu = None;
+                    ed.confirms_close = true;
+                }
+            }
             Message::WindowClosed(closed_id) => {
                 if self.main_window_id == Some(closed_id) {
+                    self.main_window_closed = true;
                     return self.quit();
                 }
                 if self
@@ -4456,37 +4353,35 @@ impl GemaApp {
                 self.sftp_editors.retain(|e| e.window_id != closed_id);
             }
             Message::WindowKeyPressed(win_id, key, modifiers) => {
-                if self.sftp_editors.iter().any(|e| e.window_id == win_id) {
-                    let is_macos = cfg!(target_os = "macos");
-                    let primary_mod = if is_macos {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    let is_escape = key == keyboard::Key::Named(keyboard::key::Named::Escape);
+                    if ed.confirms_close {
+                        if is_escape {
+                            return self.update(Message::SftpEditorCancelClose(win_id));
+                        }
+                        return Task::none();
+                    }
+                    if is_escape {
+                        if ed.menu.take().is_none() && ed.show_find {
+                            return self.update(Message::SftpEditorToggleFind(win_id));
+                        }
+                        return Task::none();
+                    }
+                    let primary_mod = if cfg!(target_os = "macos") {
                         modifiers.logo()
                     } else {
                         modifiers.control()
                     };
-                    if primary_mod && !modifiers.alt() {
-                        if let keyboard::Key::Character(c) = key.as_ref() {
-                            if c.eq_ignore_ascii_case("s") {
-                                return self.update(Message::SftpEditorSave(win_id));
-                            }
-                            if c.eq_ignore_ascii_case("f") {
-                                return self.update(Message::SftpEditorToggleFind(win_id));
-                            }
-                        }
-                    }
-                    if matches!(
-                        key.as_ref(),
-                        keyboard::Key::Named(keyboard::key::Named::Escape)
-                    ) {
-                        if let Some(ed) =
-                            self.sftp_editors.iter_mut().find(|e| e.window_id == win_id)
-                        {
-                            if ed.show_find {
-                                ed.show_find = false;
-                                ed.find_query.clear();
-                                ed.find_match_index = 0;
-                                ed.cached_find_matches = 0;
-                                ed.clamp_scroll_top();
-                            }
+                    if let keyboard::Key::Character(c) = key.as_ref() {
+                        let command = if c.eq_ignore_ascii_case("s") {
+                            EditorCommand::Save
+                        } else if c.eq_ignore_ascii_case("f") {
+                            EditorCommand::Find
+                        } else {
+                            return Task::none();
+                        };
+                        if primary_mod && !modifiers.alt() {
+                            return self.run_editor_command(win_id, command);
                         }
                     }
                     return Task::none();
@@ -5626,17 +5521,18 @@ impl GemaApp {
             | Message::SftpModalInputChanged(_)
             | Message::SftpToggleChmodBit(_)
             | Message::SftpEditorAction(_, _)
-            | Message::SftpEditorInsertTab(_)
+            | Message::SftpEditorCommand(_, _)
+            | Message::SftpEditorOpenMenu(_, _)
+            | Message::SftpEditorCloseMenu(_)
+            | Message::SftpEditorPressTab(_)
             | Message::SftpEditorAutoIndentEnter(_)
             | Message::SftpEditorScrollToLine(_, _)
-            | Message::SftpEditorToggleWrap(_)
             | Message::SftpEditorToggleFind(_)
             | Message::SftpEditorFindQuery(_, _)
             | Message::SftpEditorFindStep(_, _)
             | Message::SftpEditorZoom(_, _)
-            | Message::SftpEditorFormat(_)
-            | Message::SftpEditorRevert(_)
-            | Message::SftpEditorSave(_)
+            | Message::SftpEditorCancelClose(_)
+            | Message::SftpEditorSaveAndClose(_)
             | Message::SftpEditorClose(_)
             | Message::SftpSubmitModal
             | Message::SftpCancelModal => return self.handle_sftp_message(message),
@@ -6123,7 +6019,11 @@ impl GemaApp {
     }
 
     /// Ends every session and leaves the app.
+    /// Ends Gema, after asking about unsaved changes in the file editors.
     pub(crate) fn quit(&mut self) -> Task<Message> {
+        if self.has_unsaved_editors() {
+            return self.ask_editors_before_quitting();
+        }
         self.close_all_browser_sessions();
         let detached_ids: Vec<window::Id> =
             self.detached_windows.iter().map(|w| w.window_id).collect();
@@ -9707,6 +9607,12 @@ impl GemaApp {
                 }
                 self.set_toast(ToastTone::Success, message);
             }
+            BridgeEvent::SftpFileSaved {
+                side,
+                generation,
+                path,
+                result,
+            } => return self.sftp_file_saved(side, generation, &path, result),
             BridgeEvent::SftpFileLoaded {
                 side,
                 generation,
@@ -17451,88 +17357,57 @@ impl GemaApp {
                 }
             }
             Message::SftpEditorAction(win_id, action) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    let edited = action.is_edit();
-                    let scroll_delta = match &action {
-                        text_editor::Action::Scroll { lines } => Some(*lines),
-                        _ => None,
-                    };
-                    let tracks_cursor = scroll_delta.is_none();
-                    ed.content.perform(action);
-                    if edited {
-                        ed.mark_edited();
-                    }
-                    if let Some(lines) = scroll_delta {
-                        let max_top = ed.max_scroll_top() as isize;
-                        ed.scroll_top_line = (ed.scroll_top_line as isize + lines as isize)
-                            .clamp(0, max_top)
-                            as usize;
-                    } else if tracks_cursor {
-                        ed.sync_cursor_into_viewport();
-                    }
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.perform(action);
                 }
             }
-            Message::SftpEditorInsertTab(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    let indent =
-                        crate::views::code_highlight::CodeLanguage::from_filename(&ed.filename)
-                            .indent_unit(&ed.filename);
-                    ed.content
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            Arc::new(indent.to_string()),
-                        )));
-                    ed.mark_edited();
-                    ed.sync_cursor_into_viewport();
+            Message::SftpEditorCommand(win_id, command) => {
+                return self.run_editor_command(win_id, command);
+            }
+            Message::SftpEditorOpenMenu(win_id, position) => {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.menu = Some(position);
+                }
+            }
+            Message::SftpEditorCloseMenu(win_id) => {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.menu = None;
+                }
+            }
+            Message::SftpEditorPressTab(win_id) => {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.press_tab();
                 }
             }
             Message::SftpEditorAutoIndentEnter(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    let insertion = compute_auto_indent_newline(&ed.filename, &ed.content);
-                    ed.content
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            Arc::new(insertion),
-                        )));
-                    ed.mark_edited();
-                    ed.sync_cursor_into_viewport();
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.paste(compute_auto_indent_newline(&ed.filename, &ed.content));
                 }
             }
             Message::SftpEditorScrollToLine(win_id, target_line) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    let clamped = target_line.min(ed.max_scroll_top());
-                    let delta = clamped as i32 - ed.scroll_top_line as i32;
-                    if delta != 0 {
-                        ed.content
-                            .perform(text_editor::Action::Scroll { lines: delta });
-                        ed.scroll_top_line = clamped;
-                    }
-                }
-            }
-            Message::SftpEditorToggleWrap(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    ed.wrap_lines = !ed.wrap_lines;
-                    ed.clamp_scroll_top();
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.content.scroll_to_line(target_line);
                 }
             }
             Message::SftpEditorToggleFind(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
                     ed.show_find = !ed.show_find;
                     if !ed.show_find {
                         ed.find_query.clear();
                         ed.find_match_index = 0;
                     }
                     ed.refresh_find_matches();
-                    ed.clamp_scroll_top();
                 }
             }
             Message::SftpEditorFindQuery(win_id, q) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
                     ed.find_query = q;
                     ed.find_match_index = 0;
                     ed.refresh_find_matches();
                 }
             }
             Message::SftpEditorFindStep(win_id, delta) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
                     if !ed.find_query.is_empty() && ed.cached_find_matches > 0 {
                         let total = ed.cached_find_matches;
                         let idx = (ed.find_match_index as isize + delta).rem_euclid(total as isize);
@@ -17541,43 +17416,27 @@ impl GemaApp {
                 }
             }
             Message::SftpEditorZoom(win_id, delta) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
                     ed.font_size = (ed.font_size + delta).clamp(11.0, 20.0);
-                    ed.clamp_scroll_top();
                 }
             }
-            Message::SftpEditorFormat(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    let formatted = pretty_format_editor_content(&ed.filename, &ed.content.text());
-                    ed.content = text_editor::Content::with_text(&formatted);
-                    ed.scroll_top_line = 0;
-                    ed.recompute_metrics();
-                    ed.dirty = formatted != ed.original_text;
-                    ed.status_note = Some(format!(
-                        "Formatted ({})",
-                        crate::views::code_highlight::CodeLanguage::from_filename(&ed.filename)
-                            .display_name()
-                    ));
-                    ed.error = None;
+            Message::SftpEditorCancelClose(win_id) => {
+                let main_window_closed = self.main_window_closed;
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.confirms_close = false;
+                    // Without the main window, Gema ends with the last editor.
+                    self.quits_after_editors = main_window_closed;
                 }
             }
-            Message::SftpEditorRevert(win_id) => {
-                if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                    ed.content = text_editor::Content::with_text(&ed.original_text);
-                    ed.scroll_top_line = 0;
-                    ed.recompute_metrics();
-                    ed.dirty = false;
-                    ed.status_note = Some("Reverted".to_string());
-                    ed.error = None;
+            Message::SftpEditorSaveAndClose(win_id) => {
+                if let Some(ed) = self.sftp_editor_mut(win_id) {
+                    ed.confirms_close = false;
+                    ed.closes_when_saved = true;
                 }
-            }
-            Message::SftpEditorSave(win_id) => {
                 self.save_sftp_editor_window(win_id);
+                return self.close_saved_editor(win_id);
             }
-            Message::SftpEditorClose(win_id) => {
-                self.sftp_editors.retain(|e| e.window_id != win_id);
-                return window::close(win_id);
-            }
+            Message::SftpEditorClose(win_id) => return self.close_sftp_editor(win_id),
             Message::SftpSubmitModal => self.sftp_submit_modal(),
             Message::SftpCancelModal => {
                 self.sftp.modal = None;
@@ -17678,108 +17537,193 @@ impl GemaApp {
             return window::gain_focus(existing.window_id);
         }
         let (window_id, open_task) = window::open(window::Settings {
-            size: Size::new(920.0, 680.0),
+            size: EDITOR_WINDOW_SIZE,
             min_size: Some(Size::new(560.0, 380.0)),
             decorations: true,
             resizable: true,
+            // The window may first have to ask about unsaved changes.
+            exit_on_close_request: false,
             icon: crate::icons::app_window_icon(),
             platform_specific: gema_window_platform_specific(),
             ..window::Settings::default()
         });
-        let mut doc = SftpEditorDoc {
-            window_id,
-            side,
-            path,
-            filename,
-            content: text_editor::Content::with_text(&text),
-            original_text: text,
-            is_local,
-            wrap_lines: true,
-            font_size: 13.5,
-            window_width: 920.0,
-            window_height: 680.0,
-            line_count: 1,
-            byte_count: 0,
-            longest_line_cols: 0,
-            cached_find_matches: 0,
-            scroll_top_line: 0,
-            show_find: false,
-            find_query: String::new(),
-            find_match_index: 0,
-            dirty: false,
-            status_note: None,
-            error: None,
-        };
-        doc.recompute_metrics();
+        let doc = SftpEditorDoc::new(window_id, side, path, filename, text, is_local);
         self.sftp_editors.push(doc);
         open_task.discard()
     }
 
+    fn sftp_editor_mut(&mut self, win_id: window::Id) -> Option<&mut SftpEditorDoc> {
+        self.sftp_editors.iter_mut().find(|e| e.window_id == win_id)
+    }
+
+    fn run_editor_command(&mut self, win_id: window::Id, command: EditorCommand) -> Task<Message> {
+        let Some(ed) = self.sftp_editor_mut(win_id) else {
+            return Task::none();
+        };
+        ed.menu = None;
+        match command {
+            EditorCommand::Copy | EditorCommand::Cut => {
+                let Some(text) = ed.content.selected_text() else {
+                    return Task::none();
+                };
+                if command == EditorCommand::Cut {
+                    ed.paste(String::new());
+                }
+                return iced::clipboard::write(text);
+            }
+            EditorCommand::Paste => {
+                return iced::clipboard::read().map(move |text| match text {
+                    Some(text) => Message::SftpEditorAction(
+                        win_id,
+                        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text))),
+                    ),
+                    None => Message::NoOp,
+                });
+            }
+            EditorCommand::Find => return self.update(Message::SftpEditorToggleFind(win_id)),
+            EditorCommand::Format => {
+                let formatted = pretty_format_editor_content(&ed.filename, &ed.content.text());
+                ed.replace_text(&formatted);
+                ed.status_note = Some(format!(
+                    "Formatted ({})",
+                    crate::views::code_highlight::CodeLanguage::from_filename(&ed.filename)
+                        .display_name()
+                ));
+            }
+            EditorCommand::Revert => {
+                let original = ed.original_text.clone();
+                ed.replace_text(&original);
+                ed.status_note = Some("Reverted".to_string());
+            }
+            EditorCommand::Save => self.save_sftp_editor_window(win_id),
+            command => ed.run(command),
+        }
+        Task::none()
+    }
+
+    pub(crate) fn has_unsaved_editors(&self) -> bool {
+        self.sftp_editors.iter().any(|e| e.dirty)
+    }
+
+    /// Asks in every editor with unsaved changes and closes the others.
+    fn ask_editors_before_quitting(&mut self) -> Task<Message> {
+        self.quits_after_editors = true;
+        let mut tasks = Vec::new();
+        self.sftp_editors.retain_mut(|ed| {
+            if ed.dirty {
+                ed.menu = None;
+                ed.confirms_close = true;
+                tasks.push(window::gain_focus(ed.window_id));
+            } else {
+                tasks.push(window::close(ed.window_id));
+            }
+            ed.dirty
+        });
+        Task::batch(tasks)
+    }
+
+    fn close_sftp_editor(&mut self, win_id: window::Id) -> Task<Message> {
+        self.sftp_editors.retain(|e| e.window_id != win_id);
+        let close = window::close(win_id);
+        if self.quits_after_editors && self.sftp_editors.is_empty() {
+            return close.chain(self.quit());
+        }
+        close
+    }
+
+    /// Closes an editor that was only waiting for its file to be saved.
+    fn close_saved_editor(&mut self, win_id: window::Id) -> Task<Message> {
+        match self.sftp_editor_mut(win_id) {
+            Some(ed) if ed.error.is_some() => ed.closes_when_saved = false,
+            Some(ed) if ed.closes_when_saved && ed.saving.is_empty() => {
+                if !ed.dirty {
+                    return self.close_sftp_editor(win_id);
+                }
+                // Something was typed while the file was on its way.
+                ed.closes_when_saved = false;
+                ed.confirms_close = true;
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn save_sftp_editor_window(&mut self, win_id: window::Id) {
-        let Some((side, path, filename, is_local, text)) = self
-            .sftp_editors
-            .iter()
-            .find(|e| e.window_id == win_id)
-            .map(|e| {
-                (
-                    e.side,
-                    e.path.clone(),
-                    e.filename.clone(),
-                    e.is_local,
-                    e.content.text(),
-                )
-            })
-        else {
+        let policy = self.sftp.policy_ctx();
+        let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) else {
             return;
         };
-
-        if is_local {
-            let ctx = self.sftp.policy_ctx();
-            match local_write_text(Path::new(&path), &text, &ctx) {
+        let text = ed.content.text();
+        if ed.is_local {
+            match local_write_text(Path::new(&ed.path), &text, &policy) {
                 Ok(()) => {
-                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                        ed.original_text = text;
-                        ed.dirty = false;
-                        ed.error = None;
-                        ed.status_note = Some("Saved".to_string());
-                    }
+                    ed.mark_saved(text, "Saved");
+                    let (side, filename) = (ed.side, ed.filename.clone());
                     self.sftp_refresh(side);
                     self.set_toast(ToastTone::Success, format!("Saved '{filename}'"));
                 }
-                Err(err) => {
-                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                        ed.error = Some(err.to_string());
-                    }
-                }
+                Err(err) => ed.error = Some(err.to_string()),
             }
+            return;
+        }
+        let pane = self.sftp.pane(ed.side);
+        let connection = match pane.mode {
+            SftpPaneMode::Remote { .. } => pane.cmd_tx.as_ref(),
+            _ => None,
+        };
+        let Some(connection) = connection else {
+            ed.error = Some("Remote SFTP session is disconnected".to_string());
+            return;
+        };
+        let command = SftpCommand::WriteText {
+            path: ed.path.clone(),
+            content: text.clone(),
+        };
+        if connection.send(command).is_ok() {
+            // Answers of an earlier connection will not come any more.
+            ed.saving.retain(|(sent, _)| *sent == pane.generation);
+            ed.saving.push((pane.generation, text));
+            ed.error = None;
         } else {
-            let tx_opt = match self.sftp.pane(side).mode {
-                SftpPaneMode::Remote { .. } => self.sftp.pane(side).cmd_tx.clone(),
-                _ => None,
-            };
-            if let Some(tx) = tx_opt {
-                if tx
-                    .send(SftpCommand::WriteText {
-                        path,
-                        content: text.clone(),
-                    })
-                    .is_ok()
-                {
-                    if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                        ed.original_text = text;
-                        ed.dirty = false;
-                        ed.error = None;
-                        ed.status_note = Some("Saved to remote".to_string());
-                    }
-                } else if let Some(ed) =
-                    self.sftp_editors.iter_mut().find(|e| e.window_id == win_id)
-                {
-                    ed.error = Some("Failed to send save request to SFTP session".to_string());
-                }
-            } else if let Some(ed) = self.sftp_editors.iter_mut().find(|e| e.window_id == win_id) {
-                ed.error = Some("Remote SFTP session is disconnected".to_string());
+            ed.error = Some("Failed to send save request to SFTP session".to_string());
+        }
+    }
+
+    fn sftp_file_saved(
+        &mut self,
+        side: SftpPaneSide,
+        generation: u64,
+        path: &str,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        if self.sftp.pane(side).generation == generation {
+            self.sftp.pane_mut(side).loading = false;
+            if result.is_ok() {
+                self.sftp_refresh(side);
             }
         }
+        let Some(ed) = self.sftp_editors.iter_mut().find(|e| {
+            e.side == side && e.path == path && e.saving.iter().any(|(sent, _)| *sent == generation)
+        }) else {
+            if let Err(err) = result {
+                self.set_toast(ToastTone::Danger, err);
+            }
+            return Task::none();
+        };
+        ed.saving.retain(|(sent, _)| *sent == generation);
+        let (_, text) = ed.saving.remove(0);
+        let (win_id, filename) = (ed.window_id, ed.filename.clone());
+        match result {
+            Ok(()) => {
+                ed.mark_saved(text, "Saved to remote");
+                self.set_toast(ToastTone::Success, format!("Saved '{filename}'"));
+            }
+            Err(err) => {
+                ed.error = Some(format!("Not saved: {err}"));
+                self.set_toast(ToastTone::Danger, err);
+            }
+        }
+        self.close_saved_editor(win_id)
     }
 
     fn sftp_open_edit_file(&mut self, side: SftpPaneSide, entry: FileEntry) -> Task<Message> {
@@ -18089,7 +18033,7 @@ fn posix_parent(path: &str) -> String {
     }
 }
 
-fn compute_auto_indent_newline(filename: &str, content: &text_editor::Content) -> String {
+fn compute_auto_indent_newline(filename: &str, content: &EditorContent) -> String {
     use crate::views::code_highlight::CodeLanguage;
     let lang = CodeLanguage::from_filename(filename);
     let pos = content.cursor().position;
@@ -19925,7 +19869,7 @@ mod tests {
             text_editor::Action::Edit(text_editor::Edit::Insert('!')),
         ));
         assert!(app.sftp_editors[0].dirty);
-        let _ = app.update(Message::SftpEditorSave(editor_win));
+        let _ = app.update(Message::SftpEditorCommand(editor_win, EditorCommand::Save));
         assert!(!app.sftp_editors[0].dirty);
         let _ = app.update(Message::SftpEditorClose(editor_win));
         assert!(app.sftp_editors.is_empty());
@@ -23059,11 +23003,14 @@ mod tests {
             .first()
             .expect("expected SftpEditorDoc window")
             .window_id;
-        let _ = app.update(Message::SftpEditorToggleWrap(win_id));
+        let _ = app.update(Message::SftpEditorCommand(
+            win_id,
+            EditorCommand::ToggleWrap,
+        ));
         let _ = app.update(Message::SftpEditorToggleFind(win_id));
         let _ = app.update(Message::SftpEditorFindQuery(win_id, "1".into()));
         let _ = app.update(Message::SftpEditorZoom(win_id, 2.0));
-        let _ = app.update(Message::SftpEditorFormat(win_id));
+        let _ = app.update(Message::SftpEditorCommand(win_id, EditorCommand::Format));
         {
             let ed = app
                 .sftp_editors
@@ -23076,7 +23023,7 @@ mod tests {
             assert!(ed.dirty);
             assert!(ed.content.text().contains('\n'));
         }
-        let _ = app.update(Message::SftpEditorRevert(win_id));
+        let _ = app.update(Message::SftpEditorCommand(win_id, EditorCommand::Revert));
         let ed = app
             .sftp_editors
             .iter()
@@ -23657,7 +23604,7 @@ mod tests {
         assert!(!app.sftp_editors[1].dirty);
         assert_eq!(app.title_for_window(win1), "● one.txt — Gema Editor");
 
-        let _ = app.update(Message::SftpEditorSave(win1));
+        let _ = app.update(Message::SftpEditorCommand(win1, EditorCommand::Save));
         assert!(!app.sftp_editors[0].dirty);
         assert_eq!(app.title_for_window(win1), "one.txt — Gema Editor");
         assert!(fs::read_to_string(docs.join("one.txt"))
@@ -23669,6 +23616,298 @@ mod tests {
         let _ = app.update(Message::WindowClosed(win1));
         assert_eq!(app.sftp_editors.len(), 1);
         assert_eq!(app.sftp_editors[0].window_id, win2);
+    }
+
+    /// Opens `text` as `name` in a file editor and returns the app and its window.
+    fn app_with_editor(name: &str, text: &str) -> (GemaApp, window::Id, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(name);
+        fs::write(&path, text).unwrap();
+        let mut app = test_app();
+        app.sftp.home_dir = temp.path().to_path_buf();
+        app.sftp.user_data_dir = temp.path().join("appdata");
+        let _ = app.update(Message::SftpNavigateTo(
+            SftpPaneSide::Left,
+            temp.path().to_string_lossy().to_string(),
+        ));
+        let entry = app.sftp.left.entries.iter().find(|e| e.name == name);
+        let entry = entry.cloned().expect("the file is listed");
+        let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, entry));
+        let window = app.sftp_editors[0].window_id;
+        (app, window, temp)
+    }
+
+    /// Runs `steps` against the real view of the editor window. Each step is a
+    /// mouse position and the events to send there; messages are applied after it.
+    fn drive_editor(app: &mut GemaApp, window: window::Id, steps: &[(Point, iced::Event)]) {
+        use iced::advanced::{clipboard, mouse::Cursor};
+        use iced_test::runtime::{user_interface::Cache, UserInterface};
+
+        let size = Size::new(920.0, 680.0);
+        let mut renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::MONOSPACE,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless renderer");
+        let mut cache = Cache::default();
+        for (position, event) in steps {
+            let mut messages = Vec::new();
+            {
+                let view = app.view_window(window);
+                let mut ui = UserInterface::build(view, size, cache, &mut renderer);
+                let _ = ui.update(
+                    std::slice::from_ref(event),
+                    Cursor::Available(*position),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                cache = ui.into_cache();
+            }
+            for message in messages {
+                let _ = app.update(message);
+            }
+        }
+        // Lays the last changes out.
+        let view = app.view_window(window);
+        let _ = UserInterface::build(view, size, cache, &mut renderer);
+    }
+
+    #[test]
+    fn selecting_past_the_edge_of_the_editor_scrolls_while_the_mouse_is_held() {
+        let text: Vec<String> = (1..=300).map(|i| format!("line {i}")).collect();
+        let (mut app, window, _temp) = app_with_editor("long.txt", &text.join("\n"));
+        let inside = Point::new(200.0, 300.0);
+        let below = Point::new(200.0, 675.0);
+        let above = Point::new(200.0, 5.0);
+        let moved = |position| {
+            (
+                position,
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+            )
+        };
+        let start = Instant::now();
+        let redraw = |position, tick: u64| {
+            let at = start + Duration::from_millis(tick * 60);
+            (
+                position,
+                iced::Event::Window(window::Event::RedrawRequested(at)),
+            )
+        };
+        let button = |event| (inside, iced::Event::Mouse(event));
+
+        let mut steps = vec![
+            moved(inside),
+            button(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            moved(below),
+        ];
+        steps.extend((1..=40).map(|tick| redraw(below, tick)));
+        drive_editor(&mut app, window, &steps);
+        let cursor = app.sftp_editors[0].content.cursor();
+        let anchor = cursor.selection.expect("text is selected").line;
+        assert!(anchor < 30, "{cursor:?}");
+        assert!(cursor.position.line > 60, "{cursor:?}");
+
+        // Back up, over the start of the selection to the first line.
+        let mut steps = vec![
+            moved(inside),
+            button(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            moved(above),
+        ];
+        steps.extend((41..=140).map(|tick| redraw(above, tick)));
+        steps.push(button(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        steps.push(moved(below));
+        steps.extend((141..=150).map(|tick| redraw(below, tick)));
+        drive_editor(&mut app, window, &steps);
+        let cursor = app.sftp_editors[0].content.cursor();
+        assert_eq!(cursor.position.line, 0, "{cursor:?}");
+        assert!(cursor.selection.expect("text is selected").line > 30);
+    }
+
+    fn run(app: &mut GemaApp, window: window::Id, command: EditorCommand) {
+        let _ = app.update(Message::SftpEditorCommand(window, command));
+    }
+
+    fn type_text(app: &mut GemaApp, window: window::Id, text: &str) {
+        for ch in text.chars() {
+            let insert = text_editor::Action::Edit(text_editor::Edit::Insert(ch));
+            let _ = app.update(Message::SftpEditorAction(window, insert));
+        }
+    }
+
+    #[test]
+    fn editor_commands_change_the_file_and_can_be_undone() {
+        let text = "fn a() {}\nfn b() {}\n";
+        let (mut app, window, _temp) = app_with_editor("main.rs", text);
+        let shown = |app: &GemaApp| app.sftp_editors[0].content.text();
+
+        run(&mut app, window, EditorCommand::ToggleComment);
+        assert_eq!(shown(&app), "// fn a() {}\nfn b() {}\n");
+        assert!(app.sftp_editors[0].dirty);
+        run(&mut app, window, EditorCommand::MoveLineDown);
+        assert_eq!(shown(&app), "fn b() {}\n// fn a() {}\n");
+        run(&mut app, window, EditorCommand::Undo);
+        run(&mut app, window, EditorCommand::Undo);
+        assert_eq!(shown(&app), text);
+        assert!(!app.sftp_editors[0].dirty, "undone back to the saved file");
+        run(&mut app, window, EditorCommand::Redo);
+        assert_eq!(shown(&app), "// fn a() {}\nfn b() {}\n");
+
+        // Reverting and formatting can be undone too.
+        type_text(&mut app, window, "xy");
+        run(&mut app, window, EditorCommand::Revert);
+        assert_eq!(shown(&app), text);
+        assert!(!app.sftp_editors[0].dirty);
+        run(&mut app, window, EditorCommand::Undo);
+        assert!(shown(&app).contains("xy"));
+
+        // Tab over several lines indents them instead of replacing them.
+        run(&mut app, window, EditorCommand::Revert);
+        run(&mut app, window, EditorCommand::SelectAll);
+        let _ = app.update(Message::SftpEditorPressTab(window));
+        assert_eq!(shown(&app), "    fn a() {}\n    fn b() {}\n");
+        run(&mut app, window, EditorCommand::Outdent);
+        assert_eq!(shown(&app), text);
+        run(&mut app, window, EditorCommand::SelectAll);
+        run(&mut app, window, EditorCommand::Cut);
+        assert_eq!(shown(&app), "");
+    }
+
+    #[test]
+    fn json_is_never_commented() {
+        let (mut app, window, _temp) = app_with_editor("data.json", "{\"a\": 1}");
+        run(&mut app, window, EditorCommand::ToggleComment);
+        let ed = &app.sftp_editors[0];
+        assert_eq!(ed.content.text(), "{\"a\": 1}");
+        assert!(!ed.dirty && !ed.can_run(EditorCommand::ToggleComment));
+        assert_eq!(ed.status_note.as_deref(), Some("JSON has no comments"));
+    }
+
+    #[test]
+    fn the_right_click_menu_opens_at_the_mouse_and_runs_commands() {
+        let (mut app, window, _temp) = app_with_editor("a.txt", "one\ntwo\nthree");
+        let click = |position, button| {
+            [
+                iced::Event::Mouse(mouse::Event::CursorMoved { position }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ]
+            .map(|event| (position, event))
+        };
+        let at = Point::new(300.0, 100.0);
+        drive_editor(&mut app, window, &click(at, mouse::Button::Right));
+        assert_eq!(app.sftp_editors[0].menu, Some(at));
+        assert!(!app.sftp_editors[0].can_run(EditorCommand::Copy));
+        // Select All is the sixth entry, below the first divider.
+        let select_all = Point::new(at.x + 40.0, at.y + 6.0 + 5.5 * 27.0 + 9.0);
+        drive_editor(&mut app, window, &click(select_all, mouse::Button::Left));
+        let ed = &app.sftp_editors[0];
+        assert_eq!(ed.menu, None);
+        assert_eq!(
+            ed.content.selected_text().as_deref(),
+            Some("one\ntwo\nthree")
+        );
+
+        // A right click on the selection keeps it.
+        let on_text = Point::new(70.0, 90.0);
+        drive_editor(&mut app, window, &click(on_text, mouse::Button::Right));
+        assert!(app.sftp_editors[0].can_run(EditorCommand::Copy));
+        let escape = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::WindowKeyPressed(
+            window,
+            escape,
+            keyboard::Modifiers::NONE,
+        ));
+        assert_eq!(app.sftp_editors[0].menu, None);
+    }
+
+    #[test]
+    fn closing_an_editor_window_asks_about_unsaved_changes() {
+        let (mut app, window, temp) = app_with_editor("a.txt", "one");
+        type_text(&mut app, window, "x");
+        let _ = app.update(Message::WindowCloseRequested(window));
+        assert!(app.sftp_editors[0].confirms_close);
+        let _ = app.update(Message::SftpEditorCancelClose(window));
+        assert!(!app.sftp_editors[0].confirms_close);
+        let _ = app.update(Message::WindowCloseRequested(window));
+        let _ = app.update(Message::SftpEditorSaveAndClose(window));
+        assert!(app.sftp_editors.is_empty());
+        assert_eq!(
+            fs::read_to_string(temp.path().join("a.txt")).unwrap(),
+            "xone"
+        );
+
+        let (mut app, window, _temp) = app_with_editor("b.txt", "one");
+        let _ = app.update(Message::WindowCloseRequested(window));
+        assert!(app.sftp_editors.is_empty(), "nothing to ask about");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_saved_keeps_its_window() {
+        let (mut app, window, temp) = app_with_editor("a.txt", "one");
+        type_text(&mut app, window, "x");
+        fs::remove_file(temp.path().join("a.txt")).unwrap();
+        fs::create_dir(temp.path().join("a.txt")).unwrap();
+        let _ = app.update(Message::SftpEditorSaveAndClose(window));
+        let ed = &app.sftp_editors[0];
+        assert!(ed.dirty && ed.error.is_some() && !ed.closes_when_saved);
+    }
+
+    #[test]
+    fn quitting_waits_for_unsaved_editors() {
+        let (mut app, window, _temp) = app_with_editor("a.txt", "one");
+        type_text(&mut app, window, "x");
+        let main = window::Id::unique();
+        app.main_window_id = Some(main);
+        let _ = app.update(Message::WindowClosed(main));
+        assert!(app.sftp_editors[0].confirms_close && app.quits_after_editors);
+        // The main window is gone, so Gema still ends with this editor.
+        let _ = app.update(Message::SftpEditorCancelClose(window));
+        assert!(app.quits_after_editors);
+        let _ = app.update(Message::SftpEditorClose(window));
+        assert!(app.sftp_editors.is_empty());
+    }
+
+    #[test]
+    fn a_remote_file_is_saved_when_the_server_says_so() {
+        let (mut app, _, _temp) = app_with_editor("a.txt", "local");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let side = SftpPaneSide::Right;
+        let pane = app.sftp.pane_mut(side);
+        pane.mode = SftpPaneMode::Remote {
+            host_id: "h".into(),
+            host_label: "h".into(),
+        };
+        pane.cmd_tx = Some(tx);
+        pane.generation = 7;
+        let _ =
+            app.open_sftp_editor_window(side, "/r.txt".into(), "r.txt".into(), "r".into(), false);
+        let window = app.sftp_editors[1].window_id;
+        let saved = |result| {
+            Message::Bridge(BridgeEvent::SftpFileSaved {
+                side,
+                generation: 7,
+                path: "/r.txt".into(),
+                result,
+            })
+        };
+
+        type_text(&mut app, window, "x");
+        let _ = app.update(Message::SftpEditorSaveAndClose(window));
+        assert!(
+            matches!(rx.try_recv(), Ok(SftpCommand::WriteText { content, .. }) if content == "xr")
+        );
+        assert!(app.sftp_editors[1].dirty, "not saved before the answer");
+        let _ = app.update(saved(Err("disk full".into())));
+        let ed = &app.sftp_editors[1];
+        assert!(ed.dirty && ed.error.as_deref() == Some("Not saved: disk full"));
+
+        let _ = app.update(Message::SftpEditorSaveAndClose(window));
+        let _ = app.update(saved(Ok(())));
+        assert_eq!(app.sftp_editors.len(), 1, "saved and closed");
     }
 
     #[test]
@@ -23759,7 +23998,7 @@ mod tests {
         let _ = app.update(Message::SftpEditorAutoIndentEnter(win_id));
         assert_eq!(app.sftp_editors[0].content.text(), "fn main() {\n    ");
 
-        let _ = app.update(Message::SftpEditorInsertTab(win_id));
+        let _ = app.update(Message::SftpEditorPressTab(win_id));
         assert_eq!(app.sftp_editors[0].content.text(), "fn main() {\n        ");
         assert_eq!(app.sftp_editors[0].line_count, 2);
         assert_eq!(app.sftp_editors[0].longest_line_cols, 11);
@@ -23782,15 +24021,18 @@ mod tests {
         let _ = app.update(Message::SftpOpenEditFile(SftpPaneSide::Left, big_entry));
         let big_win = app.sftp_editors[1].window_id;
         assert_eq!(app.sftp_editors[1].line_count, 300);
-        assert_eq!(app.sftp_editors[1].scroll_top_line, 0);
+        let top_line = |app: &GemaApp| app.sftp_editors[1].content.line_tops()[0].0;
 
+        drive_editor(&mut app, big_win, &[]);
         let _ = app.update(Message::SftpEditorScrollToLine(big_win, 120));
-        assert_eq!(app.sftp_editors[1].scroll_top_line, 120);
+        drive_editor(&mut app, big_win, &[]);
+        assert_eq!(top_line(&app), 120);
         let _ = app.update(Message::SftpEditorAction(
             big_win,
             text_editor::Action::Scroll { lines: -10 },
         ));
-        assert_eq!(app.sftp_editors[1].scroll_top_line, 110);
+        drive_editor(&mut app, big_win, &[]);
+        assert_eq!(top_line(&app), 110);
     }
 
     #[test]
