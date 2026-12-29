@@ -1,5 +1,7 @@
 //! GPU-accelerated terminal grid canvas built on `iced::widget::canvas`.
 
+use std::time::{Duration, Instant};
+
 use gema_core::domain::{BackspaceMode, CursorStylePref};
 use gema_core::TermSize;
 use gema_term::{CursorShape, RenderedCell, SearchMatch, TerminalSnapshot};
@@ -19,6 +21,12 @@ pub const TERMINAL_PADDING_X: f32 = 6.0;
 pub const TERMINAL_PADDING_Y: f32 = 4.0;
 const PADDING_X: f32 = TERMINAL_PADDING_X;
 const PADDING_Y: f32 = TERMINAL_PADDING_Y;
+
+/// How far from the right edge the scrollbar takes clicks.
+const SCROLLBAR_ZONE: f32 = 12.0;
+const SCROLLBAR_MARGIN: f32 = 4.0;
+const DRAG_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_DRAG_SCROLL_LINES: i32 = 10;
 
 /// Computes rendered cell `(width, height)` in logical pixels from font, size and line height.
 pub fn terminal_cell_metrics(font: &TerminalFont, font_size: f32, line_height: f32) -> (f32, f32) {
@@ -42,7 +50,16 @@ pub enum TerminalMessage {
     StartSelection(pane_grid::Pane, usize, usize),
     UpdateSelection(pane_grid::Pane, usize, usize),
     FinishSelection(pane_grid::Pane),
+    /// The selection reached an edge: scroll, then extend it to a cell.
+    ScrollSelection {
+        pane: pane_grid::Pane,
+        lines: i32,
+        col: usize,
+        row: usize,
+    },
     Scroll(pane_grid::Pane, i32),
+    /// Show the output this many lines above the newest.
+    ScrollTo(pane_grid::Pane, usize),
     Resize(pane_grid::Pane, TermSize),
     ContextMenu(pane_grid::Pane),
 }
@@ -150,6 +167,12 @@ pub fn resolve_autocomplete_key(
 #[derive(Debug, Default)]
 pub struct TerminalCanvasState {
     dragging: bool,
+    /// Where the mouse was last while text is selected, also outside the terminal.
+    drag_position: Option<Point>,
+    next_drag_scroll: Option<Instant>,
+    /// Where the thumb of the scrollbar is held, from its top.
+    scrollbar_grab: Option<f32>,
+    scrollbar_hovered: bool,
     last_grid_size: Option<TermSize>,
 }
 
@@ -194,6 +217,60 @@ impl TerminalCanvas<'_> {
         let max_row = usize::from(self.snapshot.size.rows).saturating_sub(1);
         (col.min(max_col), row.min(max_row))
     }
+
+    fn is_over_scrollbar(&self, local_pos: Point, size: Size) -> bool {
+        local_pos.x >= size.width - SCROLLBAR_ZONE && scrollbar_thumb(size, self.snapshot).is_some()
+    }
+
+    /// Scrolls so that the thumb is where the mouse holds it.
+    fn drag_scrollbar(&self, y: f32, grab: f32, size: Size) -> Option<Action<TerminalMessage>> {
+        let thumb = scrollbar_thumb(size, self.snapshot)?;
+        let room = scrollbar_track(size) - thumb.height;
+        let from_top = if room > 0.0 {
+            ((y - grab - SCROLLBAR_MARGIN) / room).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let offset = ((1.0 - from_top) * self.snapshot.history_size as f32).round() as usize;
+        Some(Action::publish(TerminalMessage::ScrollTo(
+            self.pane, offset,
+        )))
+    }
+
+    /// Scrolls while the mouse holds a selection at the top or bottom edge or past
+    /// it. The edges count because a mouse cannot leave a maximized window.
+    fn drag_scroll(
+        &self,
+        state: &mut TerminalCanvasState,
+        now: Instant,
+        size: Size,
+    ) -> Option<Action<TerminalMessage>> {
+        let position = state.drag_position.filter(|_| state.dragging)?;
+        let above = PADDING_Y - position.y;
+        let below = position.y - (size.height - PADDING_Y);
+        let snapshot = self.snapshot;
+        let (distance, direction) =
+            if above > 0.0 && snapshot.display_offset < snapshot.history_size {
+                (above, 1)
+            } else if below > 0.0 && snapshot.display_offset > 0 {
+                (below, -1)
+            } else {
+                return None;
+            };
+        if let Some(next) = state.next_drag_scroll.filter(|next| *next > now) {
+            return Some(Action::request_redraw_at(next));
+        }
+        state.next_drag_scroll = Some(now + DRAG_SCROLL_INTERVAL);
+        let (_, cell_height) = self.cell_metrics();
+        let lines = (1 + (distance / cell_height) as i32).min(MAX_DRAG_SCROLL_LINES);
+        let (col, row) = self.cell_at_position(position);
+        Some(Action::publish(TerminalMessage::ScrollSelection {
+            pane: self.pane,
+            lines: lines * direction,
+            col,
+            row,
+        }))
+    }
 }
 
 impl Program<TerminalMessage> for TerminalCanvas<'_> {
@@ -218,11 +295,28 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
 
         let (_, cell_height) = self.cell_metrics();
         match event {
-            Event::Window(window::Event::Resized(_)) => None,
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                self.drag_scroll(state, *now, bounds.size())
+            }
             Event::Mouse(mouse_event) => match mouse_event {
                 mouse::Event::ButtonPressed(mouse::Button::Left) => {
                     let local_pos = cursor.position_in(bounds)?;
+                    if self.is_over_scrollbar(local_pos, bounds.size()) {
+                        let thumb = scrollbar_thumb(bounds.size(), self.snapshot)?;
+                        let in_thumb = local_pos.y - thumb.y;
+                        // A click next to the thumb brings its middle there.
+                        let grab = if (0.0..=thumb.height).contains(&in_thumb) {
+                            in_thumb
+                        } else {
+                            thumb.height / 2.0
+                        };
+                        state.scrollbar_grab = Some(grab);
+                        return self
+                            .drag_scrollbar(local_pos.y, grab, bounds.size())
+                            .map(Action::and_capture);
+                    }
                     state.dragging = true;
+                    state.drag_position = None;
                     let (col, row) = self.cell_at_position(local_pos);
                     Some(
                         Action::publish(TerminalMessage::StartSelection(self.pane, col, row))
@@ -237,8 +331,19 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                     cursor.position_in(bounds)?;
                     Some(Action::publish(TerminalMessage::ContextMenu(self.pane)).and_capture())
                 }
+                mouse::Event::CursorMoved { .. } if state.scrollbar_grab.is_some() => {
+                    let local_pos = cursor.position_from(bounds.position())?;
+                    self.drag_scrollbar(local_pos.y, state.scrollbar_grab?, bounds.size())
+                }
+                mouse::Event::ButtonReleased(mouse::Button::Left)
+                    if state.scrollbar_grab.is_some() =>
+                {
+                    state.scrollbar_grab = None;
+                    Some(Action::request_redraw())
+                }
                 mouse::Event::CursorMoved { .. } if state.dragging => {
                     let local_pos = cursor.position_from(bounds.position())?;
+                    state.drag_position = Some(local_pos);
                     let (col, row) = self.cell_at_position(local_pos);
                     Some(Action::publish(TerminalMessage::UpdateSelection(
                         self.pane, col, row,
@@ -247,6 +352,14 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                 mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
                     state.dragging = false;
                     Some(Action::publish(TerminalMessage::FinishSelection(self.pane)))
+                }
+                mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft => {
+                    let hovered = cursor
+                        .position_in(bounds)
+                        .is_some_and(|pos| self.is_over_scrollbar(pos, bounds.size()));
+                    let changed = hovered != state.scrollbar_hovered;
+                    state.scrollbar_hovered = hovered;
+                    changed.then(Action::request_redraw)
                 }
                 mouse::Event::WheelScrolled { delta } => {
                     cursor.position_in(bounds)?;
@@ -341,7 +454,7 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -390,22 +503,33 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                     term_theme,
                 );
             }
-
-            if self.snapshot.history_size > 0 && !self.snapshot.is_alt_screen {
-                draw_scrollbar(frame, bounds.size(), self.snapshot, term_theme.foreground);
-            }
         });
 
-        vec![geometry]
+        let mut layers = vec![geometry];
+        if let Some(thumb) = scrollbar_thumb(bounds.size(), self.snapshot) {
+            // Not in the cache, because it changes under the mouse.
+            let mut frame = Frame::new(renderer, bounds.size());
+            let held = state.scrollbar_grab.is_some();
+            let is_active = held || state.scrollbar_hovered;
+            draw_scrollbar(&mut frame, thumb, is_active, term_theme.foreground);
+            layers.push(frame.into_geometry());
+        }
+        layers
     }
 
     fn mouse_interaction(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if cursor.is_over(bounds) {
+        let over_scrollbar = !state.dragging
+            && cursor
+                .position_in(bounds)
+                .is_some_and(|pos| self.is_over_scrollbar(pos, bounds.size()));
+        if over_scrollbar || state.scrollbar_grab.is_some() {
+            mouse::Interaction::Idle
+        } else if cursor.is_over(bounds) {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::default()
@@ -616,25 +740,39 @@ fn draw_cursor(
     }
 }
 
-fn draw_scrollbar(
-    frame: &mut Frame,
-    bounds_size: Size,
-    snapshot: &TerminalSnapshot,
-    fg_color: Color,
-) {
-    let visible_rows = f32::from(snapshot.size.rows).max(1.0);
-    let total_rows = visible_rows + (snapshot.history_size as f32);
-    let track_h = (bounds_size.height - 8.0).max(20.0);
-    let thumb_h = ((visible_rows / total_rows) * track_h).clamp(24.0, track_h);
-    let scroll_frac = 1.0
-        - (snapshot.display_offset as f32 / (snapshot.history_size as f32).max(1.0))
-            .clamp(0.0, 1.0);
-    let y = 4.0 + scroll_frac * (track_h - thumb_h);
-    let thumb_w = 4.0;
-    let x = (bounds_size.width - thumb_w - 3.0).max(0.0);
-    let mut color = fg_color;
-    color.a = 0.26;
-    let path = Path::rounded_rectangle(Point::new(x, y), Size::new(thumb_w, thumb_h), 2.0.into());
+fn scrollbar_track(size: Size) -> f32 {
+    (size.height - SCROLLBAR_MARGIN * 2.0).max(20.0)
+}
+
+/// Where the thumb of the scrollbar is, if there is anything to scroll.
+fn scrollbar_thumb(size: Size, snapshot: &TerminalSnapshot) -> Option<Rectangle> {
+    if snapshot.history_size == 0 || snapshot.is_alt_screen {
+        return None;
+    }
+    let history = snapshot.history_size as f32;
+    let visible = f32::from(snapshot.size.rows).max(1.0);
+    let track = scrollbar_track(size);
+    let height = (visible / (visible + history) * track).max(24.0).min(track);
+    let from_top = 1.0 - (snapshot.display_offset as f32 / history).clamp(0.0, 1.0);
+    let width = 4.0;
+    Some(Rectangle {
+        x: (size.width - width - 3.0).max(0.0),
+        y: SCROLLBAR_MARGIN + from_top * (track - height),
+        width,
+        height,
+    })
+}
+
+fn draw_scrollbar(frame: &mut Frame, thumb: Rectangle, is_active: bool, fg_color: Color) {
+    // Wider and clearer under the mouse, so that it looks like something to hold.
+    let (extra, alpha) = if is_active { (3.0, 0.5) } else { (0.0, 0.26) };
+    let position = Point::new(thumb.x - extra, thumb.y);
+    let size = Size::new(thumb.width + extra, thumb.height);
+    let path = Path::rounded_rectangle(position, size, (size.width / 2.0).into());
+    let color = Color {
+        a: alpha,
+        ..fg_color
+    };
     frame.fill(&path, color);
 }
 
@@ -647,6 +785,15 @@ mod tests {
     };
 
     fn with_canvas(font: &TerminalFont, check: impl FnOnce(TerminalCanvas<'_>)) {
+        with_scrolled_canvas(font, 0, 0, check);
+    }
+
+    fn with_scrolled_canvas(
+        font: &TerminalFont,
+        display_offset: usize,
+        history_size: usize,
+        check: impl FnOnce(TerminalCanvas<'_>),
+    ) {
         let snapshot = TerminalSnapshot {
             size: TermSize::new(80, 24).unwrap(),
             rows: Vec::new(),
@@ -656,8 +803,8 @@ mod tests {
                 visible: true,
                 shape: CursorShape::Block,
             },
-            display_offset: 0,
-            history_size: 0,
+            display_offset,
+            history_size,
             is_alt_screen: false,
             title: None,
         };
@@ -918,5 +1065,159 @@ mod tests {
             ),
             AutocompleteKeyOutcome::PassToTerminal
         );
+    }
+
+    const BOUNDS: Rectangle = Rectangle {
+        x: 100.0,
+        y: 50.0,
+        width: 690.0,
+        height: 464.0,
+    };
+
+    /// Sends an event with the mouse at a position in the terminal.
+    fn send(
+        canvas: &TerminalCanvas<'_>,
+        state: &mut TerminalCanvasState,
+        (x, y): (f32, f32),
+        event: Event,
+    ) -> (Option<TerminalMessage>, window::RedrawRequest) {
+        state.last_grid_size = Some(canvas.grid_size_for_bounds(BOUNDS));
+        let position = Point::new(BOUNDS.x + x, BOUNDS.y + y);
+        let cursor = mouse::Cursor::Available(position);
+        canvas.update(state, &event, BOUNDS, cursor).map_or(
+            (None, window::RedrawRequest::Wait),
+            |action| {
+                let (message, redraw, _) = action.into_inner();
+                (message, redraw)
+            },
+        )
+    }
+
+    fn left(pressed: bool) -> Event {
+        Event::Mouse(if pressed {
+            mouse::Event::ButtonPressed(mouse::Button::Left)
+        } else {
+            mouse::Event::ButtonReleased(mouse::Button::Left)
+        })
+    }
+
+    fn moved() -> Event {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::ORIGIN,
+        })
+    }
+
+    #[test]
+    fn selecting_past_an_edge_scrolls_until_the_button_is_released() {
+        let start = Instant::now();
+        let redraw = |ms| {
+            Event::Window(window::Event::RedrawRequested(
+                start + Duration::from_millis(ms),
+            ))
+        };
+        let scrolled = |message| match message {
+            Some(TerminalMessage::ScrollSelection { lines, row, .. }) => Some((lines, row)),
+            _ => None,
+        };
+        with_scrolled_canvas(&TerminalFont::bundled(), 50, 100, |canvas| {
+            let mut state = TerminalCanvasState::default();
+            let above = (200.0, -10.0);
+            send(&canvas, &mut state, (200.0, 100.0), left(true));
+            send(&canvas, &mut state, (200.0, 120.0), moved());
+            assert_eq!(
+                scrolled(send(&canvas, &mut state, (200.0, 120.0), redraw(0)).0),
+                None,
+                "the mouse is inside"
+            );
+
+            send(&canvas, &mut state, above, moved());
+            // The mouse is held still from here on.
+            assert_eq!(
+                scrolled(send(&canvas, &mut state, above, redraw(0)).0),
+                Some((1, 0))
+            );
+            let (message, next) = send(&canvas, &mut state, above, redraw(10));
+            assert!(message.is_none(), "too early");
+            assert!(matches!(next, window::RedrawRequest::At(_)), "{next:?}");
+            assert_eq!(
+                scrolled(send(&canvas, &mut state, above, redraw(60)).0),
+                Some((1, 0))
+            );
+            // Further away is faster.
+            let far = (200.0, -80.0);
+            send(&canvas, &mut state, far, moved());
+            let (lines, _) = scrolled(send(&canvas, &mut state, far, redraw(200)).0).unwrap();
+            assert!(lines > 2, "{lines}");
+
+            // The last pixels of a window at the bottom of the screen.
+            let bottom = (200.0, BOUNDS.height - 1.0);
+            send(&canvas, &mut state, bottom, moved());
+            assert_eq!(
+                scrolled(send(&canvas, &mut state, bottom, redraw(300)).0),
+                Some((-1, 23))
+            );
+
+            send(&canvas, &mut state, bottom, left(false));
+            assert!(send(&canvas, &mut state, bottom, redraw(400)).0.is_none());
+        });
+
+        // Nothing is left to scroll to.
+        with_scrolled_canvas(&TerminalFont::bundled(), 100, 100, |canvas| {
+            let mut state = TerminalCanvasState::default();
+            send(&canvas, &mut state, (200.0, 100.0), left(true));
+            send(&canvas, &mut state, (200.0, -10.0), moved());
+            let (message, next) = send(&canvas, &mut state, (200.0, -10.0), redraw(0));
+            assert!(message.is_none() && matches!(next, window::RedrawRequest::Wait));
+        });
+    }
+
+    #[test]
+    fn the_scrollbar_can_be_clicked_and_dragged() {
+        let target = |message| match message {
+            Some(TerminalMessage::ScrollTo(_, offset)) => Some(offset),
+            _ => None,
+        };
+        let x = BOUNDS.width - 5.0;
+        with_scrolled_canvas(&TerminalFont::bundled(), 0, 1000, |canvas| {
+            let mut state = TerminalCanvasState::default();
+            // On the track: jumps there, and follows the mouse to the ends.
+            let middle = (x, BOUNDS.height / 2.0);
+            assert_eq!(
+                target(send(&canvas, &mut state, middle, left(true)).0),
+                Some(500)
+            );
+            assert_eq!(
+                target(send(&canvas, &mut state, (300.0, -50.0), moved()).0),
+                Some(1000)
+            );
+            assert_eq!(
+                target(send(&canvas, &mut state, (x, 900.0), moved()).0),
+                Some(0)
+            );
+            assert!(send(&canvas, &mut state, middle, left(false)).0.is_none());
+            assert!(target(send(&canvas, &mut state, middle, moved()).0).is_none());
+
+            // On the thumb: it stays under the mouse.
+            let thumb = (x, BOUNDS.height - 8.0);
+            assert_eq!(
+                target(send(&canvas, &mut state, thumb, left(true)).0),
+                Some(0)
+            );
+            send(&canvas, &mut state, thumb, left(false));
+
+            // Text next to it can still be selected.
+            assert!(matches!(
+                send(&canvas, &mut state, (x - 20.0, 100.0), left(true)).0,
+                Some(TerminalMessage::StartSelection(..))
+            ));
+        });
+        // Without a scrollbar its place belongs to the text.
+        with_canvas(&TerminalFont::bundled(), |canvas| {
+            let mut state = TerminalCanvasState::default();
+            assert!(matches!(
+                send(&canvas, &mut state, (x, 100.0), left(true)).0,
+                Some(TerminalMessage::StartSelection(..))
+            ));
+        });
     }
 }

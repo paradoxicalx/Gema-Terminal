@@ -203,6 +203,13 @@ impl TerminalEngine {
         self.term.scroll_display(Scroll::Delta(delta));
     }
 
+    /// Scrolls the viewport `offset` lines up from the newest output.
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        let target = offset.min(self.term.history_size()) as i32;
+        let current = self.term.grid().display_offset() as i32;
+        self.scroll_display(target - current);
+    }
+
     /// Scrolls the viewport so `line` (`0..rows` active, `< 0` scrollback) becomes visible.
     pub fn scroll_to_line(&mut self, line: i32) {
         let rows = usize::from(self.size.rows);
@@ -318,11 +325,13 @@ impl TerminalEngine {
         self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
     }
 
-    /// Extends the active text selection to viewport cell `(col, row)`.
+    /// Extends the active text selection to viewport cell `(col, row)`. The cells at
+    /// both ends belong to it, also when it goes backwards.
     pub fn update_selection(&mut self, col: usize, row: usize) {
         let point = self.clamped_viewport_point(col, row);
         if let Some(selection) = self.term.selection.as_mut() {
             selection.update(point, Side::Right);
+            selection.include_all();
         }
     }
 
@@ -728,5 +737,52 @@ mod tests {
         assert_eq!(extracted.first().copied(), Some("entry-031"));
         assert_eq!(extracted.last().copied(), Some("entry-080"));
         assert_eq!(engine.scrollback_text(0), "");
+    }
+
+    #[test]
+    fn a_selection_includes_both_ends_in_every_direction() {
+        let mut engine = TerminalEngine::new(test_size(20, 4), 100);
+        engine.feed(b"hello world\r\nsecond");
+        let mut select = |from: (usize, usize), to: (usize, usize)| {
+            engine.start_selection(from.0, from.1);
+            engine.update_selection(to.0, to.1);
+            engine.selected_text().unwrap_or_default()
+        };
+        assert_eq!(select((0, 0), (4, 0)), "hello");
+        assert_eq!(select((4, 0), (0, 0)), "hello");
+        assert_eq!(select((2, 1), (6, 0)), "world\nsec");
+        assert_eq!(select((3, 0), (3, 0)), "l");
+
+        // The mouse goes past the start and comes back.
+        engine.start_selection(4, 0);
+        engine.update_selection(0, 0);
+        engine.update_selection(6, 0);
+        assert_eq!(engine.selected_text().as_deref(), Some("o w"));
+
+        engine.start_selection(4, 0);
+        assert_eq!(engine.selected_text().unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn a_selection_grows_while_the_view_scrolls() {
+        let mut engine = TerminalEngine::new(test_size(20, 4), 100);
+        for i in 1..=15 {
+            engine.feed(format!("line-{i:02}\r\n").as_bytes());
+        }
+        engine.start_selection(6, 2);
+        for _ in 0..12 {
+            engine.scroll_display(1);
+            engine.update_selection(0, 0);
+        }
+        let text = engine.selected_text().unwrap();
+        assert!(text.starts_with("line-01\nline-02\n"), "{text}");
+        assert!(text.ends_with("line-15"), "{text}");
+
+        engine.scroll_to_offset(5);
+        assert_eq!(engine.snapshot().display_offset, 5);
+        engine.scroll_to_offset(1000);
+        assert_eq!(engine.snapshot().display_offset, 12);
+        engine.scroll_to_offset(0);
+        assert_eq!(engine.snapshot().display_offset, 0);
     }
 }

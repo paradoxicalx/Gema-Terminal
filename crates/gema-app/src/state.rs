@@ -9381,6 +9381,26 @@ impl GemaApp {
                     session.cache.clear();
                 }
             }
+            TerminalMessage::ScrollSelection {
+                pane,
+                lines,
+                col,
+                row,
+            } => {
+                if let Some(session) = tab.panes.get_mut(pane) {
+                    session.engine.scroll_display(lines);
+                    session.engine.update_selection(col, row);
+                    session.snapshot = session.engine.snapshot();
+                    session.cache.clear();
+                }
+            }
+            TerminalMessage::ScrollTo(pane, offset) => {
+                if let Some(session) = tab.panes.get_mut(pane) {
+                    session.engine.scroll_to_offset(offset);
+                    session.snapshot = session.engine.snapshot();
+                    session.cache.clear();
+                }
+            }
             TerminalMessage::ContextMenu(pane) => {
                 tab.focused_pane = pane;
                 let owner_win = tab.owner_window;
@@ -23695,6 +23715,69 @@ mod tests {
         let _ = app.update(Message::ToggleAiPanel);
         assert!(!app.ai_panel.open);
         assert!(app.terminal_receives_keyboard(true, false));
+    }
+
+    #[test]
+    fn a_terminal_is_selected_and_scrolled_with_the_mouse() {
+        let mut app = test_app();
+        let window = window::Id::unique();
+        app.main_window_id = Some(window);
+        push_session(&mut app, 1, None);
+        app.active_tab = ActiveTab::Session(1);
+        let pane = app.sessions[0].focused_pane;
+        let mut driver = EditorDriver::new(window);
+        // The first event tells the terminal its size.
+        let inside = Point::new(300.0, 300.0);
+        let moved = |position| iced::Event::Mouse(mouse::Event::CursorMoved { position });
+        driver.send(&mut app, inside, &moved(inside));
+        let shown = app.sessions[0].panes.get_mut(pane).unwrap();
+        shown.status = PaneStatus::Connected;
+        driver.send(&mut app, inside, &moved(inside));
+        let shown = app.sessions[0].panes.get_mut(pane).unwrap();
+        for i in 1..=300 {
+            shown
+                .engine
+                .feed(format!("{i:03} some output\r\n").as_bytes());
+        }
+        shown.snapshot = shown.engine.snapshot();
+
+        let button = |pressed| {
+            let left = mouse::Button::Left;
+            iced::Event::Mouse(if pressed {
+                mouse::Event::ButtonPressed(left)
+            } else {
+                mouse::Event::ButtonReleased(left)
+            })
+        };
+        let start = Instant::now();
+        let above = Point::new(0.0, 5.0);
+        driver.send(&mut app, inside, &button(true));
+        driver.send(&mut app, above, &moved(above));
+        for tick in 0..200 {
+            let at = start + Duration::from_millis(tick * 60);
+            let redraw = iced::Event::Window(window::Event::RedrawRequested(at));
+            driver.send(&mut app, above, &redraw);
+        }
+        driver.send(&mut app, above, &button(false));
+        let shown = &app.sessions[0].panes.get(pane).unwrap();
+        assert_eq!(shown.snapshot.display_offset, shown.snapshot.history_size);
+        let text = shown.engine.selected_text().unwrap();
+        assert!(text.starts_with("001 some output\n002"), "{text}");
+        assert!(text.lines().count() > 270, "{}", text.lines().count());
+
+        // The scrollbar goes back to the newest output.
+        let bar = Point::new(EditorDriver::SIZE.width - 6.0, 300.0);
+        driver.send(&mut app, bar, &button(true));
+        let end = Point::new(bar.x, 2000.0);
+        driver.send(&mut app, end, &moved(end));
+        driver.send(&mut app, end, &button(false));
+        let shown = app.sessions[0].panes.get(pane).unwrap();
+        assert_eq!(shown.snapshot.display_offset, 0);
+        assert_eq!(
+            shown.engine.selected_text().unwrap(),
+            text,
+            "still selected"
+        );
     }
 
     #[test]
