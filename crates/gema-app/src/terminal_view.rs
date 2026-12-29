@@ -173,7 +173,6 @@ pub struct TerminalCanvasState {
     /// Where the thumb of the scrollbar is held, from its top.
     scrollbar_grab: Option<f32>,
     scrollbar_hovered: bool,
-    last_grid_size: Option<TermSize>,
 }
 
 /// Canvas program rendering a [`TerminalSnapshot`] and capturing mouse/keyboard interactions.
@@ -284,9 +283,10 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
         cursor: mouse::Cursor,
     ) -> Option<Action<TerminalMessage>> {
         if bounds.width > 0.0 && bounds.height > 0.0 {
+            // Compare with the session itself: Iced hands `state` on to the next
+            // terminal that is shown in the same place.
             let computed = self.grid_size_for_bounds(bounds);
-            if state.last_grid_size != Some(computed) {
-                state.last_grid_size = Some(computed);
+            if self.snapshot.size != computed {
                 return Some(Action::publish(TerminalMessage::Resize(
                     self.pane, computed,
                 )));
@@ -1081,7 +1081,8 @@ mod tests {
         (x, y): (f32, f32),
         event: Event,
     ) -> (Option<TerminalMessage>, window::RedrawRequest) {
-        state.last_grid_size = Some(canvas.grid_size_for_bounds(BOUNDS));
+        // Otherwise the terminal asks for its size first.
+        assert_eq!(canvas.grid_size_for_bounds(BOUNDS), canvas.snapshot.size);
         let position = Point::new(BOUNDS.x + x, BOUNDS.y + y);
         let cursor = mouse::Cursor::Available(position);
         canvas.update(state, &event, BOUNDS, cursor).map_or(

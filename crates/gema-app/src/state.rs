@@ -23780,6 +23780,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_terminal_opened_next_to_another_gets_the_size_of_the_window() {
+        let mut app = test_app();
+        let window = window::Id::unique();
+        app.main_window_id = Some(window);
+        let mut driver = EditorDriver::new(window);
+        // Every new picture starts with this event, also without a mouse.
+        let redraw = iced::Event::Window(window::Event::RedrawRequested(Instant::now()));
+
+        let mut sizes = Vec::new();
+        for _ in 0..3 {
+            driver.update(&mut app, Message::OpenNewLocalTab);
+            driver.send(&mut app, Point::ORIGIN, &redraw);
+            let tab = app.sessions.last().unwrap();
+            let pane = tab.panes.get(tab.focused_pane).unwrap();
+            assert_eq!(pane.snapshot.size, pane.last_size);
+            sizes.push(pane.last_size);
+        }
+        assert_ne!(sizes[0], TermSize::default());
+        assert_eq!(sizes, [sizes[0]; 3]);
+    }
+
     #[test]
     fn terminal_drawer_theme_overrides_host_and_group_themes_and_persists() {
         let mut app = test_app();
