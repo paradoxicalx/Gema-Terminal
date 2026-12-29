@@ -47,6 +47,8 @@ pictures and text, and never attach `vault.db`, exports or session logs.
 | Restart Gema and connect again | No question for the password of the server. macOS may ask whether Gema may use its keychain |
 | Create or import a key and connect with it | The server. Please try an RSA key, too |
 | Open SFTP, then upload, download and rename a file | The file on the other side |
+| In SFTP, select files and a folder with Cmd-click and drag them to the other side | All of them on the other side |
+| Drop a file from Finder on the SFTP screen | The file on the server |
 | Connect with a security key, if you have one | It asks you to touch the key |
 | Open a serial connection, if you have a device | The device in the list and its output |
 | Open a Remote Desktop connection, if you use one | The other screen, mouse and keyboard |

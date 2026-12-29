@@ -625,3 +625,222 @@ async fn sftp_connects_over_proxy_jump_chain() {
     target.shutdown().await;
     bastion.shutdown().await;
 }
+
+/// A server on `remote_root` with a client that is connected to it.
+async fn connect_to(remote_root: &Path) -> (TestSshServer, RemoteSftpClient) {
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "sftpuser".into(),
+        password: Some("sftppass".into()),
+        on_sftp_subsystem: Some(sftp_hook(remote_root.to_path_buf())),
+        ..Default::default()
+    })
+    .await
+    .expect("start server");
+    let prompter: Arc<dyn SshPrompter> = Arc::new(StaticAcceptPrompter);
+    let client = RemoteSftpClient::connect_via_jumps(
+        &[],
+        &interactive_config("127.0.0.1", server.addr().port(), "sftpuser", "sftppass"),
+        &prompter,
+    )
+    .await
+    .expect("connect sftp");
+    (server, client)
+}
+
+async fn transfer(
+    client: &RemoteSftpClient,
+    direction: TransferDirection,
+    local: &Path,
+    remote: &str,
+    ctx: &PathPolicyContext,
+    cancelled: bool,
+) -> TransferProgress {
+    run_transfer(
+        client.sftp_session(),
+        "tx".into(),
+        direction,
+        local.to_path_buf(),
+        remote.into(),
+        ctx.clone(),
+        Arc::new(AtomicBool::new(cancelled)),
+        |_| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn folders_are_transferred_with_everything_in_them() {
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    let site = home.join("site");
+    fs::create_dir_all(site.join("css/empty")).unwrap();
+    fs::write(site.join("index.html"), "hello").unwrap();
+    fs::write(site.join("css/main.css"), vec![b'c'; 100_000]).unwrap();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    let up = transfer(
+        &client,
+        TransferDirection::Upload,
+        &site,
+        "/site",
+        &ctx,
+        false,
+    )
+    .await;
+    assert_eq!(up.state, TransferState::Completed, "{:?}", up.error);
+    assert_eq!((up.bytes_transferred, up.total_bytes), (100_005, 100_005));
+    assert_eq!((up.filename.as_str(), up.skipped), ("site", 0));
+    let remote = remote_root.path().join("site");
+    assert_eq!(fs::read(remote.join("index.html")).unwrap(), b"hello");
+    assert_eq!(
+        fs::read(remote.join("css/main.css")).unwrap().len(),
+        100_000
+    );
+    assert!(remote.join("css/empty").is_dir());
+
+    // Into a folder that is there already: its other files stay.
+    fs::write(remote.join("new.txt"), "new").unwrap();
+    fs::write(site.join("own.txt"), "own").unwrap();
+    let down = transfer(
+        &client,
+        TransferDirection::Download,
+        &site,
+        "/site",
+        &ctx,
+        false,
+    )
+    .await;
+    assert_eq!(down.state, TransferState::Completed, "{:?}", down.error);
+    assert_eq!(fs::read(site.join("new.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(site.join("own.txt")).unwrap(), b"own");
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_folder_with_a_blocked_file_is_refused_before_anything_is_sent() {
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/id_ed25519"), "SECRET-KEY").unwrap();
+    fs::write(home.join("a.txt"), "a").unwrap();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    let up = transfer(
+        &client,
+        TransferDirection::Upload,
+        &home,
+        "/copy",
+        &ctx,
+        false,
+    )
+    .await;
+    assert_eq!(up.state, TransferState::Failed);
+    assert!(up.error.unwrap().contains(".ssh"));
+    assert!(!remote_root.path().join("copy").exists());
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_transfer_leaves_the_old_file_alone() {
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("a.txt"), "local").unwrap();
+    fs::write(remote_root.path().join("a.txt"), "remote").unwrap();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    for direction in [TransferDirection::Upload, TransferDirection::Download] {
+        let end = transfer(
+            &client,
+            direction,
+            &home.join("a.txt"),
+            "/a.txt",
+            &ctx,
+            true,
+        )
+        .await;
+        assert_eq!(end.state, TransferState::Cancelled);
+    }
+    assert_eq!(fs::read(home.join("a.txt")).unwrap(), b"local");
+    assert_eq!(
+        fs::read(remote_root.path().join("a.txt")).unwrap(),
+        b"remote"
+    );
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}
+
+#[cfg(unix)] // Making links on Windows needs extra rights.
+#[tokio::test]
+async fn links_in_a_folder_are_left_out_and_counted() {
+    use std::os::unix::fs::symlink;
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    let dir = home.join("dir");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    symlink(&dir, dir.join("loop")).unwrap();
+    symlink(dir.join("gone"), dir.join("broken")).unwrap();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    let up = transfer(
+        &client,
+        TransferDirection::Upload,
+        &dir,
+        "/dir",
+        &ctx,
+        false,
+    )
+    .await;
+    assert_eq!(up.state, TransferState::Completed, "{:?}", up.error);
+    assert_eq!(up.skipped, 2);
+    let names = fs::read_dir(remote_root.path().join("dir")).unwrap();
+    assert_eq!(names.count(), 1);
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}
+
+#[cfg(unix)] // The server needs a file name that Windows cannot store.
+#[tokio::test]
+async fn a_server_cannot_place_files_outside_of_the_downloaded_folder() {
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(remote_root.path().join("dir")).unwrap();
+    fs::write(remote_root.path().join(r"dir/..\..\x.exe"), "x").unwrap();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    let down = transfer(
+        &client,
+        TransferDirection::Download,
+        &home.join("dir"),
+        "/dir",
+        &ctx,
+        false,
+    )
+    .await;
+    assert_eq!(down.state, TransferState::Failed);
+    assert!(
+        !home.join("dir").exists(),
+        "refused before anything is made"
+    );
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}

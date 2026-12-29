@@ -1480,13 +1480,74 @@ impl SftpPaneState {
         out
     }
 
-    pub fn selected_entry(&self) -> Option<&FileEntry> {
-        let target = self
-            .selected_path
-            .as_deref()
-            .or_else(|| self.selected_paths.iter().next().map(String::as_str))?;
-        self.entries.iter().find(|e| e.path == target)
+    /// The selected files that are shown, in the order of the list. Files that the
+    /// search or the hidden-files switch hides are left out, so that nothing
+    /// happens to files that the user does not see.
+    pub fn selected_entries(&self) -> Vec<&FileEntry> {
+        let mut entries = self.visible_entries();
+        entries.retain(|e| self.selected_paths.contains(&e.path));
+        entries
     }
+
+    fn select_only(&mut self, path: Option<String>) {
+        self.selected_paths = path.iter().cloned().collect();
+        self.selected_path = path;
+    }
+
+    /// Selects from the file that was clicked last to `path`.
+    fn select_range(&mut self, path: &str, keep_others: bool) {
+        let paths: Vec<String> = self
+            .visible_entries()
+            .into_iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let position = |path: &str| paths.iter().position(|p| p == path);
+        let anchor = self.selected_path.as_deref().and_then(position);
+        let (Some(from), Some(to)) = (anchor, position(path)) else {
+            return self.select_only(Some(path.to_string()));
+        };
+        if !keep_others {
+            self.selected_paths.clear();
+        }
+        let range = from.min(to)..=from.max(to);
+        self.selected_paths.extend(paths[range].iter().cloned());
+    }
+
+    /// Shows the contents of a folder. The selection stays if it is the same folder.
+    fn show_listing(&mut self, path: String, entries: Vec<FileEntry>) {
+        if self.current_path == path {
+            let exists = |path: &String| entries.iter().any(|e| &e.path == path);
+            if !self.selected_path.as_ref().is_some_and(exists) {
+                self.selected_path = None;
+            }
+            let listed: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            self.selected_paths.retain(|p| listed.contains(p.as_str()));
+        } else {
+            self.select_only(None);
+        }
+        self.path_input = path.clone();
+        self.current_path = path;
+        self.entries = entries;
+        self.loading = false;
+        self.loaded_once = true;
+        self.error = None;
+    }
+}
+
+/// Files that are held with the mouse.
+pub struct SftpDrag {
+    pub source: SftpPaneSide,
+    /// The connection of the pane that the files come from.
+    generation: u64,
+    pub entries: Vec<FileEntry>,
+    /// Where the mouse was when it first moved.
+    start: Option<Point>,
+    /// Whether the mouse moved far enough to mean a drag and not a click.
+    pub active: bool,
+    /// The folder under the mouse, if it is one in the other pane.
+    pub folder: Option<String>,
+    /// The file that a click leaves selected alone.
+    click_selects: Option<String>,
 }
 
 pub struct SftpTransferItem {
@@ -1509,8 +1570,9 @@ pub enum SftpModalState {
     },
     Chmod {
         side: SftpPaneSide,
-        path: String,
-        filename: String,
+        paths: Vec<String>,
+        /// The file name, or how many files there are.
+        label: String,
         mode_input: String,
         owner_label: String,
         group_label: String,
@@ -1518,7 +1580,7 @@ pub enum SftpModalState {
     },
     DeleteConfirm {
         side: SftpPaneSide,
-        entry: FileEntry,
+        entries: Vec<FileEntry>,
     },
 }
 
@@ -1547,6 +1609,9 @@ pub struct SftpState {
     pub right: SftpPaneState,
     pub transfers: Vec<SftpTransferItem>,
     pub modal: Option<SftpModalState>,
+    pub drag: Option<SftpDrag>,
+    /// The pane under the mouse.
+    pub hovered_side: Option<SftpPaneSide>,
     pub compare_mode: bool,
     pub bookmarks: HashMap<String, Vec<String>>,
     pub next_generation: u64,
@@ -1563,6 +1628,8 @@ impl SftpState {
             right,
             transfers: Vec::new(),
             modal: None,
+            drag: None,
+            hovered_side: None,
             compare_mode: false,
             bookmarks: HashMap::new(),
             next_generation: 1,
@@ -1589,6 +1656,24 @@ impl SftpState {
     pub fn is_bookmarked(&self, side: SftpPaneSide) -> bool {
         let cur = &self.pane(side).current_path;
         !cur.is_empty() && self.current_bookmarks(side).iter().any(|b| b == cur)
+    }
+
+    /// What copying files from `source` to the other pane means, if it is possible.
+    pub fn transfer_direction(&self, source: SftpPaneSide) -> Option<TransferDirection> {
+        let target = &self.pane(opposite_sftp_side(source)).mode;
+        match (&self.pane(source).mode, target) {
+            (SftpPaneMode::Local, SftpPaneMode::Remote { .. }) => Some(TransferDirection::Upload),
+            (SftpPaneMode::Remote { .. }, SftpPaneMode::Local) => Some(TransferDirection::Download),
+            _ => None,
+        }
+    }
+
+    /// The pane that dragged files would be dropped in now.
+    pub fn drop_side(&self) -> Option<SftpPaneSide> {
+        let drag = self.drag.as_ref().filter(|drag| drag.active)?;
+        let target = opposite_sftp_side(drag.source);
+        let possible = self.transfer_direction(drag.source).is_some();
+        (possible && self.hovered_side == Some(target)).then_some(target)
     }
 
     pub fn pane(&self, side: SftpPaneSide) -> &SftpPaneState {
@@ -2798,6 +2883,9 @@ pub enum Message {
     WindowResized(f32),
     WindowResizedFor(window::Id, f32, f32),
     CursorMoved(Point),
+    ModifiersChanged(keyboard::Modifiers),
+    /// A file from another program was dropped on a window.
+    FileDropped(window::Id, PathBuf),
     WindowCursorMoved(window::Id, Point),
     WindowClosed(window::Id),
     WindowKeyPressed(window::Id, keyboard::Key, keyboard::Modifiers),
@@ -3258,7 +3346,14 @@ pub enum Message {
     SftpToggleSort(SftpPaneSide, SftpSortColumn),
     SftpFilterChanged(SftpPaneSide, String),
     SftpSelectEntry(SftpPaneSide, Option<String>),
+    /// The mouse was pressed on a file.
     SftpRowClick(SftpPaneSide, FileEntry),
+    SftpRowMenu(SftpPaneSide, FileEntry),
+    /// The mouse entered or left a pane.
+    SftpPaneHover(SftpPaneSide, bool),
+    /// Dragged files entered or left a folder of the other pane.
+    SftpDragOverFolder(String, bool),
+    SftpEditSelected(SftpPaneSide),
     SftpActivateEntry(SftpPaneSide, FileEntry),
     SftpNavigateBack(SftpPaneSide),
     SftpNavigateForward(SftpPaneSide),
@@ -3276,8 +3371,8 @@ pub enum Message {
     SftpClearFinishedTransfers,
     SftpOpenNewFolder(SftpPaneSide),
     SftpOpenRename(SftpPaneSide, FileEntry),
-    SftpOpenChmod(SftpPaneSide, FileEntry),
-    SftpOpenDelete(SftpPaneSide, FileEntry),
+    SftpOpenChmod(SftpPaneSide),
+    SftpOpenDelete(SftpPaneSide),
     SftpOpenEditFile(SftpPaneSide, FileEntry),
     SftpModalInputChanged(String),
     SftpToggleChmodBit(u32),
@@ -3509,6 +3604,8 @@ pub struct GemaApp {
     pub window_width: f32,
     pub window_height: f32,
     pub cursor_pos: Point,
+    /// The modifier keys that are held.
+    pub modifiers: keyboard::Modifiers,
     pub team_config: Option<TeamConfig>,
     pub team_vaults: Vec<TeamVault>,
     pub sync_ui: SyncUiState,
@@ -3752,6 +3849,7 @@ impl GemaApp {
             window_width: 1280.0,
             window_height: 820.0,
             cursor_pos: Point::ORIGIN,
+            modifiers: keyboard::Modifiers::NONE,
             team_config: None,
             team_vaults: Vec::new(),
             sync_ui: SyncUiState::default(),
@@ -4084,6 +4182,12 @@ impl GemaApp {
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 Some(Message::GlobalMouseUp)
             }
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Message::ModifiersChanged(modifiers))
+            }
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(win_id, path))
+            }
             _ => None,
         });
         let mut subs = vec![
@@ -4099,7 +4203,7 @@ impl GemaApp {
             keys,
             ui_events,
         ];
-        if self.ai_panel_resizing || self.tab_drag.is_some() {
+        if self.ai_panel_resizing || self.tab_drag.is_some() || self.sftp.drag.is_some() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::WindowCursorMoved(win_id, position))
@@ -4292,7 +4396,20 @@ impl GemaApp {
                         .clamp(320.0, (self.window_width * 0.8).max(360.0));
                 }
             }
+            Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::FileDropped(win_id, path) => {
+                if self.active_tab == ActiveTab::Sftp
+                    && self.main_window_id == Some(win_id)
+                    && !self.dialog_is_open()
+                {
+                    self.sftp_upload_dropped(path);
+                }
+            }
             Message::WindowCursorMoved(win_id, pos) => {
+                if let Some(drag) = &mut self.sftp.drag {
+                    let start = *drag.start.get_or_insert(pos);
+                    drag.active |= start.distance(pos) >= 6.0;
+                }
                 if self.main_window_id.is_none() || self.main_window_id == Some(win_id) {
                     self.cursor_pos = pos;
                     if self.ai_panel_resizing {
@@ -4405,6 +4522,7 @@ impl GemaApp {
             }
             Message::GlobalMouseUp => {
                 self.ai_panel_resizing = false;
+                self.sftp_release_drag();
                 if let Some(drag) = self.tab_drag.take() {
                     if drag.active {
                         self.suppress_next_tab_activate = true;
@@ -5510,6 +5628,10 @@ impl GemaApp {
             | Message::SftpFilterChanged(_, _)
             | Message::SftpSelectEntry(_, _)
             | Message::SftpRowClick(_, _)
+            | Message::SftpRowMenu(_, _)
+            | Message::SftpPaneHover(_, _)
+            | Message::SftpDragOverFolder(_, _)
+            | Message::SftpEditSelected(_)
             | Message::SftpActivateEntry(_, _)
             | Message::SftpNavigateBack(_)
             | Message::SftpNavigateForward(_)
@@ -5527,8 +5649,8 @@ impl GemaApp {
             | Message::SftpClearFinishedTransfers
             | Message::SftpOpenNewFolder(_)
             | Message::SftpOpenRename(_, _)
-            | Message::SftpOpenChmod(_, _)
-            | Message::SftpOpenDelete(_, _)
+            | Message::SftpOpenChmod(_)
+            | Message::SftpOpenDelete(_)
             | Message::SftpOpenEditFile(_, _)
             | Message::SftpModalInputChanged(_)
             | Message::SftpToggleChmodBit(_)
@@ -9588,13 +9710,7 @@ impl GemaApp {
             } => {
                 let pane = self.sftp.pane_mut(side);
                 if pane.generation == generation {
-                    pane.current_path = cwd.clone();
-                    pane.path_input = cwd;
-                    pane.entries = entries;
-                    pane.selected_path = None;
-                    pane.loading = false;
-                    pane.loaded_once = true;
-                    pane.error = None;
+                    pane.show_listing(cwd, entries);
                 }
             }
             BridgeEvent::SftpActionDone {
@@ -9662,27 +9778,35 @@ impl GemaApp {
                 }
             }
             BridgeEvent::SftpTransferProgress(progress) => {
-                let mut refresh_dst = None;
-                let mut err_toast = None;
-                if let Some(item) = self
-                    .sftp
-                    .transfers
-                    .iter_mut()
-                    .find(|t| t.progress.id == progress.id)
-                {
-                    let was_done = item.progress.state == TransferState::Completed;
-                    item.progress = progress.clone();
-                    if progress.state == TransferState::Completed && !was_done {
-                        refresh_dst = Some(item.dst_side);
-                    } else if progress.state == TransferState::Failed {
-                        err_toast = progress.error.clone();
+                let transfers = &mut self.sftp.transfers;
+                let Some(item) = transfers.iter_mut().find(|t| t.progress.id == progress.id) else {
+                    return Task::none();
+                };
+                let dst_side = item.dst_side;
+                item.progress = progress.clone();
+                match progress.state {
+                    TransferState::Queued | TransferState::Transferring => return Task::none(),
+                    TransferState::Completed if progress.skipped > 0 => self.set_toast(
+                        ToastTone::Warning,
+                        format!(
+                            "'{}' was copied without {} links or special files",
+                            progress.filename, progress.skipped
+                        ),
+                    ),
+                    TransferState::Failed => {
+                        if let Some(err) = progress.error {
+                            self.set_toast(ToastTone::Danger, err);
+                        }
                     }
+                    TransferState::Completed | TransferState::Cancelled => {}
                 }
-                if let Some(dst_side) = refresh_dst {
+                // With many files, listing the folder after each of them is too much.
+                let more_to_come =
+                    self.sftp.transfers.iter().any(|t| {
+                        t.dst_side == dst_side && t.progress.state == TransferState::Queued
+                    });
+                if !more_to_come {
                     self.sftp_refresh(dst_side);
-                }
-                if let Some(err) = err_toast {
-                    self.set_toast(ToastTone::Danger, err);
                 }
             }
             BridgeEvent::Metrics {
@@ -12455,6 +12579,11 @@ impl GemaApp {
         }
         if is_broadcast_shortcut(&key, modifiers, is_macos) && !remote_has_keyboard {
             self.toggle_broadcast();
+            return Task::none();
+        }
+        if key == keyboard::Key::Named(keyboard::key::Named::Escape)
+            && self.sftp.drag.take().is_some_and(|drag| drag.active)
+        {
             return Task::none();
         }
         if self.renaming_tab.is_some()
@@ -17225,39 +17354,94 @@ impl GemaApp {
                 self.sftp.pane_mut(side).filter = val;
             }
             Message::SftpSelectEntry(side, path) => {
-                let pane = self.sftp.pane_mut(side);
-                pane.selected_paths.clear();
-                if let Some(p) = &path {
-                    pane.selected_paths.insert(p.clone());
-                }
-                pane.selected_path = path;
+                self.sftp.pane_mut(side).select_only(path);
             }
             Message::SftpRowClick(side, entry) => {
+                let toggle = if cfg!(target_os = "macos") {
+                    self.modifiers.logo()
+                } else {
+                    self.modifiers.control()
+                };
+                let range = self.modifiers.shift();
                 let now = Instant::now();
-                let is_double = self
-                    .sftp
-                    .pane(side)
-                    .last_click
-                    .as_ref()
-                    .is_some_and(|(p, t)| {
-                        p == &entry.path && now.duration_since(*t) <= Duration::from_millis(450)
-                    });
                 let pane = self.sftp.pane_mut(side);
                 pane.actions_menu_open = false;
                 pane.bookmarks_menu_open = false;
-                pane.selected_path = Some(entry.path.clone());
-                pane.selected_paths.clear();
-                pane.selected_paths.insert(entry.path.clone());
-                if is_double {
-                    pane.last_click = None;
-                    if entry.kind == EntryKind::Dir {
-                        self.sftp_navigate_to(side, &entry.path);
-                    } else if entry.kind == EntryKind::File {
-                        return self.sftp_open_edit_file(side, entry);
+                let last_click = pane.last_click.take();
+                let mut click_selects = None;
+                if range {
+                    pane.select_range(&entry.path, toggle);
+                } else if toggle {
+                    if !pane.selected_paths.remove(&entry.path) {
+                        pane.selected_paths.insert(entry.path.clone());
                     }
+                    pane.selected_path = Some(entry.path.clone());
                 } else {
-                    pane.last_click = Some((entry.path, now));
+                    if last_click.is_some_and(|(path, at)| {
+                        path == entry.path && now.duration_since(at) <= Duration::from_millis(450)
+                    }) {
+                        pane.select_only(Some(entry.path.clone()));
+                        return self.update(Message::SftpActivateEntry(side, entry));
+                    }
+                    pane.last_click = Some((entry.path.clone(), now));
+                    if pane.selected_paths.contains(&entry.path) {
+                        // The whole selection may be about to be dragged.
+                        click_selects = Some(entry.path.clone());
+                    } else {
+                        pane.select_only(Some(entry.path.clone()));
+                    }
                 }
+                if pane.selected_paths.contains(&entry.path) {
+                    self.sftp.drag = Some(SftpDrag {
+                        source: side,
+                        generation: pane.generation,
+                        entries: pane.selected_entries().into_iter().cloned().collect(),
+                        start: None,
+                        active: false,
+                        folder: None,
+                        click_selects,
+                    });
+                }
+            }
+            Message::SftpRowMenu(side, entry) => {
+                let pane = self.sftp.pane_mut(side);
+                if !pane.selected_paths.contains(&entry.path) {
+                    pane.select_only(Some(entry.path));
+                }
+                let mut items = self.sftp_selection_menu(side);
+                let mut pane_items = self.sftp_pane_menu(side);
+                pane_items[0].divider_before = true;
+                // Delete stays last, away from everything else.
+                let delete = items.pop();
+                items.extend(pane_items);
+                items.extend(delete);
+                return self.update(Message::OpenContextMenu(items));
+            }
+            Message::SftpPaneHover(side, entered) => {
+                if entered {
+                    self.sftp.hovered_side = Some(side);
+                } else if self.sftp.hovered_side == Some(side) {
+                    self.sftp.hovered_side = None;
+                }
+            }
+            Message::SftpDragOverFolder(path, entered) => {
+                if let Some(drag) = &mut self.sftp.drag {
+                    if entered {
+                        drag.folder = Some(path);
+                    } else if drag.folder.as_ref() == Some(&path) {
+                        drag.folder = None;
+                    }
+                }
+            }
+            Message::SftpEditSelected(side) => {
+                self.sftp.pane_mut(side).actions_menu_open = false;
+                let files = self.sftp_selection(side);
+                let tasks: Vec<_> = files
+                    .into_iter()
+                    .filter(|e| e.kind == EntryKind::File)
+                    .map(|file| self.sftp_open_edit_file(side, file))
+                    .collect();
+                return Task::batch(tasks);
             }
             Message::SftpActivateEntry(side, entry) => {
                 let pane = self.sftp.pane_mut(side);
@@ -17270,16 +17454,23 @@ impl GemaApp {
                 }
             }
             Message::SftpStartTransfer(src_side) => {
-                self.sftp_start_transfer(src_side);
+                self.sftp.pane_mut(src_side).actions_menu_open = false;
+                let entries = self.sftp_selection(src_side);
+                let target = self.sftp.pane(opposite_sftp_side(src_side));
+                let folder = target.current_path.clone();
+                self.sftp_start_transfer(src_side, entries, &folder);
             }
             Message::SftpCancelTransfer(transfer_id) => {
                 if let Some(item) = self
                     .sftp
                     .transfers
-                    .iter()
+                    .iter_mut()
                     .find(|t| t.progress.id == transfer_id)
                 {
                     item.cancel.store(true, Ordering::Relaxed);
+                    if item.progress.state == TransferState::Queued {
+                        item.progress.state = TransferState::Cancelled;
+                    }
                 }
             }
             Message::SftpClearFinishedTransfers => {
@@ -17305,8 +17496,12 @@ impl GemaApp {
                     error: None,
                 });
             }
-            Message::SftpOpenChmod(side, entry) => {
-                let mode_str = entry
+            Message::SftpOpenChmod(side) => {
+                let entries = self.sftp_selection(side);
+                let Some(first) = entries.first() else {
+                    return Task::none();
+                };
+                let mode_str = first
                     .mode
                     .map(|m| format!("{:03o}", m & 0o777))
                     .unwrap_or_else(|| "644".to_string());
@@ -17329,16 +17524,20 @@ impl GemaApp {
                 self.sftp.pane_mut(side).actions_menu_open = false;
                 self.sftp.modal = Some(SftpModalState::Chmod {
                     side,
-                    path: entry.path,
-                    filename: entry.name,
+                    label: describe_entries(&entries),
+                    paths: entries.into_iter().map(|e| e.path).collect(),
                     mode_input: mode_str,
                     owner_label,
                     group_label,
                     error: None,
                 });
             }
-            Message::SftpOpenDelete(side, entry) => {
-                self.sftp.modal = Some(SftpModalState::DeleteConfirm { side, entry });
+            Message::SftpOpenDelete(side) => {
+                self.sftp.pane_mut(side).actions_menu_open = false;
+                let entries = self.sftp_selection(side);
+                if !entries.is_empty() {
+                    self.sftp.modal = Some(SftpModalState::DeleteConfirm { side, entries });
+                }
             }
             Message::SftpOpenEditFile(side, entry) => {
                 return self.sftp_open_edit_file(side, entry);
@@ -17483,14 +17682,7 @@ impl GemaApp {
                     pane.history_back.push(prev);
                     pane.history_forward.clear();
                 }
-                pane.current_path = canon.clone();
-                pane.path_input = canon;
-                pane.entries = entries;
-                pane.selected_path = None;
-                pane.selected_paths.clear();
-                pane.loading = false;
-                pane.loaded_once = true;
-                pane.error = None;
+                pane.show_listing(canon, entries);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -17788,83 +17980,292 @@ impl GemaApp {
         Task::none()
     }
 
-    fn sftp_start_transfer(&mut self, src_side: SftpPaneSide) {
-        let dst_side = opposite_sftp_side(src_side);
-        let Some(entry) = self.sftp.pane(src_side).selected_entry().cloned() else {
-            self.set_toast(ToastTone::Warning, "Select a file to transfer");
+    fn sftp_selection(&self, side: SftpPaneSide) -> Vec<FileEntry> {
+        let entries = self.sftp.pane(side).selected_entries();
+        entries.into_iter().cloned().collect()
+    }
+
+    /// What can be done with the selected files.
+    pub fn sftp_selection_menu(&self, side: SftpPaneSide) -> Vec<ContextMenuItem> {
+        let entries = self.sftp.pane(side).selected_entries();
+        let count = entries.len();
+        let item = |label: String, icon, action| ContextMenuItem {
+            label,
+            icon: Some(icon),
+            divider_before: false,
+            danger: false,
+            action: Box::new(action),
+        };
+        let mut items = Vec::new();
+        match entries.as_slice() {
+            [] => return items,
+            [entry] => {
+                let (label, icon) = if entry.kind == EntryKind::Dir {
+                    ("Open", icons::FOLDER)
+                } else {
+                    ("Edit in Gema", icons::FILE_TEXT)
+                };
+                let open = Message::SftpActivateEntry(side, (*entry).clone());
+                items.push(item(label.into(), icon, open));
+            }
+            files
+                if count <= MAX_FILES_TO_EDIT_AT_ONCE
+                    && files.iter().all(|e| e.kind == EntryKind::File) =>
+            {
+                items.push(item(
+                    format!("Edit {count} Files in Gema"),
+                    icons::FILE_TEXT,
+                    Message::SftpEditSelected(side),
+                ));
+            }
+            _ => {}
+        }
+        let direction = self.sftp.transfer_direction(side);
+        if let Some(direction) = direction.filter(|_| entries.iter().any(|e| can_transfer(e))) {
+            let (verb, target, icon) = match direction {
+                TransferDirection::Upload => ("Upload", "Remote", icons::UPLOAD),
+                TransferDirection::Download => ("Download", "Local", icons::DOWNLOAD),
+            };
+            let label = match count {
+                1 => format!("{verb} to {target}"),
+                _ => format!("{verb} {count} Items to {target}"),
+            };
+            items.push(item(label, icon, Message::SftpStartTransfer(side)));
+        }
+        let divider = items.len();
+        if let [entry] = entries.as_slice() {
+            let rename = Message::SftpOpenRename(side, (*entry).clone());
+            items.push(item("Rename".into(), icons::PENCIL, rename));
+        }
+        let (permissions, delete) = match count {
+            1 => ("Edit Permissions".into(), "Delete".into()),
+            _ => (
+                format!("Edit Permissions ({count} Items)"),
+                format!("Delete {count} Items"),
+            ),
+        };
+        items.push(item(permissions, icons::LOCK, Message::SftpOpenChmod(side)));
+        items[divider].divider_before = divider > 0;
+        items.push(ContextMenuItem {
+            divider_before: true,
+            danger: true,
+            ..item(delete, icons::TRASH, Message::SftpOpenDelete(side))
+        });
+        items
+    }
+
+    /// What can be done with the folder that a pane shows.
+    pub fn sftp_pane_menu(&self, side: SftpPaneSide) -> Vec<ContextMenuItem> {
+        let (hidden_label, hidden_icon) = if self.sftp.pane(side).show_hidden {
+            ("Hide Hidden Files", icons::EYE_OFF)
+        } else {
+            ("Show Hidden Files", icons::EYE)
+        };
+        [
+            (
+                "New Folder",
+                icons::FOLDER_PLUS,
+                Message::SftpOpenNewFolder(side),
+            ),
+            ("Refresh", icons::REFRESH, Message::SftpRefresh(side)),
+            (
+                "Select All",
+                icons::CHECK_CIRCLE,
+                Message::SftpSelectAll(side),
+            ),
+            (hidden_label, hidden_icon, Message::SftpToggleHidden(side)),
+        ]
+        .map(|(label, icon, action)| ContextMenuItem {
+            label: label.into(),
+            icon: Some(icon),
+            divider_before: false,
+            danger: false,
+            action: Box::new(action),
+        })
+        .into()
+    }
+
+    /// The mouse button was released: ends a click or drops the files.
+    fn sftp_release_drag(&mut self) {
+        let drop_side = self.sftp.drop_side();
+        let Some(drag) = self.sftp.drag.take() else {
             return;
         };
-        if entry.kind != EntryKind::File {
-            self.set_toast(ToastTone::Warning, "Select a regular file to transfer");
+        if self.active_tab != ActiveTab::Sftp
+            || self.sftp.pane(drag.source).generation != drag.generation
+        {
             return;
         }
-
-        let src_mode = self.sftp.pane(src_side).mode.clone();
-        let dst_mode = self.sftp.pane(dst_side).mode.clone();
-        let dst_dir = self.sftp.pane(dst_side).current_path.clone();
-
-        let (direction, remote_side, local_path, remote_path) = match (src_mode, dst_mode) {
-            (SftpPaneMode::Local, SftpPaneMode::Remote { .. }) => (
-                TransferDirection::Upload,
-                dst_side,
-                PathBuf::from(&entry.path),
-                join_posix_path(&dst_dir, &entry.name),
-            ),
-            (SftpPaneMode::Remote { .. }, SftpPaneMode::Local) => {
-                let target = match download_target(Path::new(&dst_dir), &entry.name) {
-                    Ok(target) => target,
-                    Err(err) => {
-                        self.set_toast(ToastTone::Danger, err.to_string());
-                        return;
-                    }
-                };
-                (
-                    TransferDirection::Download,
-                    src_side,
-                    target,
-                    entry.path.clone(),
-                )
+        if !drag.active {
+            if let Some(path) = drag.click_selects {
+                self.sftp.pane_mut(drag.source).select_only(Some(path));
             }
-            _ => {
-                self.set_toast(
-                    ToastTone::Warning,
-                    "Connect one pane locally and the opposite pane to a remote SSH host",
-                );
-                return;
-            }
+            return;
+        }
+        // The next click is not the second one of a double click.
+        self.sftp.pane_mut(drag.source).last_click = None;
+        if let Some(side) = drop_side {
+            let folder = drag
+                .folder
+                .unwrap_or_else(|| self.sftp.pane(side).current_path.clone());
+            self.sftp_start_transfer(drag.source, drag.entries, &folder);
+        } else if self.sftp.hovered_side == Some(opposite_sftp_side(drag.source)) {
+            self.warn_no_transfer();
+        }
+    }
+
+    fn warn_no_transfer(&mut self) {
+        self.set_toast(
+            ToastTone::Warning,
+            "Connect one pane locally and the opposite pane to a remote SSH host",
+        );
+    }
+
+    /// Uploads a file or folder that was dragged here from another program.
+    fn sftp_upload_dropped(&mut self, path: PathBuf) {
+        let is_remote =
+            |side: &SftpPaneSide| matches!(self.sftp.pane(*side).mode, SftpPaneMode::Remote { .. });
+        let sides = [SftpPaneSide::Left, SftpPaneSide::Right];
+        let remote: Vec<SftpPaneSide> = sides.into_iter().filter(is_remote).collect();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            return;
         };
+        // The system does not tell where in the window the file was dropped.
+        let [side] = remote[..] else {
+            let hint = if remote.is_empty() {
+                "Connect a pane to a remote host to upload files"
+            } else {
+                "Both panes are remote, so show the files in one of them to choose the target"
+            };
+            self.set_toast(ToastTone::Warning, hint);
+            return;
+        };
+        let remote_path = join_posix_path(&self.sftp.pane(side).current_path, &name);
+        let direction = TransferDirection::Upload;
+        self.sftp_queue_transfers(side, direction, side, vec![(name, 0, path, remote_path)]);
+    }
 
+    /// Copies files and folders of a pane to `folder` in the other one.
+    fn sftp_start_transfer(
+        &mut self,
+        src_side: SftpPaneSide,
+        entries: Vec<FileEntry>,
+        folder: &str,
+    ) {
+        let dst_side = opposite_sftp_side(src_side);
+        let total = entries.len();
+        let entries: Vec<_> = entries.into_iter().filter(can_transfer).collect();
+        if entries.is_empty() {
+            self.set_toast(ToastTone::Warning, "Select files or folders to transfer");
+            return;
+        }
+        let Some(direction) = self.sftp.transfer_direction(src_side) else {
+            return self.warn_no_transfer();
+        };
+        let left_out = total - entries.len();
+
+        let mut jobs = Vec::new();
+        for entry in entries {
+            let (local, remote) = match direction {
+                TransferDirection::Upload => (
+                    PathBuf::from(&entry.path),
+                    join_posix_path(folder, &entry.name),
+                ),
+                TransferDirection::Download => {
+                    match download_target(Path::new(folder), &entry.name) {
+                        Ok(target) => (target, entry.path),
+                        Err(err) => {
+                            self.set_toast(
+                                ToastTone::Danger,
+                                format!("Cannot download '{}': {err}", entry.name),
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
+            let size = if entry.kind == EntryKind::File {
+                entry.size
+            } else {
+                0
+            };
+            jobs.push((entry.name, size, local, remote));
+        }
+        let remote_side = match direction {
+            TransferDirection::Upload => dst_side,
+            TransferDirection::Download => src_side,
+        };
+        self.sftp_queue_transfers(remote_side, direction, dst_side, jobs);
+        if left_out > 0 {
+            self.set_toast(
+                ToastTone::Warning,
+                format!("{left_out} links or special files were left out"),
+            );
+        }
+    }
+
+    /// Queues transfers, each with its name, size, local path and remote path.
+    fn sftp_queue_transfers(
+        &mut self,
+        remote_side: SftpPaneSide,
+        direction: TransferDirection,
+        dst_side: SftpPaneSide,
+        jobs: Vec<(String, u64, PathBuf, String)>,
+    ) {
         let Some(cmd_tx) = self.sftp.pane(remote_side).cmd_tx.clone() else {
             self.set_toast(ToastTone::Warning, "Remote SFTP channel is not ready");
             return;
         };
-
-        let transfer_id = uuid::Uuid::new_v4().to_string();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let item = SftpTransferItem {
-            progress: TransferProgress {
-                id: transfer_id.clone(),
-                filename: entry.name,
+        let policy_ctx = self.sftp.policy_ctx();
+        let mut items = Vec::new();
+        for (filename, total_bytes, local_path, remote_path) in jobs {
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let cancel = Arc::new(AtomicBool::new(false));
+            items.push(SftpTransferItem {
+                progress: TransferProgress {
+                    id: transfer_id.clone(),
+                    filename,
+                    direction,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    speed_bytes_per_sec: 0,
+                    state: TransferState::Queued,
+                    skipped: 0,
+                    error: None,
+                },
+                cancel: Arc::clone(&cancel),
+                dst_side,
+            });
+            let _ = cmd_tx.send(SftpCommand::Transfer {
+                transfer_id,
                 direction,
-                bytes_transferred: 0,
-                total_bytes: entry.size,
-                speed_bytes_per_sec: 0,
-                state: TransferState::Queued,
-                error: None,
-            },
-            cancel: Arc::clone(&cancel),
-            dst_side,
-        };
-        self.sftp.transfers.insert(0, item);
+                local_path,
+                remote_path,
+                cancel,
+                policy_ctx: policy_ctx.clone(),
+            });
+        }
+        self.sftp.transfers.splice(0..0, items);
+    }
 
-        let _ = cmd_tx.send(SftpCommand::Transfer {
-            transfer_id,
-            direction,
-            local_path,
-            remote_path,
-            cancel,
-            policy_ctx: self.sftp.policy_ctx(),
-        });
+    /// Runs `action` for every path, then shows the folder again and says how it went.
+    fn sftp_change_local<'a>(
+        &mut self,
+        side: SftpPaneSide,
+        paths: impl ExactSizeIterator<Item = &'a String>,
+        action: impl Fn(&Path) -> Result<(), GemaError>,
+        done: String,
+    ) {
+        let total = paths.len();
+        let errors: Vec<String> = paths
+            .filter_map(|path| action(Path::new(path)).err())
+            .map(|err| err.to_string())
+            .collect();
+        self.sftp_refresh(side);
+        match summarize_errors(total, &errors) {
+            None => self.set_toast(ToastTone::Success, done),
+            Some(err) => self.set_toast(ToastTone::Danger, err),
+        }
     }
 
     fn sftp_submit_modal(&mut self) {
@@ -17962,8 +18363,8 @@ impl GemaApp {
             }
             SftpModalState::Chmod {
                 side,
-                path,
-                filename,
+                paths,
+                label,
                 mode_input,
                 owner_label,
                 group_label,
@@ -17973,8 +18374,8 @@ impl GemaApp {
                 let Some(mode) = parsed.ok().filter(|&m| m <= 0o7777) else {
                     self.sftp.modal = Some(SftpModalState::Chmod {
                         side,
-                        path,
-                        filename,
+                        paths,
+                        label,
                         mode_input,
                         owner_label,
                         group_label,
@@ -17985,58 +18386,69 @@ impl GemaApp {
                 match self.sftp.pane(side).mode {
                     SftpPaneMode::Local => {
                         let ctx = self.sftp.policy_ctx();
-                        match local_chmod(Path::new(&path), mode, &ctx) {
-                            Ok(()) => {
-                                self.sftp_refresh(side);
-                                self.set_toast(
-                                    ToastTone::Success,
-                                    format!("Updated permissions for '{filename}'"),
-                                );
-                            }
-                            Err(err) => {
-                                self.sftp.modal = Some(SftpModalState::Chmod {
-                                    side,
-                                    path,
-                                    filename,
-                                    mode_input,
-                                    owner_label,
-                                    group_label,
-                                    error: Some(err.to_string()),
-                                });
-                            }
-                        }
+                        self.sftp_change_local(
+                            side,
+                            paths.iter(),
+                            |path| local_chmod(path, mode, &ctx),
+                            format!("Updated permissions for {label}"),
+                        );
                     }
                     SftpPaneMode::Remote { .. } => {
                         if let Some(tx) = &self.sftp.pane(side).cmd_tx {
-                            let _ = tx.send(SftpCommand::Chmod { path, mode });
+                            let _ = tx.send(SftpCommand::Chmod { paths, mode });
                         }
                     }
                     _ => {}
                 }
             }
-            SftpModalState::DeleteConfirm { side, entry } => match self.sftp.pane(side).mode {
+            SftpModalState::DeleteConfirm { side, entries } => match self.sftp.pane(side).mode {
                 SftpPaneMode::Local => {
                     let ctx = self.sftp.policy_ctx();
-                    match local_delete(Path::new(&entry.path), &ctx) {
-                        Ok(()) => {
-                            self.sftp_refresh(side);
-                            self.set_toast(ToastTone::Success, format!("Deleted '{}'", entry.name));
-                        }
-                        Err(err) => self.set_toast(ToastTone::Danger, err.to_string()),
-                    }
+                    self.sftp_change_local(
+                        side,
+                        entries.iter().map(|e| &e.path),
+                        |path| local_delete(path, &ctx),
+                        format!("Deleted {}", describe_entries(&entries)),
+                    );
                 }
                 SftpPaneMode::Remote { .. } => {
                     if let Some(tx) = &self.sftp.pane(side).cmd_tx {
-                        let _ = tx.send(SftpCommand::Delete {
-                            path: entry.path,
-                            is_dir: entry.kind == EntryKind::Dir,
-                        });
+                        let targets = entries
+                            .into_iter()
+                            .map(|e| (e.path, e.kind == EntryKind::Dir))
+                            .collect();
+                        let _ = tx.send(SftpCommand::Delete { targets });
                     }
                 }
                 _ => {}
             },
         }
     }
+}
+
+/// More editor windows than this at once are hardly meant.
+const MAX_FILES_TO_EDIT_AT_ONCE: usize = 10;
+
+fn can_transfer(entry: &FileEntry) -> bool {
+    matches!(entry.kind, EntryKind::File | EntryKind::Dir)
+}
+
+/// The name of a single file, or how many there are.
+pub fn describe_entries(entries: &[FileEntry]) -> String {
+    match entries {
+        [entry] => format!("'{}'", entry.name),
+        _ => format!("{} items", entries.len()),
+    }
+}
+
+/// Says what went wrong when something was done to `total` files.
+pub(crate) fn summarize_errors(total: usize, errors: &[String]) -> Option<String> {
+    let first = errors.first()?;
+    Some(if total == 1 {
+        first.clone()
+    } else {
+        format!("{} of {total} items failed. {first}", errors.len())
+    })
 }
 
 pub fn opposite_sftp_side(side: SftpPaneSide) -> SftpPaneSide {
@@ -19917,7 +20329,11 @@ mod tests {
             .find(|e| e.name == "renamed.txt")
             .cloned()
             .expect("renamed.txt entry");
-        let _ = app.update(Message::SftpOpenDelete(SftpPaneSide::Left, renamed_entry));
+        let _ = app.update(Message::SftpSelectEntry(
+            SftpPaneSide::Left,
+            Some(renamed_entry.path),
+        ));
+        let _ = app.update(Message::SftpOpenDelete(SftpPaneSide::Left));
         let _ = app.update(Message::SftpSubmitModal);
         assert!(!docs.join("renamed.txt").exists());
 
@@ -24293,6 +24709,455 @@ mod tests {
         type_text(&mut app, window, "x");
         run(&mut app, window, EditorCommand::Save);
         assert_eq!(written_text(&mut second_server).as_deref(), Some("xsecond"));
+    }
+
+    /// The SFTP screen, used with a mouse. The left pane shows a folder with
+    /// `docs/`, `a.txt`, `b.txt`, `c.txt` and `d.txt`, the right one a server
+    /// with `/srv/` and `/r.txt`.
+    struct SftpScreen {
+        app: GemaApp,
+        driver: EditorDriver,
+        server: tokio::sync::mpsc::UnboundedReceiver<SftpCommand>,
+        temp: tempfile::TempDir,
+    }
+
+    impl SftpScreen {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            fs::create_dir(temp.path().join("docs")).unwrap();
+            for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+                fs::write(temp.path().join(name), name).unwrap();
+            }
+            let mut app = test_app();
+            let window = window::Id::unique();
+            app.main_window_id = Some(window);
+            app.sftp.home_dir = temp.path().to_path_buf();
+            app.sftp.user_data_dir = temp.path().join(".appdata");
+            app.active_tab = ActiveTab::Sftp;
+            let folder = temp.path().to_string_lossy().to_string();
+            let _ = app.update(Message::SftpNavigateTo(SftpPaneSide::Left, folder));
+
+            let (cmd_tx, server) = tokio::sync::mpsc::unbounded_channel();
+            let entry = |name: &str, kind| FileEntry {
+                name: name.into(),
+                path: format!("/{name}"),
+                kind,
+                size: 1,
+                mode: Some(0o644),
+                modified_epoch: None,
+            };
+            app.sftp.right.mode = SftpPaneMode::Remote {
+                host_id: "h".into(),
+                host_label: "h".into(),
+            };
+            app.sftp.right.cmd_tx = Some(cmd_tx);
+            app.sftp.right.current_path = "/".into();
+            app.sftp.right.entries = vec![
+                entry("srv", EntryKind::Dir),
+                entry("r.txt", EntryKind::File),
+            ];
+            Self {
+                app,
+                driver: EditorDriver::new(window),
+                server,
+                temp,
+            }
+        }
+
+        /// The middle of the row that shows `name`.
+        fn row(&mut self, name: &str) -> Point {
+            struct Find<'a>(&'a str, Option<Point>);
+            impl iced::advanced::widget::Operation for Find<'_> {
+                fn traverse(
+                    &mut self,
+                    operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+                ) {
+                    operate(self);
+                }
+                fn text(&mut self, _: Option<&WidgetId>, bounds: iced::Rectangle, text: &str) {
+                    // The list of transfers below the panes shows names, too.
+                    if text == self.0 && self.1.is_none() {
+                        self.1 = Some(bounds.center());
+                    }
+                }
+            }
+            let mut find = Find(name, None);
+            self.driver
+                .with_ui(&self.app, |ui, renderer| ui.operate(renderer, &mut find));
+            find.1.unwrap_or_else(|| panic!("{name} is not shown"))
+        }
+
+        fn mouse(&mut self, at: Point, event: mouse::Event) {
+            self.driver
+                .send(&mut self.app, at, &iced::Event::Mouse(event));
+        }
+
+        fn move_to(&mut self, at: Point) {
+            self.mouse(at, mouse::Event::CursorMoved { position: at });
+            if self.app.sftp.drag.is_some() {
+                let window = self.driver.window;
+                let _ = self.app.update(Message::WindowCursorMoved(window, at));
+            }
+        }
+
+        fn press(&mut self, at: Point) {
+            self.move_to(at);
+            self.mouse(at, mouse::Event::ButtonPressed(mouse::Button::Left));
+        }
+
+        fn release(&mut self, at: Point) {
+            self.mouse(at, mouse::Event::ButtonReleased(mouse::Button::Left));
+            let _ = self.app.update(Message::GlobalMouseUp);
+        }
+
+        fn click(&mut self, name: &str, modifiers: keyboard::Modifiers) {
+            let at = self.row(name);
+            let _ = self.app.update(Message::ModifiersChanged(modifiers));
+            self.press(at);
+            self.release(at);
+            let none = keyboard::Modifiers::NONE;
+            let _ = self.app.update(Message::ModifiersChanged(none));
+        }
+
+        fn right_click(&mut self, name: &str) -> Vec<String> {
+            let at = self.row(name);
+            self.move_to(at);
+            self.mouse(at, mouse::Event::ButtonPressed(mouse::Button::Right));
+            let menu = self.app.context_menu.as_ref().expect("a menu");
+            menu.items.iter().map(|item| item.label.clone()).collect()
+        }
+
+        fn choose(&mut self, label: &str) {
+            let menu = self.app.context_menu.as_ref().expect("a menu");
+            let item = menu.items.iter().find(|item| item.label == label);
+            let action = item.expect("the menu entry").action.clone();
+            let _ = self.app.update(Message::RunContextMenuItem(action));
+        }
+
+        fn drag(&mut self, from: Point, to: Point) {
+            self.press(from);
+            self.move_to(Point::new(from.x + 3.0, from.y));
+            self.move_to(Point::new(from.x + 20.0, from.y));
+            self.move_to(to);
+        }
+
+        fn selected(&self, side: SftpPaneSide) -> Vec<String> {
+            let entries = self.app.sftp.pane(side).selected_entries();
+            entries.iter().map(|e| e.name.clone()).collect()
+        }
+
+        /// The source name and the target of every transfer that was started.
+        fn transfers(&mut self) -> Vec<(TransferDirection, String, String)> {
+            std::iter::from_fn(|| self.server.try_recv().ok())
+                .filter_map(|command| match command {
+                    SftpCommand::Transfer {
+                        direction,
+                        local_path,
+                        remote_path,
+                        ..
+                    } => Some((direction, local_path.to_string_lossy().into(), remote_path)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn local(&self, name: &str) -> String {
+            let folder = Path::new(&self.app.sftp.left.current_path);
+            folder.join(name).to_string_lossy().into()
+        }
+    }
+
+    const PRIMARY: keyboard::Modifiers = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::LOGO
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+
+    #[test]
+    fn several_files_are_selected_with_ctrl_and_shift() {
+        let left = SftpPaneSide::Left;
+        let none = keyboard::Modifiers::NONE;
+        let shift = keyboard::Modifiers::SHIFT;
+        let mut screen = SftpScreen::new();
+
+        screen.click("a.txt", none);
+        screen.click("c.txt", PRIMARY);
+        assert_eq!(screen.selected(left), ["a.txt", "c.txt"]);
+        screen.click("a.txt", PRIMARY);
+        assert_eq!(screen.selected(left), ["c.txt"]);
+        screen.click("c.txt", none);
+        screen.click("docs", shift);
+        assert_eq!(screen.selected(left), ["docs", "a.txt", "b.txt", "c.txt"]);
+        // The range starts at the same file again.
+        screen.click("d.txt", shift);
+        assert_eq!(screen.selected(left), ["c.txt", "d.txt"]);
+        screen.click("a.txt", PRIMARY);
+        screen.click("b.txt", shift | PRIMARY);
+        assert_eq!(screen.selected(left), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+
+        // A plain click on one of them leaves only that one.
+        screen.click("b.txt", none);
+        assert_eq!(screen.selected(left), ["b.txt"]);
+        let below = Point::new(200.0, 600.0);
+        screen.press(below);
+        screen.release(below);
+        assert!(screen.selected(left).is_empty());
+    }
+
+    #[test]
+    fn a_double_click_still_opens_a_folder() {
+        let mut screen = SftpScreen::new();
+        screen.click("docs", keyboard::Modifiers::NONE);
+        screen.click("docs", keyboard::Modifiers::NONE);
+        assert!(screen.app.sftp.left.current_path.ends_with("docs"));
+        assert!(screen.app.sftp.drag.is_none());
+    }
+
+    #[test]
+    fn the_file_menu_acts_on_all_selected_files() {
+        let left = SftpPaneSide::Left;
+        let mut screen = SftpScreen::new();
+        screen.click("docs", keyboard::Modifiers::NONE);
+        screen.click("b.txt", PRIMARY);
+        let menu = screen.right_click("b.txt");
+        assert_eq!(screen.selected(left), ["docs", "b.txt"]);
+        assert!(!menu.iter().any(|label| label == "Rename"), "{menu:?}");
+        screen.choose("Upload 2 Items to Remote");
+        assert_eq!(
+            screen.transfers(),
+            [
+                (
+                    TransferDirection::Upload,
+                    screen.local("docs"),
+                    "/docs".into()
+                ),
+                (
+                    TransferDirection::Upload,
+                    screen.local("b.txt"),
+                    "/b.txt".into()
+                ),
+            ]
+        );
+
+        screen.right_click("docs");
+        screen.choose("Delete 2 Items");
+        let _ = screen.app.update(Message::SftpSubmitModal);
+        assert!(!screen.temp.path().join("docs").exists());
+        assert!(!screen.temp.path().join("b.txt").exists());
+        assert!(screen.temp.path().join("a.txt").exists());
+
+        // A file that is not selected gets a menu of its own.
+        screen.click("a.txt", keyboard::Modifiers::NONE);
+        let menu = screen.right_click("c.txt");
+        assert_eq!(screen.selected(left), ["c.txt"]);
+        assert!(menu.iter().any(|label| label == "Rename"), "{menu:?}");
+        screen.choose("Upload to Remote");
+        assert_eq!(screen.transfers()[0].2, "/c.txt");
+    }
+
+    #[cfg(unix)] // Windows has no such permissions.
+    #[test]
+    fn permissions_change_for_all_selected_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut screen = SftpScreen::new();
+        screen.click("a.txt", keyboard::Modifiers::NONE);
+        screen.click("c.txt", keyboard::Modifiers::SHIFT);
+        screen.right_click("a.txt");
+        screen.choose("Edit Permissions (3 Items)");
+        let _ = screen
+            .app
+            .update(Message::SftpModalInputChanged("600".into()));
+        let _ = screen.app.update(Message::SftpSubmitModal);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let meta = fs::metadata(screen.temp.path().join(name)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        }
+    }
+
+    #[test]
+    fn remote_files_are_deleted_with_one_command() {
+        let mut screen = SftpScreen::new();
+        let _ = screen
+            .app
+            .update(Message::SftpSelectAll(SftpPaneSide::Right));
+        screen.right_click("r.txt");
+        screen.choose("Delete 2 Items");
+        let _ = screen.app.update(Message::SftpSubmitModal);
+        let Ok(SftpCommand::Delete { targets }) = screen.server.try_recv() else {
+            panic!("expected a delete command");
+        };
+        assert_eq!(targets, [("/srv".into(), true), ("/r.txt".into(), false)]);
+        assert!(screen.server.try_recv().is_err());
+    }
+
+    #[test]
+    fn files_that_are_filtered_out_are_left_alone() {
+        let left = SftpPaneSide::Left;
+        let mut screen = SftpScreen::new();
+        let _ = screen.app.update(Message::SftpSelectAll(left));
+        let _ = screen
+            .app
+            .update(Message::SftpFilterChanged(left, "a.t".into()));
+        let _ = screen.app.update(Message::SftpOpenDelete(left));
+        let _ = screen.app.update(Message::SftpSubmitModal);
+        assert!(!screen.temp.path().join("a.txt").exists());
+        assert!(screen.temp.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn refreshing_keeps_the_selection_and_another_folder_drops_it() {
+        let left = SftpPaneSide::Left;
+        let mut screen = SftpScreen::new();
+        let _ = screen.app.update(Message::SftpSelectAll(left));
+        fs::remove_file(screen.temp.path().join("b.txt")).unwrap();
+        let _ = screen.app.update(Message::SftpRefresh(left));
+        assert_eq!(screen.selected(left), ["docs", "a.txt", "c.txt", "d.txt"]);
+
+        let right = SftpPaneSide::Right;
+        let _ = screen.app.update(Message::SftpSelectAll(right));
+        let _ = screen
+            .app
+            .update(Message::Bridge(BridgeEvent::SftpDirListed {
+                side: right,
+                generation: 0,
+                cwd: "/srv".into(),
+                entries: Vec::new(),
+            }));
+        assert!(screen.app.sftp.right.selected_paths.is_empty());
+    }
+
+    #[test]
+    fn dragging_the_selection_to_the_other_pane_transfers_it() {
+        let mut screen = SftpScreen::new();
+        screen.click("docs", keyboard::Modifiers::NONE);
+        screen.click("b.txt", PRIMARY);
+        let from = screen.row("b.txt");
+        let to = Point::new(700.0, 500.0);
+        screen.drag(from, to);
+        assert!(screen.transfers().is_empty(), "nothing before the release");
+        screen.release(to);
+        let targets: Vec<_> = screen.transfers().into_iter().map(|t| t.2).collect();
+        assert_eq!(targets, ["/docs", "/b.txt"]);
+        assert_eq!(screen.selected(SftpPaneSide::Left), ["docs", "b.txt"]);
+        assert_eq!(screen.app.sftp.transfers[0].progress.filename, "docs");
+
+        // A file that is not selected is dragged alone, here into a folder.
+        let (from, to) = (screen.row("a.txt"), screen.row("srv"));
+        screen.drag(from, to);
+        screen.release(to);
+        assert_eq!(
+            screen.transfers(),
+            [(
+                TransferDirection::Upload,
+                screen.local("a.txt"),
+                "/srv/a.txt".into()
+            )]
+        );
+
+        // Downloads, too.
+        let (from, to) = (screen.row("r.txt"), screen.row("docs"));
+        screen.drag(from, to);
+        screen.release(to);
+        let docs = Path::new(&screen.local("docs")).join("r.txt");
+        assert_eq!(
+            screen.transfers(),
+            [(
+                TransferDirection::Download,
+                docs.to_string_lossy().into(),
+                "/r.txt".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_drag_can_be_given_up() {
+        let mut screen = SftpScreen::new();
+        let (from, other) = (screen.row("a.txt"), Point::new(700.0, 500.0));
+        // Back to where it came from.
+        screen.drag(from, other);
+        let home = Point::new(200.0, 500.0);
+        screen.move_to(home);
+        screen.release(home);
+        // With Escape.
+        screen.drag(from, other);
+        let escape = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let _ = screen
+            .app
+            .update(Message::GlobalKeyPressed(escape, keyboard::Modifiers::NONE));
+        screen.release(other);
+        // Out of the window.
+        screen.drag(from, other);
+        screen.move_to(Point::new(2000.0, 500.0));
+        screen.release(Point::new(2000.0, 500.0));
+        // The server of the files is gone.
+        let from = screen.row("r.txt");
+        screen.drag(from, home);
+        screen.app.sftp.right.generation += 1;
+        screen.release(home);
+        assert!(screen.transfers().is_empty());
+        assert!(screen.app.sftp.drag.is_none());
+    }
+
+    #[test]
+    fn files_from_the_file_manager_are_uploaded() {
+        let mut screen = SftpScreen::new();
+        let window = screen.driver.window;
+        let path = PathBuf::from(screen.local("a.txt"));
+        let dropped = Message::FileDropped(window, path);
+        let _ = screen.app.update(dropped.clone());
+        assert_eq!(
+            screen.transfers(),
+            [(
+                TransferDirection::Upload,
+                screen.local("a.txt"),
+                "/a.txt".into()
+            )]
+        );
+
+        let _ = screen
+            .app
+            .update(Message::SftpOpenNewFolder(SftpPaneSide::Left));
+        let _ = screen.app.update(dropped.clone());
+        let _ = screen.app.update(Message::SftpCancelModal);
+        screen.app.active_tab = ActiveTab::Vaults;
+        let _ = screen.app.update(dropped);
+        assert!(screen.transfers().is_empty());
+    }
+
+    #[test]
+    fn the_target_folder_is_listed_again_after_the_last_transfer() {
+        let mut screen = SftpScreen::new();
+        let left = SftpPaneSide::Left;
+        let _ = screen.app.update(Message::SftpSelectAll(left));
+        let _ = screen.app.update(Message::SftpStartTransfer(left));
+        assert_eq!(screen.transfers().len(), 5);
+        let transfers = screen.app.sftp.transfers.iter();
+        let started: Vec<_> = transfers.map(|t| t.progress.clone()).collect();
+        for (i, mut progress) in started.into_iter().enumerate() {
+            assert!(screen.server.try_recv().is_err(), "listed before {i}");
+            progress.state = if i == 4 {
+                TransferState::Failed
+            } else {
+                TransferState::Completed
+            };
+            let event = BridgeEvent::SftpTransferProgress(progress);
+            let _ = screen.app.update(Message::Bridge(event));
+        }
+        assert!(matches!(screen.server.try_recv(), Ok(SftpCommand::List(_))));
+    }
+
+    #[test]
+    fn a_transfer_that_waits_is_cancelled_at_once() {
+        let mut screen = SftpScreen::new();
+        screen.click("a.txt", keyboard::Modifiers::NONE);
+        let _ = screen
+            .app
+            .update(Message::SftpStartTransfer(SftpPaneSide::Left));
+        let id = screen.app.sftp.transfers[0].progress.id.clone();
+        let _ = screen.app.update(Message::SftpCancelTransfer(id));
+        let item = &screen.app.sftp.transfers[0];
+        assert_eq!(item.progress.state, TransferState::Cancelled);
+        assert!(item.cancel.load(Ordering::Relaxed));
     }
 
     #[test]

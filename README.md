@@ -189,7 +189,9 @@ Gema cannot create FIDO2 keys itself. Create one with `ssh-keygen -t ed25519-sk`
 
 Open the **SFTP** tab at the top, or right-click a host and choose **Connect via SFTP**. One side shows your computer, the other the server.
 
-- **Transfers** copy one file at a time between your computer and a server. Folders, and copies directly between two servers, are not supported yet.
+- **Select** several files with Ctrl-click (Cmd-click on macOS), a range with Shift-click, or everything with **Select All**. The right-click menu then acts on all selected files.
+- **Transfers** copy files and folders between your computer and a server. Drag them to the other side or onto a folder there, or use the right-click menu. Files with the same name are replaced without a question, and links inside folders are left out. Copies directly between two servers are not supported yet.
+- **Files from your file manager** can be dropped on the window to upload them. On Linux this needs X11, not Wayland.
 - **Compare** marks files that exist on one side only or differ in size.
 - **Edit in Gema** opens a file in the built-in editor and saves it back to where it came from. Right-click the text for all commands. Commenting uses the signs of the file type and is off for files without comments, such as JSON. Closing the window with unsaved changes asks first.
 

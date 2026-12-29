@@ -45,8 +45,49 @@ use gema_term::TerminalEngine;
 use iced::futures::sink::SinkExt;
 use iced::futures::Stream;
 use iced::{stream, Subscription};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use zeroize::Zeroizing;
+
+use crate::state::summarize_errors;
+
+/// Transfers that a server gets at the same time. The others wait, because servers
+/// allow only so many open files.
+const MAX_ACTIVE_TRANSFERS: usize = 3;
+
+/// Tells the interface how a change of several remote files went.
+async fn report_changes(
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    client: &RemoteSftpClient,
+    (side, generation): (SftpPaneSide, u64),
+    cwd: &str,
+    result: Result<String, String>,
+) {
+    let event = match result {
+        Ok(message) => BridgeEvent::SftpActionDone {
+            side,
+            generation,
+            message,
+            refresh_cwd: true,
+        },
+        Err(message) => {
+            // Some of the files may have changed all the same.
+            if let Ok((cwd, entries)) = client.list_dir(cwd).await {
+                let _ = event_tx.send(BridgeEvent::SftpDirListed {
+                    side,
+                    generation,
+                    cwd,
+                    entries,
+                });
+            }
+            BridgeEvent::SftpError {
+                side,
+                generation,
+                message,
+            }
+        }
+    };
+    let _ = event_tx.send(event);
+}
 
 /// Target hop parameters for multi-hop `ProxyJump` authentication and host-key trust.
 #[derive(Clone)]
@@ -543,11 +584,11 @@ pub enum SftpCommand {
         new: String,
     },
     Delete {
-        path: String,
-        is_dir: bool,
+        /// Each path with whether it is a folder.
+        targets: Vec<(String, bool)>,
     },
     Chmod {
-        path: String,
+        paths: Vec<String>,
         mode: u32,
     },
     ReadText {
@@ -1831,6 +1872,7 @@ impl SessionBridge {
             });
 
             let mut current_cwd = cwd;
+            let transfer_slots = Arc::new(Semaphore::new(MAX_ACTIVE_TRANSFERS));
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     SftpCommand::Close => break,
@@ -1886,42 +1928,34 @@ impl SessionBridge {
                             });
                         }
                     },
-                    SftpCommand::Delete { path, is_dir } => {
-                        match client.remove(&path, is_dir).await {
-                            Ok(()) => {
-                                let _ = event_tx.send(BridgeEvent::SftpActionDone {
-                                    side,
-                                    generation,
-                                    message: "Deleted".to_string(),
-                                    refresh_cwd: true,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(BridgeEvent::SftpError {
-                                    side,
-                                    generation,
-                                    message: err.to_string(),
-                                });
+                    SftpCommand::Delete { targets } => {
+                        let total = targets.len();
+                        let mut errors = Vec::new();
+                        for (path, is_dir) in targets {
+                            if let Err(err) = client.remove(&path, is_dir).await {
+                                errors.push(err.to_string());
                             }
                         }
+                        let done = match total {
+                            1 => "Deleted".to_string(),
+                            _ => format!("Deleted {total} items"),
+                        };
+                        let cwd = &current_cwd;
+                        let result = summarize_errors(total, &errors).map_or(Ok(done), Err);
+                        report_changes(&event_tx, &client, (side, generation), cwd, result).await;
                     }
-                    SftpCommand::Chmod { path, mode } => match client.chmod(&path, mode).await {
-                        Ok(()) => {
-                            let _ = event_tx.send(BridgeEvent::SftpActionDone {
-                                side,
-                                generation,
-                                message: format!("Updated permissions to {:o}", mode & 0o7777),
-                                refresh_cwd: true,
-                            });
+                    SftpCommand::Chmod { paths, mode } => {
+                        let mut errors = Vec::new();
+                        for path in &paths {
+                            if let Err(err) = client.chmod(path, mode).await {
+                                errors.push(err.to_string());
+                            }
                         }
-                        Err(err) => {
-                            let _ = event_tx.send(BridgeEvent::SftpError {
-                                side,
-                                generation,
-                                message: err.to_string(),
-                            });
-                        }
-                    },
+                        let done = format!("Updated permissions to {:o}", mode & 0o7777);
+                        let cwd = &current_cwd;
+                        let result = summarize_errors(paths.len(), &errors).map_or(Ok(done), Err);
+                        report_changes(&event_tx, &client, (side, generation), cwd, result).await;
+                    }
                     SftpCommand::ReadText { path, filename } => {
                         match client.read_text(&path, MAX_EDITOR_FILE_BYTES).await {
                             Ok(content) => {
@@ -1961,7 +1995,9 @@ impl SessionBridge {
                     } => {
                         let sftp = client.sftp_session();
                         let tx = event_tx.clone();
+                        let slots = Arc::clone(&transfer_slots);
                         tokio::spawn(async move {
+                            let _slot = slots.acquire_owned().await;
                             let _ = run_transfer(
                                 sftp,
                                 transfer_id,
@@ -1980,7 +2016,6 @@ impl SessionBridge {
                 }
             }
 
-            let _ = current_cwd;
             let _ = client.close().await;
         });
     }

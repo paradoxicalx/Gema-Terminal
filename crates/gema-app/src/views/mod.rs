@@ -6,6 +6,7 @@ pub mod browser;
 pub mod code_highlight;
 pub mod command_palette;
 pub mod drawers;
+pub mod file_row;
 pub mod hermes;
 pub mod hosts;
 pub mod keychain;
@@ -290,6 +291,10 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
         } else if drag.active && !drag.cursor_outside_window && drag.current_window.is_none() {
             layers.push(view_tab_drag_ghost_overlay(app, drag, palette));
         }
+    }
+
+    if let Some(drag) = app.sftp.drag.as_ref().filter(|drag| drag.active) {
+        layers.push(sftp::view_drag_label(app, drag, palette));
     }
 
     if let Some(modal) = &app.active_snippet_run {
@@ -2949,10 +2954,10 @@ pub fn search_input_box<'a>(
     .into()
 }
 
-pub fn dropdown_menu_card<'a>(
+pub fn dropdown_menu_card<'a, L: text::IntoFragment<'a>>(
     width: f32,
     palette: Palette,
-    items: Vec<(Option<&'static [u8]>, &'a str, bool, Message)>,
+    items: Vec<(Option<&'static [u8]>, L, bool, Message)>,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(2);
     for (icon_bytes, label, active, on_press) in items {

@@ -24,11 +24,12 @@ use crate::os_badge::view_os_badge;
 use crate::session_bridge::SftpPaneSide;
 use crate::sftp_editor::{text_columns, SftpEditorDoc};
 use crate::state::{
-    entry_kind_label, opposite_sftp_side, ContextMenuItem, GemaApp, Message, SftpModalState,
-    SftpPaneMode, SftpPaneState, SftpSortColumn, SftpTransferItem,
+    entry_kind_label, opposite_sftp_side, GemaApp, Message, SftpDrag, SftpModalState, SftpPaneMode,
+    SftpPaneState, SftpSortColumn, SftpTransferItem,
 };
 use crate::theme::{Palette, ThemeMode};
 use crate::views::code_highlight::{CodeHighlightSettings, CodeLanguage};
+use crate::views::file_row::FileRow;
 use crate::views::{
     centered_icon, dialog_shell, dropdown_menu_card, field_card_style, h_divider, modern_field,
     modern_scrollable, modern_scrollable_horizontal, modern_toggler, pill_btn, resting_text_input,
@@ -37,10 +38,15 @@ use crate::views::{
 };
 
 pub fn view_sftp_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let pane = |side| {
+        mouse_area(view_sftp_pane(app, palette, side))
+            .on_enter(Message::SftpPaneHover(side, true))
+            .on_exit(Message::SftpPaneHover(side, false))
+    };
     let panes = row![
-        view_sftp_pane(app, palette, SftpPaneSide::Left),
+        pane(SftpPaneSide::Left),
         v_divider(palette.border),
-        view_sftp_pane(app, palette, SftpPaneSide::Right),
+        pane(SftpPaneSide::Right),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -57,6 +63,60 @@ pub fn view_sftp_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
     }
 
     root.into()
+}
+
+/// Says next to the mouse what is dragged and what happens when it is dropped.
+pub fn view_drag_label<'a>(
+    app: &'a GemaApp,
+    drag: &'a SftpDrag,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let what = match drag.entries.as_slice() {
+        [entry] => truncate_ellipsis(&entry.name, 32),
+        entries => format!("{} items", entries.len()),
+    };
+    let label = match app.sftp.drop_side() {
+        Some(side) => {
+            let verb = match app.sftp.transfer_direction(drag.source) {
+                Some(TransferDirection::Upload) => "Upload",
+                _ => "Download",
+            };
+            let folder = drag
+                .folder
+                .as_deref()
+                .unwrap_or(&app.sftp.pane(side).current_path);
+            format!("{verb} {what} to {}", truncate_ellipsis(folder, 40))
+        }
+        None => what,
+    };
+    let card = container(
+        text(label)
+            .size(12.5)
+            .font(FONT_SEMIBOLD)
+            .color(Color::WHITE)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([6, 10])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(palette.primary_blue)),
+        border: Border {
+            radius: 7.0.into(),
+            ..Border::default()
+        },
+        shadow: palette.shadow_popover(),
+        ..container::Style::default()
+    });
+    // Keeps the label in the window when the mouse is near its right edge.
+    let left = (app.cursor_pos.x + 14.0).min((app.window_width - 380.0).max(0.0));
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: (app.cursor_pos.y + 14.0).max(0.0),
+            left: left.max(0.0),
+            ..Padding::ZERO
+        })
+        .into()
 }
 
 fn view_sftp_pane<'a>(
@@ -329,107 +389,22 @@ fn view_sftp_pane<'a>(
     .height(Length::Fill);
 
     if pane.actions_menu_open {
-        let selected = pane.selected_entry();
-        let can_transfer = selected.is_some_and(|e| e.kind == EntryKind::File)
-            && ((pane.mode == SftpPaneMode::Local
-                && matches!(opposite_pane.mode, SftpPaneMode::Remote { .. }))
-                || (matches!(pane.mode, SftpPaneMode::Remote { .. })
-                    && opposite_pane.mode == SftpPaneMode::Local));
-        let transfer_label = if pane.mode == SftpPaneMode::Local {
-            "Upload to Remote"
-        } else {
-            "Download to Local"
-        };
-
-        let mut items: Vec<(Option<&'static [u8]>, &str, bool, Message)> = Vec::new();
-        if let Some(entry) = selected {
-            items.push((
-                Some(if entry.kind == EntryKind::Dir {
-                    icons::FOLDER
-                } else {
-                    icons::FILE_TEXT
-                }),
-                if entry.kind == EntryKind::Dir {
-                    "Open"
-                } else {
-                    "Edit in Gema"
-                },
-                false,
-                Message::SftpActivateEntry(side, entry.clone()),
-            ));
-            if can_transfer {
-                items.push((
-                    Some(if pane.mode == SftpPaneMode::Local {
-                        icons::UPLOAD
-                    } else {
-                        icons::DOWNLOAD
-                    }),
-                    transfer_label,
-                    false,
-                    Message::SftpStartTransfer(side),
-                ));
-            }
-            items.push((
-                Some(icons::PENCIL),
-                "Rename",
-                false,
-                Message::SftpOpenRename(side, entry.clone()),
-            ));
-            items.push((
-                Some(icons::LOCK),
-                "Edit Permissions",
-                false,
-                Message::SftpOpenChmod(side, entry.clone()),
-            ));
-            items.push((
-                Some(icons::TRASH),
-                "Delete",
-                true,
-                Message::SftpOpenDelete(side, entry.clone()),
-            ));
-        }
-        items.push((
-            Some(icons::REFRESH),
-            "Refresh",
-            false,
-            Message::SftpRefresh(side),
-        ));
-        items.push((
-            Some(icons::FOLDER_PLUS),
-            "New Folder",
-            false,
-            Message::SftpOpenNewFolder(side),
-        ));
-        items.push((
-            Some(if pane.show_hidden {
-                icons::EYE_OFF
-            } else {
-                icons::EYE
-            }),
-            if pane.show_hidden {
-                "Hide Hidden Files"
-            } else {
-                "Show Hidden Files"
-            },
-            false,
-            Message::SftpToggleHidden(side),
-        ));
-        items.push((
-            Some(icons::CHECK_CIRCLE),
-            "Select All",
-            false,
-            Message::SftpSelectAll(side),
-        ));
+        let mut items: Vec<_> = app
+            .sftp_selection_menu(side)
+            .into_iter()
+            .chain(app.sftp_pane_menu(side))
+            .map(|item| (item.icon, item.label, item.danger, *item.action))
+            .collect();
         if matches!(pane.mode, SftpPaneMode::Remote { .. }) {
             items.push((
                 Some(icons::CLOSE),
-                "Close Connection",
+                "Close Connection".into(),
                 true,
                 Message::SftpDisconnect(side),
             ));
         }
 
-        let menu = dropdown_menu_card(215.0, palette, items);
+        let menu = dropdown_menu_card(240.0, palette, items);
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
@@ -1376,14 +1351,16 @@ fn view_entries_table<'a>(
                 .center_x(Length::Fill),
         );
     } else {
-        let can_transfer_opposite = (pane.mode == SftpPaneMode::Local
-            && matches!(opposite_pane.mode, SftpPaneMode::Remote { .. }))
-            || (matches!(pane.mode, SftpPaneMode::Remote { .. })
-                && opposite_pane.mode == SftpPaneMode::Local);
+        let drag = app.sftp.drag.as_ref().filter(|drag| drag.active);
+        // Files can be dropped into the folders of the other pane.
+        let takes_drops = drag.is_some_and(|drag| {
+            drag.source != side && app.sftp.transfer_direction(drag.source).is_some()
+        });
+        let drop_folder = drag.and_then(|drag| drag.folder.as_deref());
 
         for entry in entries {
-            let is_selected = pane.selected_path.as_deref() == Some(entry.path.as_str())
-                || pane.selected_paths.contains(&entry.path);
+            let is_selected = pane.selected_paths.contains(&entry.path);
+            let is_drop_folder = takes_drops && drop_folder == Some(entry.path.as_str());
             let compare_mark = if compare_ready {
                 match opposite_map.get(entry.name.as_str()) {
                     None => Some(CompareMark::Unique),
@@ -1465,7 +1442,12 @@ fn view_entries_table<'a>(
                 );
             }
 
-            let row_bg_idle = if is_selected {
+            let row_bg_idle = if is_drop_folder {
+                Color {
+                    a: 0.3,
+                    ..palette.primary_blue
+                }
+            } else if is_selected {
                 palette.selected
             } else {
                 match compare_mark {
@@ -1475,7 +1457,7 @@ fn view_entries_table<'a>(
                 }
             };
 
-            let row_btn = button(
+            let row_content = container(
                 row![
                     name_cell,
                     text(modified_str)
@@ -1510,144 +1492,28 @@ fn view_entries_table<'a>(
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([5, 12])
-            .on_press(Message::SftpRowClick(side, entry.clone()))
-            .style(move |_, status| button::Style {
-                background: Some(Background::Color(if is_selected {
-                    palette.selected
-                } else if matches!(status, button::Status::Hovered) {
-                    palette.hover
-                } else {
+            .padding([5, 12]);
+
+            let file_row = FileRow {
+                content: row_content.into(),
+                background: row_bg_idle,
+                hovered_background: if is_selected || is_drop_folder {
                     row_bg_idle
-                })),
-                text_color: palette.fg,
-                border: Border::default(),
-                ..button::Style::default()
-            });
-
-            let mut ctx_items = vec![ContextMenuItem {
-                label: if entry.kind == EntryKind::Dir {
-                    "Open".into()
                 } else {
-                    "Edit in Gema".into()
+                    palette.hover
                 },
-                icon: Some(if entry.kind == EntryKind::Dir {
-                    icons::FOLDER
-                } else {
-                    icons::FILE_TEXT
-                }),
-                divider_before: false,
-                danger: false,
-                action: Box::new(Message::SftpActivateEntry(side, entry.clone())),
-            }];
-            if can_transfer_opposite && entry.kind == EntryKind::File {
-                ctx_items.push(ContextMenuItem {
-                    label: if pane.mode == SftpPaneMode::Local {
-                        "Upload to Remote".into()
-                    } else {
-                        "Download to Local".into()
-                    },
-                    icon: Some(if pane.mode == SftpPaneMode::Local {
-                        icons::UPLOAD
-                    } else {
-                        icons::DOWNLOAD
-                    }),
-                    divider_before: false,
-                    danger: false,
-                    action: Box::new(Message::SftpStartTransfer(side)),
-                });
-            }
-            ctx_items.extend([
-                ContextMenuItem {
-                    label: "Rename".into(),
-                    icon: Some(icons::PENCIL),
-                    divider_before: true,
-                    danger: false,
-                    action: Box::new(Message::SftpOpenRename(side, entry.clone())),
-                },
-                ContextMenuItem {
-                    label: "Edit Permissions".into(),
-                    icon: Some(icons::LOCK),
-                    divider_before: false,
-                    danger: false,
-                    action: Box::new(Message::SftpOpenChmod(side, entry.clone())),
-                },
-                ContextMenuItem {
-                    label: "New Folder".into(),
-                    icon: Some(icons::FOLDER_PLUS),
-                    divider_before: true,
-                    danger: false,
-                    action: Box::new(Message::SftpOpenNewFolder(side)),
-                },
-                ContextMenuItem {
-                    label: "Refresh".into(),
-                    icon: Some(icons::REFRESH),
-                    divider_before: false,
-                    danger: false,
-                    action: Box::new(Message::SftpRefresh(side)),
-                },
-                ContextMenuItem {
-                    label: if pane.show_hidden {
-                        "Hide Hidden Files".into()
-                    } else {
-                        "Show Hidden Files".into()
-                    },
-                    icon: Some(if pane.show_hidden {
-                        icons::EYE_OFF
-                    } else {
-                        icons::EYE
-                    }),
-                    divider_before: false,
-                    danger: false,
-                    action: Box::new(Message::SftpToggleHidden(side)),
-                },
-                ContextMenuItem {
-                    label: "Delete".into(),
-                    icon: Some(icons::TRASH),
-                    divider_before: true,
-                    danger: true,
-                    action: Box::new(Message::SftpOpenDelete(side, entry.clone())),
-                },
-            ]);
-
-            rows_col = rows_col
-                .push(mouse_area(row_btn).on_right_press(Message::OpenContextMenu(ctx_items)))
-                .push(h_divider(row_divider_color));
+                on_press: Message::SftpRowClick(side, entry.clone()),
+                on_right_press: Message::SftpRowMenu(side, entry.clone()),
+                on_hover: (takes_drops && entry.kind == EntryKind::Dir)
+                    .then_some(Message::SftpDragOverFolder),
+                path: entry.path.clone(),
+                dragging: drag.is_some(),
+            };
+            rows_col = rows_col.push(file_row).push(h_divider(row_divider_color));
         }
     }
 
-    let empty_area_ctx_items = vec![
-        ContextMenuItem {
-            label: "New Folder".into(),
-            icon: Some(icons::FOLDER_PLUS),
-            divider_before: false,
-            danger: false,
-            action: Box::new(Message::SftpOpenNewFolder(side)),
-        },
-        ContextMenuItem {
-            label: "Refresh".into(),
-            icon: Some(icons::REFRESH),
-            divider_before: false,
-            danger: false,
-            action: Box::new(Message::SftpRefresh(side)),
-        },
-        ContextMenuItem {
-            label: if pane.show_hidden {
-                "Hide Hidden Files".into()
-            } else {
-                "Show Hidden Files".into()
-            },
-            icon: Some(if pane.show_hidden {
-                icons::EYE_OFF
-            } else {
-                icons::EYE
-            }),
-            divider_before: true,
-            danger: false,
-            action: Box::new(Message::SftpToggleHidden(side)),
-        },
-    ];
-
+    let is_drop_pane = app.sftp.drop_side() == Some(side);
     Column::new()
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1655,11 +1521,21 @@ fn view_entries_table<'a>(
         .push(h_divider(palette.border))
         .push(
             mouse_area(
-                modern_scrollable(rows_col, palette)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+                container(
+                    modern_scrollable(rows_col, palette)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .style(move |_| container::Style {
+                    background: is_drop_pane.then_some(Background::Color(Color {
+                        a: 0.08,
+                        ..palette.primary_blue
+                    })),
+                    ..container::Style::default()
+                }),
             )
-            .on_right_press(Message::OpenContextMenu(empty_area_ctx_items)),
+            .on_press(Message::SftpSelectEntry(side, None))
+            .on_right_press(Message::OpenContextMenu(app.sftp_pane_menu(side))),
         )
         .into()
 }
@@ -1862,6 +1738,8 @@ fn view_transfer_row<'a>(palette: Palette, item: &'a SftpTransferItem) -> Elemen
     container(row_el).padding([4, 8]).width(Length::Fill).into()
 }
 
+const MAX_NAMES_IN_DIALOG: usize = 8;
+
 pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Element<'a, Message> {
     let dialog_box: Element<'a, Message> = match modal {
         SftpModalState::NewFolder { name, error, .. } => {
@@ -1957,7 +1835,8 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
             )
         }
         SftpModalState::Chmod {
-            path,
+            paths,
+            label,
             mode_input,
             owner_label,
             group_label,
@@ -2063,10 +1942,13 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
             let mut body = Column::new()
                 .spacing(16)
                 .push(
-                    text(path)
-                        .size(13.5)
-                        .font(Font::MONOSPACE)
-                        .color(palette.fg),
+                    text(match paths.as_slice() {
+                        [path] => path.as_str(),
+                        _ => label.as_str(),
+                    })
+                    .size(13.5)
+                    .font(Font::MONOSPACE)
+                    .color(palette.fg),
                 )
                 .push(matrix_col)
                 .push(
@@ -2142,25 +2024,42 @@ pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Eleme
                 Message::SftpCancelModal,
             )
         }
-        SftpModalState::DeleteConfirm { entry, .. } => {
-            let body = column![
-                text(format!(
-                    "Delete {} \"{}\"?",
-                    if entry.kind == EntryKind::Dir {
-                        "folder"
-                    } else {
-                        "file"
-                    },
-                    entry.name
-                ))
-                .size(13.5)
-                .color(palette.fg),
-                text("This action removes the entry immediately and cannot be undone.")
-                    .size(12.5)
-                    .color(palette.fg_muted),
-            ]
-            .spacing(8)
-            .into();
+        SftpModalState::DeleteConfirm { entries, .. } => {
+            let question = match entries.as_slice() {
+                [entry] if entry.kind == EntryKind::Dir => {
+                    format!("Delete folder \"{}\"?", entry.name)
+                }
+                [entry] => format!("Delete file \"{}\"?", entry.name),
+                _ => format!("Delete these {} items?", entries.len()),
+            };
+            let mut body = Column::new()
+                .spacing(8)
+                .push(text(question).size(13.5).color(palette.fg));
+            if entries.len() > 1 {
+                let mut names: Vec<String> = entries
+                    .iter()
+                    .take(MAX_NAMES_IN_DIALOG)
+                    .map(|entry| {
+                        let folder = if entry.kind == EntryKind::Dir {
+                            "/"
+                        } else {
+                            ""
+                        };
+                        format!("{}{folder}", truncate_ellipsis(&entry.name, 48))
+                    })
+                    .collect();
+                if entries.len() > MAX_NAMES_IN_DIALOG {
+                    names.push(format!("and {} more", entries.len() - MAX_NAMES_IN_DIALOG));
+                }
+                body = body.push(text(names.join("\n")).size(12.5).color(palette.fg));
+            }
+            let body = body
+                .push(
+                    text("Everything is removed immediately and cannot be undone.")
+                        .size(12.5)
+                        .color(palette.fg_muted),
+                )
+                .into();
             let actions = row![
                 pill_btn(
                     None,
