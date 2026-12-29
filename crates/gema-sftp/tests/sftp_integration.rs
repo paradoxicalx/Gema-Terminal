@@ -844,3 +844,46 @@ async fn a_server_cannot_place_files_outside_of_the_downloaded_folder() {
     client.close().await.unwrap();
     server.shutdown().await;
 }
+
+#[cfg(unix)] // Making links on Windows needs extra rights.
+#[tokio::test]
+async fn a_download_does_not_follow_links_out_of_the_folder() {
+    use std::os::unix::fs::symlink;
+    let remote_root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(remote_root.path().join("dir/sub")).unwrap();
+    fs::write(remote_root.path().join("dir/a.txt"), "new").unwrap();
+    fs::write(remote_root.path().join("dir/sub/own.txt"), "new").unwrap();
+    let (server, client) = connect_to(remote_root.path()).await;
+
+    for (link, target) in [
+        ("sub", "other"),
+        ("sub/own.txt", "other/own.txt"),
+        ("sub/own.txt", "other/missing.txt"),
+    ] {
+        let local = tempfile::tempdir().unwrap();
+        let home = local.path().join("home");
+        let (dir, other) = (home.join("dir"), home.join("other"));
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("own.txt"), "own").unwrap();
+        fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
+        symlink(home.join(target), dir.join(link)).unwrap();
+        let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+
+        let down = transfer(
+            &client,
+            TransferDirection::Download,
+            &dir,
+            "/dir",
+            &ctx,
+            false,
+        )
+        .await;
+        assert_eq!(down.state, TransferState::Failed, "{link} -> {target}");
+        assert_eq!(fs::read(other.join("own.txt")).unwrap(), b"own");
+        assert!(!other.join("missing.txt").exists());
+        assert!(!dir.join("a.txt").exists(), "refused before any file");
+    }
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}

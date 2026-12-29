@@ -161,6 +161,7 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
             local: self.allowed(local)?,
             remote: remote.to_string(),
         };
+        let folder = root.local.clone();
         // It may have waited for its turn, so do not touch the target any more.
         self.check_cancelled()?;
 
@@ -184,12 +185,13 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
                 ..Plan::default()
             }
         };
+        // Checked again, because the folders may have changed since the scan.
         for dir in &plan.dirs {
             self.check_cancelled()?;
             if upload {
                 self.make_remote_dir(&dir.remote).await?;
             } else {
-                let local = self.allowed(&dir.local)?;
+                let local = self.allowed_inside(&folder, &dir.local)?;
                 fs::create_dir_all(&local)
                     .await
                     .map_err(|e| failed("Failed to create folder", local.display(), e))?;
@@ -197,7 +199,7 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
         }
         for file in &plan.files {
             self.check_cancelled()?;
-            let local = self.allowed(&file.local)?;
+            let local = self.allowed_inside(&folder, &file.local)?;
             if upload {
                 self.upload(&local, &file.remote).await?;
             } else {
@@ -215,6 +217,20 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
         .map_err(|e| failed("Cannot transfer", local.display(), e))
     }
 
+    /// Also refuses a local link that leads out of the transferred folder.
+    fn allowed_inside(&self, folder: &Path, local: &Path) -> Result<PathBuf, TransferAbort> {
+        let resolved = self.allowed(local)?;
+        let dangling = resolved.is_symlink();
+        if dangling || !resolved.starts_with(self.allowed(folder)?) {
+            return Err(failed(
+                "Cannot transfer",
+                local.display(),
+                "a link leads out of the folder",
+            ));
+        }
+        Ok(resolved)
+    }
+
     fn check_cancelled(&self) -> Result<(), TransferAbort> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(TransferAbort::Cancelled);
@@ -230,6 +246,7 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
     async fn scan(&mut self, root: Pair) -> Result<Plan, TransferAbort> {
         let mut plan = Plan::default();
         let mut found = 0;
+        let folder = root.local.clone();
         let mut pending = vec![root];
         while let Some(dir) = pending.pop() {
             self.check_cancelled()?;
@@ -246,11 +263,11 @@ impl<F: Fn(TransferProgress) + Send + Sync> Run<'_, F> {
             for (pair, kind, size) in entries {
                 match kind {
                     EntryKind::Dir => {
-                        self.allowed(&pair.local)?;
+                        self.allowed_inside(&folder, &pair.local)?;
                         pending.push(pair);
                     }
                     EntryKind::File => {
-                        self.allowed(&pair.local)?;
+                        self.allowed_inside(&folder, &pair.local)?;
                         self.progress.total_bytes = self.progress.total_bytes.saturating_add(size);
                         plan.files.push(pair);
                     }
