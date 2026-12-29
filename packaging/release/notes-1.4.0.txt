@@ -1,0 +1,6 @@
+- SFTP: select several files with Ctrl-click (Cmd-click on macOS) or Shift-click. The right-click menu acts on all of them.
+- SFTP: transfer whole folders, and drag files to the other side or from your file manager into the window (on Linux only with X11). Files with the same name are replaced without a question.
+- Terminal: selecting text past the top or bottom keeps scrolling, the scrollbar can be clicked and dragged, and a selection no longer loses its first or last letter.
+- Terminal: a new terminal next to another one uses the full width at once.
+- File editor: a right-click menu, undo and redo, comments and more shortcuts. Find now shows its matches, and closing a window asks about unsaved changes.
+- The file editor saves a remote file only to the server it came from, also when SFTP has connected to another one since.
