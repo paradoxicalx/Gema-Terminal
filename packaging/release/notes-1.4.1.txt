@@ -1,0 +1,7 @@
+- Tabs stay visible with many of them open or in a small window: they shrink first, then the tab bar scrolls to the active one.
+- Small windows: buttons in toolbars and dialogs are no longer cut off, and the AI panel leaves room for the hosts beside it.
+- Closing a tab goes to the tab next to it, also in a separate terminal window.
+- Renaming a tab selects its name at once, and what you type no longer reaches the terminal.
+- Esc closes more dialogs, such as connection prompts, terminal sharing and the SFTP dialogs.
+- Terminal: slow scrolling with a touchpad works.
+- Long names are shortened only when they do not fit. Point at one to read it in full, or at an icon button to see what it does.
