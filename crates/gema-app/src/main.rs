@@ -6,7 +6,9 @@
 mod ai_files;
 mod code_editor;
 mod editor_commands;
+mod fit_text;
 mod fonts;
+mod frames;
 mod icons;
 mod input;
 mod os_badge;
@@ -19,6 +21,7 @@ mod shortcuts;
 #[cfg(feature = "smoke-test")]
 mod smoke;
 mod state;
+mod tab_strip;
 mod terminal_font;
 mod terminal_view;
 mod theme;

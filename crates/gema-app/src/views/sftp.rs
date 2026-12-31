@@ -18,6 +18,7 @@ use iced::{
 };
 
 use crate::code_editor::{CodeEditor, EditorContent, LineNumbers, MONOSPACE_ADVANCE};
+use crate::fit_text::fit_text;
 use crate::icons;
 use crate::input::{editor_shortcut, match_editor_shortcut, EditorCommand};
 use crate::os_badge::view_os_badge;
@@ -33,8 +34,8 @@ use crate::views::file_row::FileRow;
 use crate::views::{
     centered_icon, dialog_shell, dropdown_menu_card, field_card_style, h_divider, modern_field,
     modern_scrollable, modern_scrollable_horizontal, modern_toggler, pill_btn, resting_text_input,
-    search_input_box, toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider, FONT_MEDIUM,
-    FONT_SEMIBOLD,
+    search_input_box, toolbar_icon_btn, transparent_btn, truncate_ellipsis, v_divider, with_tip,
+    FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 pub fn view_sftp_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -164,11 +165,14 @@ fn view_sftp_pane<'a>(
         container(
             row![
                 icons::icon(target_icon, 14.0, palette.primary_blue),
-                text(truncate_ellipsis(&target_label, 22))
-                    .size(12.5)
-                    .font(FONT_SEMIBOLD)
-                    .color(palette.fg)
-                    .wrapping(text::Wrapping::None),
+                text(truncate_ellipsis(
+                    &target_label,
+                    if pane_width(app) < 480.0 { 14 } else { 22 }
+                ))
+                .size(12.5)
+                .font(FONT_SEMIBOLD)
+                .color(palette.fg)
+                .wrapping(text::Wrapping::None),
                 icons::icon(icons::CHEVRON_DOWN, 13.0, palette.fg_muted),
             ]
             .spacing(6)
@@ -197,9 +201,18 @@ fn view_sftp_pane<'a>(
         ..button::Style::default()
     });
 
-    let search_box = search_input_box("Search files…", &pane.filter, 190.0, palette, move |q| {
-        Message::SftpFilterChanged(side, q)
-    });
+    let search_width = if pane_width(app) < 620.0 {
+        pane_width(app) - 25.0
+    } else {
+        190.0
+    };
+    let search_box = search_input_box(
+        "Search files…",
+        &pane.filter,
+        search_width,
+        palette,
+        move |q| Message::SftpFilterChanged(side, q),
+    );
 
     let hidden_active = pane.show_hidden;
     let hidden_btn = button(
@@ -348,27 +361,32 @@ fn view_sftp_pane<'a>(
         ..button::Style::default()
     });
 
-    let row1_header = container(
-        row![
-            host_btn,
-            search_box,
-            space::horizontal(),
-            hidden_btn,
-            compare_btn,
-            refresh_btn,
-            actions_btn,
-        ]
+    let hidden_btn = with_tip(hidden_btn, "Show or hide hidden files");
+    let compare_btn = with_tip(compare_btn, "Compare both sides");
+    let refresh_btn = with_tip(refresh_btn, "Refresh");
+    let tools = row![hidden_btn, compare_btn, refresh_btn, actions_btn]
         .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(44.0))
-    .padding([6, 12])
-    .align_y(Alignment::Center)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(palette.bg_elev)),
-        ..container::Style::default()
-    });
+        .align_y(Alignment::Center);
+    // A narrow pane shows its buttons below the name of the host.
+    let two_lines = pane_width(app) < 620.0;
+    let (header_height, header): (f32, Element<'a, Message>) = if two_lines {
+        let first = row![host_btn, space::horizontal(), tools].align_y(Alignment::Center);
+        (80.0, column![first, search_box].spacing(6).into())
+    } else {
+        let line = row![host_btn, search_box, space::horizontal(), tools]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        (44.0, line.into())
+    };
+    let row1_header = container(header)
+        .width(Length::Fill)
+        .height(Length::Fixed(header_height))
+        .padding([6, 12])
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.bg_elev)),
+            ..container::Style::default()
+        });
 
     let row2_breadcrumbs = view_breadcrumbs_bar(app, palette, side, pane);
 
@@ -458,10 +476,7 @@ fn view_sftp_pane<'a>(
                     button(
                         row![
                             icons::icon(icons::FOLDER, 13.0, palette.primary_blue),
-                            text(truncate_ellipsis(p, 28))
-                                .size(12.5)
-                                .color(palette.fg)
-                                .wrapping(text::Wrapping::None),
+                            fit_text(p).size(12.5).color(palette.fg),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -1069,15 +1084,11 @@ fn view_host_picker<'a>(
                     row![
                         badge,
                         column![
-                            text(&host.label)
+                            fit_text(&host.label)
                                 .size(13.5)
                                 .font(FONT_SEMIBOLD)
-                                .color(palette.fg)
-                                .wrapping(text::Wrapping::None),
-                            text(truncate_ellipsis(&sub, 42))
-                                .size(11.0)
-                                .color(palette.fg_muted)
-                                .wrapping(text::Wrapping::None),
+                                .color(palette.fg),
+                            fit_text(&sub).size(11.0).color(palette.fg_muted),
                         ]
                         .spacing(1)
                         .width(Length::Fill),
@@ -1142,10 +1153,41 @@ fn sort_header_btn<'a>(
 
     button(row_el)
         .width(Length::Fill)
-        .padding([5, 6])
+        .padding([5, 0])
         .on_press(Message::SftpToggleSort(side, column))
         .style(transparent_btn(palette))
         .into()
+}
+
+/// The width of one of the two panes.
+fn pane_width(app: &GemaApp) -> f32 {
+    app.content_width() / 2.0
+}
+
+/// The columns of a line of the file table. The heading, the way up and the
+/// files share it, so they always line up. A narrow pane keeps room for names.
+fn table_line<'a>(
+    pane_width: f32,
+    name: Element<'a, Message>,
+    modified: Element<'a, Message>,
+    size: Element<'a, Message>,
+    kind: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let mut line = row![container(name).width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if pane_width >= 540.0 {
+        line = line.push(container(modified).width(Length::Fixed(132.0)));
+    }
+    line = line.push(
+        container(size)
+            .width(Length::Fixed(74.0))
+            .align_x(iced::alignment::Horizontal::Right),
+    );
+    if pane_width >= 440.0 {
+        line = line.push(container(kind).width(Length::Fixed(64.0)));
+    }
+    line.into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1200,55 +1242,49 @@ fn view_entries_table<'a>(
         }
     }
 
-    let table_header = container(
-        row![
-            container(sort_header_btn(
-                "NAME",
-                SftpSortColumn::Name,
-                pane.sort_column,
-                pane.sort_asc,
-                false,
-                palette,
-                side,
-            ))
-            .width(Length::Fill),
-            container(sort_header_btn(
-                "DATE MODIFIED",
-                SftpSortColumn::Modified,
-                pane.sort_column,
-                pane.sort_asc,
-                false,
-                palette,
-                side,
-            ))
-            .width(Length::Fixed(140.0)),
-            container(sort_header_btn(
-                "SIZE",
-                SftpSortColumn::Size,
-                pane.sort_column,
-                pane.sort_asc,
-                true,
-                palette,
-                side,
-            ))
-            .width(Length::Fixed(82.0)),
-            container(sort_header_btn(
-                "KIND",
-                SftpSortColumn::Kind,
-                pane.sort_column,
-                pane.sort_asc,
-                false,
-                palette,
-                side,
-            ))
-            .width(Length::Fixed(68.0)),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
+    let width = pane_width(app);
+    let table_header = container(table_line(
+        width,
+        sort_header_btn(
+            "NAME",
+            SftpSortColumn::Name,
+            pane.sort_column,
+            pane.sort_asc,
+            false,
+            palette,
+            side,
+        ),
+        sort_header_btn(
+            "DATE MODIFIED",
+            SftpSortColumn::Modified,
+            pane.sort_column,
+            pane.sort_asc,
+            false,
+            palette,
+            side,
+        ),
+        sort_header_btn(
+            "SIZE",
+            SftpSortColumn::Size,
+            pane.sort_column,
+            pane.sort_asc,
+            true,
+            palette,
+            side,
+        ),
+        sort_header_btn(
+            "KIND",
+            SftpSortColumn::Kind,
+            pane.sort_column,
+            pane.sort_asc,
+            false,
+            palette,
+            side,
+        ),
+    ))
     .width(Length::Fill)
     .height(Length::Fixed(28.0))
-    .padding([0, 8])
+    .padding([0, 12])
     .align_y(Alignment::Center)
     .style(move |_| container::Style {
         background: Some(Background::Color(palette.bg_elev)),
@@ -1268,27 +1304,19 @@ fn view_entries_table<'a>(
     let has_parent = pane.current_path.len() > 1
         && !(pane.current_path.len() == 3 && pane.current_path.ends_with(":\\"));
     if has_parent {
-        let parent_row = button(
+        let parent_row = button(table_line(
+            width,
             row![
                 icons::icon(icons::FOLDER, 15.0, palette.primary_blue),
-                text("..")
-                    .size(12.5)
-                    .font(FONT_MEDIUM)
-                    .color(palette.fg)
-                    .width(Length::Fill),
-                text("—")
-                    .size(11.5)
-                    .color(palette.fg_muted)
-                    .width(Length::Fixed(140.0)),
-                text("").size(11.5).width(Length::Fixed(82.0)),
-                text("folder")
-                    .size(11.5)
-                    .color(palette.fg_muted)
-                    .width(Length::Fixed(68.0)),
+                text("..").size(12.5).font(FONT_MEDIUM).color(palette.fg),
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            text("—").size(11.5).color(palette.fg_muted).into(),
+            text("—").size(11.5).color(palette.fg_muted).into(),
+            text("folder").size(11.5).color(palette.fg_muted).into(),
+        ))
         .width(Length::Fill)
         .padding([7, 12])
         .on_press(Message::SftpNavigateUp(side))
@@ -1389,11 +1417,10 @@ fn view_entries_table<'a>(
             let kind_str = entry_kind_label(entry);
 
             let mut name_meta = Column::new().spacing(1).push(
-                text(truncate_ellipsis(&entry.name, 40))
+                fit_text(&entry.name)
                     .size(12.0)
                     .font(FONT_MEDIUM)
-                    .color(palette.fg)
-                    .wrapping(text::Wrapping::None),
+                    .color(palette.fg),
             );
             if !rwx.is_empty() {
                 name_meta = name_meta.push(
@@ -1457,40 +1484,26 @@ fn view_entries_table<'a>(
                 }
             };
 
-            let row_content = container(
-                row![
-                    name_cell,
-                    text(modified_str)
-                        .size(11.5)
-                        .color(palette.fg_muted)
-                        .width(Length::Fixed(140.0))
-                        .wrapping(text::Wrapping::None),
-                    container(
-                        text(size_str)
-                            .size(11.5)
-                            .font(Font::MONOSPACE)
-                            .color(palette.fg_muted)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .width(Length::Fixed(82.0))
-                    .align_x(iced::alignment::Horizontal::Right),
-                    container(
-                        text(kind_str)
-                            .size(11.5)
-                            .color(palette.fg_muted)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .width(Length::Fixed(68.0))
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
-                        left: 8.0,
-                    }),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
+            let row_content = container(table_line(
+                width,
+                name_cell.into(),
+                text(modified_str)
+                    .size(11.5)
+                    .color(palette.fg_muted)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+                text(size_str)
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(palette.fg_muted)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+                text(kind_str)
+                    .size(11.5)
+                    .color(palette.fg_muted)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+            ))
             .width(Length::Fill)
             .padding([5, 12]);
 

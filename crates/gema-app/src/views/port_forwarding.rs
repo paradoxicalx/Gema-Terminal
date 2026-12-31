@@ -1,22 +1,24 @@
 //! Port Forwarding screen matching Lintas Terminal (`PortForwardingScreen.tsx`).
 
 use gema_core::domain::{HostsViewPref, PortForward, PortForwardType};
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column, Row};
+use iced::widget::{button, column, container, mouse_area, row, stack, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, PfSortPref};
 use crate::theme::Palette;
 use crate::views::{
     clipped_col, dropdown_menu_card, modern_scrollable, responsive_grid, screen_toolbar,
-    search_input_box, section_heading, split_action_btn, toolbar_icon_btn, truncate_visual_width,
-    FONT_BOLD, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    search_input_box, section_heading, split_action_btn, toolbar_icon_btn, FONT_BOLD,
+    FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_port_forwarding_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let forwards = app.visible_port_forwards();
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 48.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 48.0).max(260.0);
 
     let split_btn = split_action_btn(
         "New forwarding",
@@ -32,26 +34,28 @@ pub fn view_port_forwarding_screen<'a>(app: &'a GemaApp, palette: Palette) -> El
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            split_btn,
-            space::horizontal(),
-            search_input_box(
-                "Search",
-                &app.pf_search,
-                160.0,
-                palette,
-                Message::PortForwardSearchChanged,
-            ),
-            toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
-            toolbar_icon_btn(
-                icons::CALENDAR,
-                app.pf_sort_menu_open,
-                palette,
-                Message::TogglePfSortMenu,
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        ends_row(
+            row![split_btn,].spacing(10).align_y(Alignment::Center),
+            row![
+                search_input_box(
+                    "Search",
+                    &app.pf_search,
+                    160.0,
+                    palette,
+                    Message::PortForwardSearchChanged,
+                ),
+                toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
+                toolbar_icon_btn(
+                    icons::CALENDAR,
+                    app.pf_sort_menu_open,
+                    palette,
+                    Message::TogglePfSortMenu,
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            10.0,
+        ),
     );
 
     let mut content = Column::new()
@@ -410,26 +414,20 @@ fn view_pf_card<'a>(
     action_row = action_row.push(toggle_btn).push(more_btn);
 
     let height = if is_list { 52.0 } else { 66.0 };
-    let label_units = if is_list { 90 } else { 42 };
-    let map_units = if is_list { 120 } else { 46 };
     let card_btn = button(
         container(
             row![
                 badge,
                 clipped_col(
                     column![
-                        text(truncate_visual_width(&pf.label, label_units))
+                        fit_text(&pf.label)
                             .size(13.5)
                             .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
-                        text(truncate_visual_width(&mapping, map_units))
+                            .color(palette.fg),
+                        fit_text(&mapping)
                             .size(11.5)
                             .font(Font::MONOSPACE)
-                            .color(palette.fg_muted)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),

@@ -1,16 +1,18 @@
 //! Keychain screen matching Lintas Terminal (`KeychainScreen.tsx`).
 
 use gema_core::domain::{HostsViewPref, Identity, KeyType, SshKey};
-use iced::widget::{button, column, container, mouse_area, row, space, stack, text, Column};
+use iced::widget::{button, column, container, mouse_area, row, stack, text, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{ContextMenuItem, DrawerState, GemaApp, KeyDraftMode, Message};
 use crate::theme::Palette;
 use crate::views::{
     clipped_col, dropdown_menu_card, ghost_btn, modern_input_resting, modern_scrollable,
     responsive_grid, screen_toolbar, section_heading, split_action_btn, toolbar_icon_btn,
-    truncate_visual_width, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn key_type_label(t: KeyType) -> &'static str {
@@ -111,19 +113,18 @@ pub fn view_keychain_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
 
     let toolbar = screen_toolbar(
         palette,
-        row![
+        ends_row(
             row![split_btn, cert_btn, fido2_btn]
                 .spacing(8)
-                .align_y(Alignment::Center),
-            space::horizontal(),
+                .align_y(Alignment::Center)
+                .wrap(),
             right_tools,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+            8.0,
+        ),
     );
 
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 42.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 42.0).max(260.0);
 
     let mut content = Column::new().spacing(12).width(Length::Fill);
 
@@ -274,8 +275,6 @@ fn view_key_card<'a>(
             ..container::Style::default()
         });
 
-    let title_units = if is_list { 90 } else { 36 };
-    let label_str = truncate_visual_width(&key.label, title_units);
     let sub_str = key_type_label(key.key_type);
     let height = if is_list { 50.0 } else { 62.0 };
 
@@ -285,17 +284,11 @@ fn view_key_card<'a>(
                 icon_badge,
                 clipped_col(
                     column![
-                        text(label_str)
+                        fit_text(&key.label)
                             .size(13.5)
                             .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
-                        text(sub_str)
-                            .size(12.0)
-                            .color(palette.fg_muted)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg),
+                        fit_text(sub_str).size(12.0).color(palette.fg_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -410,10 +403,7 @@ fn view_identity_card<'a>(
             ..container::Style::default()
         });
 
-    let title_units = if is_list { 90 } else { 36 };
-    let sub_units = if is_list { 100 } else { 38 };
-    let title_str = truncate_visual_width(&ident.label, title_units);
-    let sub_str = truncate_visual_width(&identity_subtitle(ident), sub_units);
+    let sub_str = identity_subtitle(ident);
     let height = if is_list { 50.0 } else { 62.0 };
 
     let card_btn = button(
@@ -422,17 +412,11 @@ fn view_identity_card<'a>(
                 icon_badge,
                 clipped_col(
                     column![
-                        text(title_str)
+                        fit_text(&ident.label)
                             .size(13.5)
                             .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
-                        text(sub_str)
-                            .size(12.0)
-                            .color(palette.fg_muted)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg),
+                        fit_text(sub_str).size(12.0).color(palette.fg_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),

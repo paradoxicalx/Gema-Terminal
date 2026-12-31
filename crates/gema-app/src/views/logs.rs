@@ -7,13 +7,15 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::os_badge;
 use crate::state::{format_byte_count, GemaApp, LogViewMode, Message};
 use crate::theme::{resolve_cell_color_with_theme, resolve_terminal_theme, Palette};
 use crate::views::{
     clipped_col, ghost_btn, h_divider, modern_scrollable, screen_toolbar, search_input_box,
-    segmented_control, toolbar_icon_btn, truncate_ellipsis, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
+    segmented_control, toolbar_icon_btn, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
 fn format_log_date(iso: &str) -> String {
@@ -179,20 +181,21 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            clear_btn,
-            proto_seg,
-            space::horizontal(),
-            search_input_box(
+        ends_row(
+            row![clear_btn, proto_seg,]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            row![search_input_box(
                 "Filter session logs...",
                 &app.logs_ui.search,
                 220.0,
                 palette,
                 Message::LogsSearchChanged,
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+            ),]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            10.0,
+        ),
     );
 
     let count = filtered.len();
@@ -413,17 +416,11 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
                 avatar,
                 clipped_col(
                     column![
-                        text(truncate_ellipsis(user_title, 26))
+                        fit_text(user_title)
                             .size(13.0)
                             .font(FONT_MEDIUM)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
-                        text(truncate_ellipsis(&user_sub, 28))
-                            .size(11.5)
-                            .color(palette.fg_muted)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg),
+                        fit_text(&user_sub).size(11.5).color(palette.fg_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -481,11 +478,10 @@ pub fn view_logs_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, M
                 clipped_col(
                     column![
                         row![
-                            text(truncate_ellipsis(&log.host_label, 28))
+                            fit_text(&log.host_label)
                                 .size(13.5)
                                 .font(FONT_SEMIBOLD)
-                                .color(palette.fg)
-                                .wrapping(text::Wrapping::None),
+                                .color(palette.fg),
                             proto_pill,
                         ]
                         .spacing(6)
@@ -733,18 +729,16 @@ pub fn view_log_viewer_tab<'a>(
                 back_btn,
                 badge,
                 column![
-                    text(truncate_ellipsis(&tab.title, 36))
+                    fit_text(&tab.title)
                         .size(13.5)
                         .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .wrapping(text::Wrapping::None),
-                    text(meta_sub).size(11.5).color(palette.fg_muted),
+                        .color(palette.fg),
+                    fit_text(meta_sub).size(11.5).color(palette.fg_muted),
                 ]
                 .spacing(1),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            space::horizontal(),
             right_row,
         ]
         .spacing(12)

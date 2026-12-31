@@ -10,6 +10,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
+use crate::fit_text::fit_text;
 use crate::icons;
 use crate::input::{shortcut_hint, ShortcutHint};
 use crate::session_bridge::PromptKind;
@@ -232,15 +233,11 @@ fn view_split_target_menu<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 row![
                     icons::icon(icons::SERVER, 13.0, palette.accent),
                     column![
-                        text(truncate_ellipsis(&host.label, 28))
+                        fit_text(&host.label)
                             .size(12.0)
                             .font(FONT_MEDIUM)
-                            .color(palette.fg)
-                            .wrapping(text::Wrapping::None),
-                        text(truncate_ellipsis(&addr_meta, 32))
-                            .size(10.5)
-                            .color(palette.fg_muted)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg),
+                        fit_text(&addr_meta).size(10.5).color(palette.fg_muted),
                     ]
                     .spacing(1),
                 ]
@@ -1238,7 +1235,7 @@ fn view_terminal_drawer<'a>(
                 );
             } else {
                 for s in filtered {
-                    let preview = truncate_ellipsis(s.text.lines().next().unwrap_or("").trim(), 38);
+                    let preview = s.text.lines().next().unwrap_or("").trim();
                     let mut top_row = row![text(&s.label)
                         .size(12.5)
                         .font(FONT_SEMIBOLD)
@@ -1264,7 +1261,7 @@ fn view_terminal_drawer<'a>(
                         row![
                             column![
                                 top_row,
-                                text(preview)
+                                fit_text(preview)
                                     .size(11.0)
                                     .font(Font::MONOSPACE)
                                     .color(palette.fg_muted),
@@ -1336,7 +1333,7 @@ fn view_terminal_drawer<'a>(
                             .size(12.0)
                             .color(palette.fg_muted)
                             .width(Length::Fixed(64.0)),
-                        text(truncate_ellipsis(sess_title, 26))
+                        fit_text(sess_title)
                             .size(12.0)
                             .font(FONT_MEDIUM)
                             .color(palette.fg),
@@ -1564,8 +1561,9 @@ fn view_terminal_drawer<'a>(
                             .size(8.5)
                             .font(Font::MONOSPACE)
                             .color(t.ansi[2]),
-                        text("src/ Cargo.toml")
+                        text("src/ lib")
                             .size(8.5)
+                            .wrapping(text::Wrapping::None)
                             .font(Font::MONOSPACE)
                             .color(t.ansi[4]),
                     ]
@@ -1574,6 +1572,7 @@ fn view_terminal_drawer<'a>(
                 .width(Length::Fixed(54.0))
                 .height(Length::Fixed(36.0))
                 .padding([5, 6])
+                .clip(true)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(t.background)),
                     border: Border {

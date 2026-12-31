@@ -3201,7 +3201,7 @@ pub fn view_browser_profile_drawer<'a>(
                     .color(palette.fg_muted),
                 modern_input_with_icon(
                     icons::GLOBE,
-                    "Facebook — Akun Kerja",
+                    "Facebook — Work account",
                     &draft.label,
                     palette,
                     false,

@@ -24,22 +24,27 @@ use iced::overlay::menu;
 use iced::widget::pane_grid::Axis;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable, space,
-    stack, text, text_input, toggler, Column, Row,
+    stack, text, text_input, toggler, tooltip, Column, Row,
 };
 use iced::{
     border, font, mouse, Alignment, Background, Border, Color, Element, Font, Length, Padding,
     Point, Rectangle, Shadow, Size, Vector,
 };
 
+use crate::fit_text::{fit_text, TIP_BACKGROUND, TIP_BORDER, TIP_DELAY, TIP_TEXT};
+use crate::frames::dialog_frame;
 use crate::icons;
 use crate::state::{
     ActiveTab, BrowserState, ContextMenuItem, ContextMenuState, DetachedTerminalWindow,
     DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, TabDragState, TabDropKind, Toast,
     ToastTone, VaultSection, VaultSwitcherAnchor,
 };
+use crate::tab_strip::TabStrip;
 use crate::theme::{Palette, ThemeMode};
 
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
+const TAB_STRIP: iced::widget::Id = iced::widget::Id::new("titlebar-tabs");
+const ADD_TAB_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-add-tab");
 const SETTINGS_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-settings");
 pub const SIDEBAR_WIDTH: f32 = 211.0;
 pub const DRAWER_WIDTH: f32 = 396.0;
@@ -368,10 +373,17 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
             ..button::Style::default()
         });
 
+    // Without their names, Workspace and SFTP leave room for one more tab.
+    let has_tabs = app.sessions.iter().any(|s| s.owner_window.is_none())
+        || !app.open_log_tabs.is_empty()
+        || !app.remote_tabs.is_empty()
+        || !app.browser.tabs.is_empty();
+    let names_fit = !has_tabs || app.window_width >= 1000.0;
+
     let vaults_active = app.active_tab == ActiveTab::Vaults;
     let vaults_chip = title_tab_chip(
         icons::SERVER,
-        "Workspace",
+        names_fit.then_some("Workspace"),
         vaults_active,
         false,
         palette,
@@ -381,18 +393,25 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
     let sftp_active = app.active_tab == ActiveTab::Sftp;
     let sftp_chip = title_tab_chip(
         icons::FOLDER,
-        "SFTP",
+        names_fit.then_some("SFTP"),
         sftp_active,
         true,
         palette,
         Message::ActivateTab(ActiveTab::Sftp),
     );
 
-    let mut tabs_row = Row::new()
+    let pinned = |name: &'static str, chip| {
+        if names_fit {
+            chip
+        } else {
+            with_tip(chip, name)
+        }
+    };
+    let mut pinned_row = Row::new()
         .spacing(6)
         .align_y(Alignment::Center)
-        .push(vaults_chip)
-        .push(sftp_chip)
+        .push(pinned("Workspace", vaults_chip))
+        .push(pinned("SFTP", sftp_chip))
         .push(v_divider_fixed(Color::from_rgba(1.0, 1.0, 1.0, 0.12), 18.0));
 
     if app.active_tab == ActiveTab::Settings {
@@ -449,13 +468,23 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
             },
             ..button::Style::default()
         });
-        tabs_row = tabs_row.push(settings_chip);
+        pinned_row = pinned_row.push(settings_chip);
     }
+
+    let mut tabs = Vec::new();
+    let mut active_index = None;
 
     for session in app.sessions.iter().filter(|s| s.owner_window.is_none()) {
         let is_active = app.active_tab == ActiveTab::Session(session.id);
+        if is_active {
+            active_index = Some(tabs.len());
+        }
         let chip = view_session_tab_chip(app, session, is_active, None, palette);
-        tabs_row = tabs_row.push(chip);
+        tabs.push(
+            container(chip)
+                .id(tab_chip_id(ActiveTab::Session(session.id)))
+                .into(),
+        );
     }
 
     for log_tab in &app.open_log_tabs {
@@ -485,13 +514,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
             ..button::Style::default()
         });
 
-        let short_title = truncate_ellipsis(&log_tab.title, 20);
-        let tab_label = text(short_title)
-            .size(13.0)
-            .font(FONT_MEDIUM)
-            .color(palette.titlebar_fg)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::None);
+        let label = tab_label(log_tab.title.clone(), palette.titlebar_fg);
 
         let kind_icon = icons::icon(icons::FILE_TEXT, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7));
 
@@ -504,7 +527,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         let chip = mouse_area(
             button(
                 container(
-                    row![close_chip, tab_label, kind_icon]
+                    row![close_chip, label, kind_icon]
                         .spacing(7)
                         .align_y(Alignment::Center),
                 )
@@ -512,7 +535,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(185.0))
+            .width(Length::Fill)
             .height(Length::Fixed(30.0))
             .padding(Padding {
                 top: 0.0,
@@ -543,7 +566,10 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         .on_middle_press(Message::CloseLogTab(log_tab.id))
         .on_right_press(Message::OpenContextMenuFor(None, log_ctx));
 
-        tabs_row = tabs_row.push(chip);
+        if is_active {
+            active_index = Some(tabs.len());
+        }
+        tabs.push(chip.into());
     }
 
     for remote_tab in &app.remote_tabs {
@@ -573,13 +599,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
             ..button::Style::default()
         });
 
-        let short_title = truncate_ellipsis(&remote_tab.title, 20);
-        let tab_label = text(short_title)
-            .size(13.0)
-            .font(FONT_MEDIUM)
-            .color(palette.titlebar_fg)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::None);
+        let label = tab_label(remote_tab.title.clone(), palette.titlebar_fg);
 
         let kind_icon = icons::icon(icons::MONITOR, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7));
 
@@ -592,7 +612,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         let chip = mouse_area(
             button(
                 container(
-                    row![close_chip, tab_label, kind_icon]
+                    row![close_chip, label, kind_icon]
                         .spacing(7)
                         .align_y(Alignment::Center),
                 )
@@ -600,7 +620,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(185.0))
+            .width(Length::Fill)
             .height(Length::Fixed(30.0))
             .padding(Padding {
                 top: 0.0,
@@ -631,7 +651,10 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         .on_middle_press(Message::CloseRemoteTab(remote_tab.id))
         .on_right_press(Message::OpenContextMenuFor(None, remote_ctx));
 
-        tabs_row = tabs_row.push(chip);
+        if is_active {
+            active_index = Some(tabs.len());
+        }
+        tabs.push(chip.into());
     }
 
     for btab in &app.browser.tabs {
@@ -682,13 +705,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
             ..button::Style::default()
         });
 
-        let short_title = truncate_ellipsis(&BrowserState::tab_display_title(btab), 20);
-        let tab_label = text(short_title)
-            .size(13.0)
-            .font(FONT_MEDIUM)
-            .color(palette.titlebar_fg)
-            .width(Length::Fill)
-            .wrapping(text::Wrapping::None);
+        let label = tab_label(BrowserState::tab_display_title(btab), palette.titlebar_fg);
 
         let right_meta = row![dot, kind_icon].spacing(5).align_y(Alignment::Center);
 
@@ -701,7 +718,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         let chip = mouse_area(
             button(
                 container(
-                    row![close_chip, tab_label, right_meta]
+                    row![close_chip, label, right_meta]
                         .spacing(7)
                         .align_y(Alignment::Center),
                 )
@@ -709,7 +726,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
                 .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(185.0))
+            .width(Length::Fill)
             .height(Length::Fixed(30.0))
             .padding(Padding {
                 top: 0.0,
@@ -740,7 +757,10 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         .on_middle_press(Message::BrowserCloseTab(btab.id))
         .on_right_press(Message::OpenContextMenuFor(None, browser_ctx));
 
-        tabs_row = tabs_row.push(chip);
+        if is_active {
+            active_index = Some(tabs.len());
+        }
+        tabs.push(chip.into());
     }
 
     let add_tab_btn = button(centered_icon(icons::PLUS, 18.0, palette.titlebar_fg))
@@ -772,23 +792,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
     .on_press(Message::DragWindow)
     .on_double_click(Message::MaximizeWindow);
 
-    let tab_strip = scrollable(
-        row![tabs_row, add_tab_btn]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    )
-    .direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::hidden(),
-    ))
-    .width(Length::Shrink);
-
-    let tabs_and_drag = container(
-        row![tab_strip, drag_region]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .clip(true);
+    let tabs_and_drag = view_tabs_and_drag(tabs, active_index, add_tab_btn, drag_region);
 
     let is_session = matches!(app.active_tab, ActiveTab::Session(_));
     let ai_btn = titlebar_action_btn(
@@ -803,6 +807,7 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
     let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
     bar = bar
         .push(container(settings_btn).id(SETTINGS_BUTTON))
+        .push(pinned_row)
         .push(tabs_and_drag);
     if let ActiveTab::Session(tab_id) = app.active_tab {
         if let Some(focused_pane) = app
@@ -922,6 +927,67 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
         .into()
 }
 
+/// Explains a button that only shows an icon, once the mouse rests on it.
+pub fn with_tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12.0).color(TIP_TEXT))
+            .padding([5, 8])
+            .style(|_| container::Style {
+                background: Some(Background::Color(TIP_BACKGROUND)),
+                border: Border {
+                    color: TIP_BORDER,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .padding(0)
+    .delay(TIP_DELAY)
+    .into()
+}
+
+/// What an icon button does, told by the message that it sends.
+fn icon_tip(message: &Message) -> Option<&'static str> {
+    Some(match message {
+        Message::ToggleAiPanel => "AI assistant",
+        Message::OpenSplitTargetMenu(_, _, Axis::Vertical) => "Split right",
+        Message::OpenSplitTargetMenu(_, _, Axis::Horizontal) => "Split down",
+        Message::OpenShareModal => "Share this terminal",
+        Message::ToggleTerminalDrawer => "Snippets, history and session info",
+        Message::ToggleHostsView => "Switch between grid and list",
+        Message::ToggleTagPopover => "Filter by tag",
+        Message::ToggleHostsSort => "Sort by name or last use",
+        Message::TogglePfSortMenu => "Sort",
+        Message::ToggleKeychainSearch => "Search",
+        Message::OpenEditGroupDrawer(_)
+        | Message::OpenEditHostDrawer(_)
+        | Message::OpenEditBrowserProfileDrawer(_) => "Edit",
+        Message::CopyPublicKey(_) => "Copy public key",
+        Message::NotesCopyContent => "Copy note",
+        Message::NotesArmDelete => "Delete note",
+        Message::LogsDelete(_) => "Delete log",
+        Message::HermesRefresh | Message::RefreshSerialPorts => "Refresh",
+        Message::SftpCancelTransfer(_) => "Cancel transfer",
+        Message::SftpEditorZoom(_, step) if *step < 0.0 => "Smaller text",
+        Message::SftpEditorZoom(..) => "Larger text",
+        Message::SftpEditorFindStep(_, step) if *step < 0 => "Previous match",
+        Message::SftpEditorFindStep(..) => "Next match",
+        Message::BrowserBack => "Back",
+        Message::BrowserForward => "Forward",
+        Message::BrowserReload => "Reload",
+        Message::BrowserToggleInspector | Message::CloseLogTab(_) => "Close",
+        Message::OpenContextMenu(_) => "More actions",
+        _ => return None,
+    })
+}
+
 fn titlebar_action_btn<'a>(
     bytes: &'static [u8],
     size: f32,
@@ -942,6 +1008,7 @@ fn titlebar_action_btn<'a>(
     } else {
         palette.titlebar_fg
     };
+    let tip = on_press.as_ref().and_then(icon_tip);
     let mut btn = button(centered_icon(bytes, size, fg))
         .width(Length::Fixed(32.0))
         .height(Length::Fixed(32.0))
@@ -967,12 +1034,53 @@ fn titlebar_action_btn<'a>(
     if let Some(msg) = on_press {
         btn = btn.on_press(msg);
     }
-    btn.into()
+    match tip {
+        Some(tip) => with_tip(btn, tip),
+        None => btn.into(),
+    }
+}
+
+fn tab_chip_id(tab: ActiveTab) -> iced::widget::Id {
+    format!("tab-{tab:?}").into()
+}
+
+/// The name of a tab, shortened to the width that the tab has.
+fn tab_label<'a>(title: String, color: Color) -> Element<'a, Message> {
+    container(fit_text(title).size(13.0).font(FONT_MEDIUM).color(color))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// The tabs, the button for a new one, and the empty part that moves the window.
+fn view_tabs_and_drag<'a>(
+    tabs: Vec<Element<'a, Message>>,
+    active: Option<usize>,
+    add_tab_btn: impl Into<Element<'a, Message>>,
+    drag_region: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    const SPACING: f32 = 6.0;
+    const ADD_TAB_WIDTH: f32 = 32.0;
+    /// There is always something to move the window with.
+    const MIN_DRAG_WIDTH: f32 = 24.0;
+
+    let reserved = ADD_TAB_WIDTH + MIN_DRAG_WIDTH + 2.0 * SPACING;
+    let strip = TabStrip::new(TAB_STRIP, tabs, active, 30.0, reserved);
+    row![
+        strip,
+        container(add_tab_btn).id(ADD_TAB_BUTTON),
+        drag_region.into()
+    ]
+    .spacing(SPACING)
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn title_tab_chip<'a>(
     icon_bytes: &'static [u8],
-    label: &'a str,
+    label: Option<&'a str>,
     active: bool,
     highlight_on_hover: bool,
     palette: Palette,
@@ -980,16 +1088,16 @@ fn title_tab_chip<'a>(
 ) -> Element<'a, Message> {
     button(
         container(
-            row![
-                icons::icon(icon_bytes, 14.0, palette.titlebar_fg),
-                text(label)
-                    .size(13.0)
-                    .font(FONT_MEDIUM)
-                    .color(palette.titlebar_fg)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
+            row![icons::icon(icon_bytes, 14.0, palette.titlebar_fg)]
+                .push(label.map(|label| {
+                    text(label)
+                        .size(13.0)
+                        .font(FONT_MEDIUM)
+                        .color(palette.titlebar_fg)
+                        .wrapping(text::Wrapping::None)
+                }))
+                .spacing(7)
+                .align_y(Alignment::Center),
         )
         .height(Length::Fill)
         .align_y(Alignment::Center),
@@ -1304,7 +1412,7 @@ fn view_vault_switcher_popover<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
         ),
         VaultSwitcherAnchor::DrawerHeader => {
             let right_offset = if app.ai_panel.open {
-                app.ai_panel_width + 16.0
+                app.ai_panel_shown_width() + 16.0
             } else {
                 16.0
             };
@@ -1839,6 +1947,7 @@ fn view_session_tab_chip<'a>(
             .map(|(_, d)| d.as_str())
             .unwrap_or("");
         let input = text_input("Tab name", draft)
+            .id(iced::widget::Id::new(crate::state::RENAME_TAB_INPUT_ID))
             .on_input(Message::RenameSessionTabChanged)
             .on_submit(Message::CommitRenameSessionTab)
             .size(12.5)
@@ -1861,7 +1970,7 @@ fn view_session_tab_chip<'a>(
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(185.0))
+        .width(Length::Fill)
         .height(Length::Fixed(30.0))
         .padding(Padding {
             top: 0.0,
@@ -1878,26 +1987,18 @@ fn view_session_tab_chip<'a>(
         .into();
     }
 
-    let short_title = truncate_ellipsis(&session.title, 20);
+    let label_color = if is_drag_source {
+        Color {
+            a: 0.55,
+            ..palette.titlebar_fg
+        }
+    } else {
+        palette.titlebar_fg
+    };
     let label_content = container(
-        row![
-            text(short_title)
-                .size(13.0)
-                .font(FONT_MEDIUM)
-                .color(if is_drag_source {
-                    Color {
-                        a: 0.55,
-                        ..palette.titlebar_fg
-                    }
-                } else {
-                    palette.titlebar_fg
-                })
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::None),
-            right_meta,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+        row![tab_label(session.title.clone(), label_color), right_meta,]
+            .spacing(6)
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -2029,7 +2130,7 @@ fn view_session_tab_chip<'a>(
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .width(Length::Fixed(185.0))
+        .width(Length::Fill)
         .height(Length::Fixed(30.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(effective_bg)),
@@ -2053,7 +2154,7 @@ fn view_session_tab_chip<'a>(
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(185.0))
+        .width(Length::Fill)
         .height(Length::Fixed(30.0))
         .padding(Padding {
             top: 0.0,
@@ -2415,20 +2516,23 @@ pub fn view_detached_terminal_window<'a>(
     let win_id = win.window_id;
     let is_macos = cfg!(target_os = "macos");
 
-    let mut tabs_row = Row::new().spacing(6).align_y(Alignment::Center);
+    let mut tabs = Vec::new();
+    let mut active_index = None;
     for session in app
         .sessions
         .iter()
         .filter(|s| s.owner_window == Some(win_id))
     {
         let is_active = win.active_session_id == session.id;
-        tabs_row = tabs_row.push(view_session_tab_chip(
-            app,
-            session,
-            is_active,
-            Some(win_id),
-            palette,
-        ));
+        if is_active {
+            active_index = Some(tabs.len());
+        }
+        let chip = view_session_tab_chip(app, session, is_active, Some(win_id), palette);
+        tabs.push(
+            container(chip)
+                .id(tab_chip_id(ActiveTab::Session(session.id)))
+                .into(),
+        );
     }
 
     let add_tab_btn = button(centered_icon(icons::PLUS, 18.0, palette.titlebar_fg))
@@ -2460,23 +2564,7 @@ pub fn view_detached_terminal_window<'a>(
     .on_press(Message::DragWindowFor(win_id))
     .on_double_click(Message::MaximizeWindowFor(win_id));
 
-    let tab_strip = scrollable(
-        row![tabs_row, add_tab_btn]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    )
-    .direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::hidden(),
-    ))
-    .width(Length::Shrink);
-
-    let tabs_and_drag = container(
-        row![tab_strip, drag_region]
-            .spacing(6)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .clip(true);
+    let tabs_and_drag = view_tabs_and_drag(tabs, active_index, add_tab_btn, drag_region);
 
     let mut bar = Row::new()
         .spacing(6)
@@ -2796,7 +2884,8 @@ pub fn toolbar_icon_btn<'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     let icon_color = if active { palette.accent } else { palette.fg };
-    button(centered_icon(bytes, 16.0, icon_color))
+    let tip = icon_tip(&on_press);
+    let button = button(centered_icon(bytes, 16.0, icon_color))
         .width(Length::Fixed(32.0))
         .height(Length::Fixed(32.0))
         .padding(0)
@@ -2818,8 +2907,11 @@ pub fn toolbar_icon_btn<'a>(
                 },
                 ..button::Style::default()
             }
-        })
-        .into()
+        });
+    match tip {
+        Some(tip) => with_tip(button, tip),
+        None => button.into(),
+    }
 }
 
 pub fn split_action_btn<'a>(
@@ -3852,14 +3944,25 @@ pub fn dialog_shell<'a>(
         ..container::Style::default()
     });
 
-    let body_wrap = container(body).padding([20, 24]).width(Length::Fill);
+    let body_wrap = modern_scrollable(
+        container(body)
+            .padding(Padding {
+                top: 20.0,
+                right: 24.0,
+                bottom: 8.0,
+                left: 24.0,
+            })
+            .width(Length::Fill),
+        palette,
+    )
+    .width(Length::Fill);
     let footer_wrap = container(
         row![space::horizontal(), actions]
             .spacing(12)
             .align_y(Alignment::Center),
     )
     .padding(Padding {
-        top: 0.0,
+        top: 12.0,
         right: 24.0,
         bottom: 20.0,
         left: 24.0,
@@ -3873,15 +3976,11 @@ pub fn dialog_shell<'a>(
     };
 
     let card = mouse_area(
-        container(
-            column![
-                header,
-                h_divider(Color::from_rgba(1.0, 1.0, 1.0, 0.1)),
-                body_wrap,
-                footer_wrap,
-            ]
-            .spacing(0),
-        )
+        container(dialog_frame(
+            column![header, h_divider(Color::from_rgba(1.0, 1.0, 1.0, 0.1))],
+            body_wrap,
+            footer_wrap,
+        ))
         .max_width(width)
         .width(Length::Fill)
         .style(move |_| container::Style {
@@ -4860,6 +4959,128 @@ mod tests {
                 matches!(messages[..], [Message::ActivateTab(ActiveTab::Settings)]),
                 "{messages:?}"
             );
+        }
+    }
+
+    fn app_with_tabs(count: u64) -> GemaApp {
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let store = VaultStore::open_in_memory(secrets).expect("in-memory vault");
+        let (mut app, _) = GemaApp::new_with_store(Arc::new(store));
+        for id in 1..=count {
+            let title = format!("server number {id}");
+            let pane = crate::state::PaneSession::new(
+                id,
+                title.clone(),
+                crate::state::SessionTarget::Local,
+                crate::state::PaneStatus::Connected,
+            );
+            let (panes, focused_pane) = iced::widget::pane_grid::State::new(pane);
+            app.sessions.push(super::SessionTab {
+                id,
+                title,
+                custom_title: None,
+                owner_window: None,
+                panes,
+                focused_pane,
+            });
+        }
+        app
+    }
+
+    fn titlebar_ui(app: &GemaApp, width: f32) -> Simulator<'_, Message> {
+        let bar = view_titlebar(app, Palette::for_mode(ThemeMode::Dark), false);
+        Simulator::with_size(iced::Settings::default(), [width, 480.0], bar)
+    }
+
+    fn bounds_of(ui: &mut Simulator<'_, Message>, id: iced::widget::Id) -> iced::Rectangle {
+        ui.find(id).expect("in the title bar").bounds()
+    }
+
+    #[test]
+    fn the_active_tab_is_fully_in_view_at_every_size() {
+        for width in [760.0, 866.0, 1280.0, 1920.0] {
+            for count in [1, 2, 3, 8, 40] {
+                let mut app = app_with_tabs(count);
+                app.window_width = width;
+                for active in [1, count.div_ceil(2), count] {
+                    app.active_tab = ActiveTab::Session(active);
+                    let mut ui = titlebar_ui(&app, width);
+                    let strip = bounds_of(&mut ui, super::TAB_STRIP);
+                    let tab = bounds_of(&mut ui, super::tab_chip_id(app.active_tab));
+                    let place =
+                        format!("{width} px, tab {active} of {count}: {tab:?} in {strip:?}");
+                    assert!(tab.x >= strip.x - 0.1, "{place}");
+                    assert!(tab.x + tab.width <= strip.x + strip.width + 0.1, "{place}");
+                    assert!(tab.width >= 119.9, "{place}");
+                    let add = bounds_of(&mut ui, super::ADD_TAB_BUTTON);
+                    assert!(add.x >= strip.x + strip.width, "{place}");
+                    assert!(add.x + add.width <= width - 250.0, "{place}: {add:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_keep_their_full_width_while_there_is_room() {
+        let mut app = app_with_tabs(3);
+        app.window_width = 1280.0;
+        app.active_tab = ActiveTab::Session(1);
+        let mut ui = titlebar_ui(&app, 1280.0);
+        for id in 1..=3 {
+            let tab = bounds_of(&mut ui, super::tab_chip_id(ActiveTab::Session(id)));
+            assert_eq!(tab.width, 185.0);
+        }
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_the_tabs_and_hidden_tabs_take_no_clicks() {
+        use iced::mouse::{Event, ScrollDelta};
+        let mut app = app_with_tabs(20);
+        app.window_width = 1000.0;
+        app.active_tab = ActiveTab::Session(1);
+        let mut ui = titlebar_ui(&app, 1000.0);
+        let last = super::tab_chip_id(ActiveTab::Session(20));
+        let strip = bounds_of(&mut ui, super::TAB_STRIP);
+        ui.point_at(strip.center());
+        let delta = ScrollDelta::Lines { x: 0.0, y: -100.0 };
+        ui.simulate([iced::Event::Mouse(Event::WheelScrolled { delta })]);
+        let tab = bounds_of(&mut ui, last);
+        assert!((tab.x + tab.width - strip.x - strip.width).abs() < 0.1);
+
+        // The first tab is now far left, below other buttons of the bar.
+        let first = bounds_of(&mut ui, super::tab_chip_id(ActiveTab::Session(1)));
+        assert!(first.x < strip.x);
+        ui.point_at(iced::Point::new(strip.x - 3.0, strip.center_y()));
+        ui.simulate(iced_test::simulator::click());
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn a_terminal_window_shows_its_active_tab_when_it_has_many() {
+        let window_id = iced::window::Id::unique();
+        for active in [1, 6, 12] {
+            let mut app = app_with_tabs(12);
+            for session in &mut app.sessions {
+                session.owner_window = Some(window_id);
+            }
+            app.detached_windows
+                .push(crate::state::DetachedTerminalWindow {
+                    window_id,
+                    active_session_id: active,
+                    width: 640.0,
+                    height: 420.0,
+                });
+            let palette = Palette::for_mode(ThemeMode::Dark);
+            let content =
+                super::view_detached_terminal_window(&app, palette, &app.detached_windows[0]);
+            let mut ui = Simulator::with_size(iced::Settings::default(), [640.0, 420.0], content);
+            let strip = bounds_of(&mut ui, super::TAB_STRIP);
+            let tab = bounds_of(&mut ui, super::tab_chip_id(ActiveTab::Session(active)));
+            assert!(tab.x >= strip.x - 0.1, "{tab:?} in {strip:?}");
+            assert!(tab.x + tab.width <= strip.x + strip.width + 0.1);
+            let add = bounds_of(&mut ui, super::ADD_TAB_BUTTON);
+            assert!(add.x >= strip.x + strip.width && add.x + add.width < 640.0);
         }
     }
 }

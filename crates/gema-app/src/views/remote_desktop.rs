@@ -3,10 +3,12 @@
 use std::fmt;
 
 use gema_core::domain::{HostsViewPref, RemoteDesktop, RemoteProtocol};
-use iced::widget::{button, column, container, mouse_area, row, space, text, Column};
+use iced::widget::{button, column, container, mouse_area, row, text, Column};
 use iced::{mouse, Alignment, Background, Border, Color, Element, Font, Length};
 
 use super::drawers::{card_title, error_banner};
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, RemoteDesktopDraft, RemoteDraftChange};
 use crate::theme::Palette;
@@ -14,36 +16,40 @@ use crate::views::{
     clipped_col, drawer_shell_ex, field_card_style, ghost_btn, modern_checkbox, modern_dropdown,
     modern_field, modern_scrollable, password_field_with_toggle, pill_btn, primary_action_btn,
     responsive_grid, screen_toolbar, search_input_box, section_heading, toggle_row,
-    toolbar_icon_btn, truncate_visual_width, DRAWER_WIDTH, FONT_BOLD, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    toolbar_icon_btn, DRAWER_WIDTH, FONT_BOLD, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_remote_desktop_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let desktops = app.visible_remote_desktops();
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 48.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 48.0).max(260.0);
     let view_icon = if is_list { icons::LIST } else { icons::GRID };
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            ghost_btn(
+        ends_row(
+            row![ghost_btn(
                 Some(icons::PLUS),
                 "New remote desktop",
                 palette,
                 Message::OpenNewRemoteDesktopDrawer,
-            ),
-            space::horizontal(),
-            search_input_box(
-                "Search",
-                &app.remote_search,
-                160.0,
-                palette,
-                Message::RemoteDesktopSearchChanged,
-            ),
-            toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+            ),]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                search_input_box(
+                    "Search",
+                    &app.remote_search,
+                    160.0,
+                    palette,
+                    Message::RemoteDesktopSearchChanged,
+                ),
+                toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            10.0,
+        ),
     );
 
     let mut content = Column::new()
@@ -197,31 +203,20 @@ fn view_remote_card<'a>(
         ..button::Style::default()
     });
 
-    let (height, label_units, sub_units) = if is_list {
-        (52.0, 90, 120)
-    } else {
-        (66.0, 34, 38)
-    };
+    let height = if is_list { 52.0 } else { 66.0 };
     let card = container(
         row![
             badge,
             clipped_col(
                 column![
-                    text(truncate_visual_width(&desktop.label, label_units))
+                    fit_text(&desktop.label)
                         .size(13.5)
                         .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::None),
-                    text(truncate_visual_width(
-                        &connection_summary(app, desktop),
-                        sub_units
-                    ))
-                    .size(11.5)
-                    .font(Font::MONOSPACE)
-                    .color(palette.fg_muted)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::None),
+                        .color(palette.fg),
+                    fit_text(connection_summary(app, desktop))
+                        .size(11.5)
+                        .font(Font::MONOSPACE)
+                        .color(palette.fg_muted),
                 ]
                 .spacing(2)
                 .width(Length::Fill),

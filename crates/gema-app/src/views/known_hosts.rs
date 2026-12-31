@@ -1,15 +1,17 @@
 //! Known Hosts screen matching Lintas Terminal (`KnownHostsScreen.tsx`).
 
 use gema_core::domain::HostsViewPref;
-use iced::widget::{button, column, container, row, space, text, Column};
+use iced::widget::{button, column, container, row, text, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{GemaApp, Message};
 use crate::theme::Palette;
 use crate::views::{
     clipped_col, ghost_btn, modern_scrollable, responsive_grid, screen_toolbar, search_input_box,
-    section_heading, toolbar_icon_btn, truncate_visual_width, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    section_heading, toolbar_icon_btn, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -48,24 +50,26 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            import_btn,
-            space::horizontal(),
-            search_input_box(
-                "Filter known hosts",
-                &app.search_query,
-                220.0,
-                palette,
-                Message::SearchChanged,
-            ),
-            toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        ends_row(
+            row![import_btn,].spacing(8).align_y(Alignment::Center),
+            row![
+                search_input_box(
+                    "Filter known hosts",
+                    &app.search_query,
+                    220.0,
+                    palette,
+                    Message::SearchChanged,
+                ),
+                toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            8.0,
+        ),
     );
 
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 42.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 42.0).max(260.0);
 
     let mut content = Column::new()
         .spacing(12)
@@ -87,13 +91,6 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
                 } else {
                     format!("{}:{}", kh.host, kh.port)
                 };
-                let title_units = if is_list { 90 } else { 36 };
-                let sub_units = if is_list { 120 } else { 36 };
-                let host_text = truncate_visual_width(&host_label, title_units);
-                let sub_text = truncate_visual_width(
-                    &format!("{} · {}", kh.key_type, kh.fingerprint),
-                    sub_units,
-                );
 
                 let icon_badge = container(icons::icon(icons::FINGERPRINT, 18.0, Color::WHITE))
                     .width(Length::Fixed(38.0))
@@ -141,17 +138,13 @@ pub fn view_known_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Elemen
                         icon_badge,
                         clipped_col(
                             column![
-                                text(host_text)
+                                fit_text(host_label)
                                     .size(13.5)
                                     .font(FONT_SEMIBOLD)
-                                    .color(palette.fg)
-                                    .width(Length::Fill)
-                                    .wrapping(text::Wrapping::None),
-                                text(sub_text)
+                                    .color(palette.fg),
+                                fit_text(format!("{} · {}", kh.key_type, kh.fingerprint))
                                     .size(11.5)
-                                    .color(palette.fg_muted)
-                                    .width(Length::Fill)
-                                    .wrapping(text::Wrapping::None),
+                                    .color(palette.fg_muted),
                             ]
                             .spacing(2)
                             .width(Length::Fill),

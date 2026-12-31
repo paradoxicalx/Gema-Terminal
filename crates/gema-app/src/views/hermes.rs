@@ -6,13 +6,15 @@ use gema_ai::hermes::{hermes_install, HermesLaunchMode, HermesSession};
 use iced::widget::{button, column, container, row, space, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{GemaApp, HermesTab, Message};
 use crate::theme::Palette;
 use crate::views::{
     card_style, centered_icon, clipped_col, h_divider, modern_scrollable, pill_btn,
     responsive_grid, screen_toolbar, search_input_box, segmented_control, toolbar_icon_btn,
-    transparent_btn, truncate_visual_width, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    transparent_btn, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -168,20 +170,21 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            icons::icon(icons::BOT, 19.0, palette.accent),
-            text("Hermes Agent")
-                .size(15.5)
-                .font(FONT_BOLD)
-                .color(palette.fg),
-            status_pill,
-            space::horizontal().width(Length::Fixed(8.0)),
-            tabs,
-            space::horizontal(),
-            right_actions,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        ends_row(
+            row![
+                icons::icon(icons::BOT, 19.0, palette.accent),
+                text("Hermes Agent")
+                    .size(15.5)
+                    .font(FONT_BOLD)
+                    .color(palette.fg),
+                status_pill,
+                tabs,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![right_actions,].spacing(8).align_y(Alignment::Center),
+            8.0,
+        ),
     );
 
     let body: Element<'a, Message> = if !installed && !app.hermes.loading {
@@ -195,8 +198,12 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                     .color(palette.fg),
                 text("Install Hermes Agent to launch its interactive TUI/CLI, browse conversation lineage, and inspect installed skills.")
                     .size(13.0)
+                    .align_x(Alignment::Center)
                     .color(palette.fg_muted),
-                text(install.hint).size(13.0).color(palette.fg_muted),
+                text(install.hint)
+                    .size(13.0)
+                    .align_x(Alignment::Center)
+                    .color(palette.fg_muted),
                 container(
                     text(install.command)
                         .size(12.5)
@@ -224,16 +231,16 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                 ),
             ]
             .spacing(12)
+            .width(Length::Fill)
             .align_x(Alignment::Center),
         )
         .padding([48, 24])
         .width(Length::Fill)
         .style(card_style(palette));
 
-        container(empty_card)
+        modern_scrollable(container(empty_card).padding([32, 20]), palette)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([32, 20])
             .into()
     } else if !installed && app.hermes.loading {
         container(
@@ -261,7 +268,7 @@ pub fn view_hermes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
 }
 
 fn view_overview_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 40.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 40.0).max(260.0);
 
     let action_card = |icon_bytes: &'static [u8],
                        accent: Color,
@@ -606,7 +613,7 @@ fn view_sessions_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
 }
 
 fn view_skills_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 40.0).max(240.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 40.0).max(240.0);
     let violet = Color::from_rgb8(0x8b, 0x5c, 0xf6);
 
     let grid_el: Element<'a, Message> = if app.hermes.skills.is_empty() {
@@ -623,12 +630,10 @@ fn view_skills_tab<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Messag
                 container(
                     row![
                         icons::icon(icons::SPARKLES, 16.0, violet),
-                        text(truncate_visual_width(skill, 30))
+                        fit_text(skill)
                             .size(13.0)
                             .font(Font::MONOSPACE)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg),
                     ]
                     .spacing(9)
                     .align_y(Alignment::Center)

@@ -6,14 +6,14 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
+use crate::fit_text::fit_text;
 use crate::icons;
 use crate::state::{ContextMenuItem, GemaApp, Message, SnippetRunModalState};
 use crate::theme::Palette;
 use crate::views::{
     clipped_col, dialog_shell, dropdown_menu_style, dropdown_style, ghost_btn, modern_field,
     modern_scrollable, responsive_grid, screen_toolbar, search_input_box, section_heading,
-    toolbar_icon_btn, truncate_ellipsis, truncate_visual_width, FONT_MEDIUM, FONT_SEMIBOLD,
-    SIDEBAR_WIDTH,
+    toolbar_icon_btn, truncate_ellipsis, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub fn view_snippets_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
     let all_tags = app.snippet_tags();
     let filtered = app.visible_snippets();
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 42.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 42.0).max(260.0);
 
     let view_icon = match app.settings.hosts_view {
         HostsViewPref::Grid => icons::GRID,
@@ -160,28 +160,21 @@ fn view_snippet_card<'a>(
         });
 
     let first_line = snippet.text.lines().next().unwrap_or("").trim();
-    let label_units = if is_list { 90 } else { 34 };
-    let preview_units = if is_list { 110 } else { 32 };
-    let preview = truncate_visual_width(first_line, preview_units);
 
     let mut meta_col = Column::new()
         .spacing(2)
         .width(Length::Fill)
         .push(
-            text(truncate_visual_width(&snippet.label, label_units))
+            fit_text(&snippet.label)
                 .size(13.5)
                 .font(FONT_SEMIBOLD)
-                .color(palette.fg)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::None),
+                .color(palette.fg),
         )
         .push(
-            text(preview)
+            fit_text(first_line)
                 .size(11.5)
                 .font(Font::MONOSPACE)
-                .color(palette.fg_muted)
-                .width(Length::Fill)
-                .wrapping(text::Wrapping::None),
+                .color(palette.fg_muted),
         );
 
     if !snippet.tags.is_empty() {

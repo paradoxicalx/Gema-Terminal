@@ -173,6 +173,19 @@ pub struct TerminalCanvasState {
     /// Where the thumb of the scrollbar is held, from its top.
     scrollbar_grab: Option<f32>,
     scrollbar_hovered: bool,
+    /// The part of a line that the wheel has turned, but that was not shown yet.
+    wheel_rest: f32,
+}
+
+/// Whole lines to scroll now. A slow touchpad needs several events for one line.
+fn wheel_lines(rest: &mut f32, turned: f32) -> i32 {
+    if turned * *rest < 0.0 {
+        *rest = 0.0;
+    }
+    *rest += turned;
+    let lines = rest.trunc();
+    *rest -= lines;
+    lines as i32
 }
 
 /// Canvas program rendering a [`TerminalSnapshot`] and capturing mouse/keyboard interactions.
@@ -363,10 +376,11 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                 }
                 mouse::Event::WheelScrolled { delta } => {
                     cursor.position_in(bounds)?;
-                    let lines = match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => (*y * 3.0).round() as i32,
-                        mouse::ScrollDelta::Pixels { y, .. } => (*y / cell_height).round() as i32,
+                    let turned = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => *y * 3.0,
+                        mouse::ScrollDelta::Pixels { y, .. } => *y / cell_height,
                     };
+                    let lines = wheel_lines(&mut state.wheel_rest, turned);
                     if lines == 0 {
                         return None;
                     }
@@ -825,6 +839,17 @@ mod tests {
             snapshot: &snapshot,
             cache: &Cache::new(),
         });
+    }
+
+    #[test]
+    fn slow_touchpad_scrolling_adds_up_to_lines() {
+        let mut rest = 0.0;
+        let moved: Vec<i32> = (0..8).map(|_| wheel_lines(&mut rest, 0.25)).collect();
+        assert_eq!(moved, [0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(wheel_lines(&mut rest, 0.75), 0);
+        // Turning back does not first have to undo the rest.
+        assert_eq!(wheel_lines(&mut rest, -1.0), -1);
+        assert_eq!(wheel_lines(&mut rest, 3.0), 3);
     }
 
     #[test]

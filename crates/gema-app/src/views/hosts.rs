@@ -8,6 +8,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::os_badge;
 use crate::state::{
@@ -17,8 +19,8 @@ use crate::state::{
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
     clipped_col, dialog_shell, ghost_btn, h_divider, modern_field, modern_input, modern_scrollable,
-    responsive_grid, section_heading, toolbar_icon_btn, truncate_visual_width, v_divider_fixed,
-    view_vault_switcher_chip, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
+    responsive_grid, section_heading, toolbar_icon_btn, v_divider_fixed, view_vault_switcher_chip,
+    with_tip, FONT_BOLD, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
@@ -184,18 +186,17 @@ pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
     });
 
     let vault_chip = view_vault_switcher_chip(app, palette);
-    let term_btn = ghost_btn(
-        Some(icons::TERMINAL_PROMPT),
-        "Terminal",
-        palette,
-        Message::OpenNewLocalTab,
-    );
-    let serial_btn = ghost_btn(
-        Some(icons::SERIAL),
-        "Serial",
-        palette,
-        Message::OpenSerialDrawer,
-    );
+    // One line of buttons keeps the menus next to the button that opened them.
+    let compact = app.content_width() < 860.0;
+    let plain = |icon, label: &'static str, message| {
+        if compact {
+            with_tip(toolbar_icon_btn(icon, false, palette, message), label)
+        } else {
+            ghost_btn(Some(icon), label, palette, message)
+        }
+    };
+    let term_btn = plain(icons::TERMINAL_PROMPT, "Terminal", Message::OpenNewLocalTab);
+    let serial_btn = plain(icons::SERIAL, "Serial", Message::OpenSerialDrawer);
 
     // Lintas shows the ACTIVE view mode icon (Grid => GRID, List => LIST).
     let view_icon = match app.settings.hosts_view {
@@ -220,17 +221,14 @@ pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let toolbar = container(
-        row![
-            row![vault_chip, split_btn, term_btn, serial_btn]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            space::horizontal(),
-            right_tools,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
+    let toolbar = container(ends_row(
+        row![vault_chip, split_btn, term_btn, serial_btn]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        right_tools,
+        8.0,
+    ))
     .padding([10, 0])
     .width(Length::Fill);
 
@@ -256,7 +254,7 @@ pub fn view_hosts_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
     let hosts = app.visible_hosts();
     let favorites: Vec<&Host> = hosts.iter().copied().filter(|h| h.favorite).collect();
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 42.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 42.0).max(260.0);
 
     let mut sections = Column::new().spacing(0).width(Length::Fill);
 
@@ -756,23 +754,15 @@ fn view_group_card<'a>(
     let hovered = app.hovered_group_id.as_deref() == Some(group.id.as_str());
     let min_h = if is_list { 50.0 } else { 64.0 };
 
-    let title_units = if is_list { 90 } else { 36 };
-    let sub_units = if is_list { 100 } else { 38 };
     let mut card_row = row![
         badge,
         clipped_col(
             column![
-                text(truncate_visual_width(&group.name, title_units))
+                fit_text(&group.name)
                     .size(13.5)
                     .font(FONT_SEMIBOLD)
-                    .color(palette.fg)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::None),
-                text(truncate_visual_width(&sub, sub_units))
-                    .size(12.0)
-                    .color(palette.fg_muted)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::None),
+                    .color(palette.fg),
+                fit_text(&sub).size(12.0).color(palette.fg_muted),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -897,9 +887,7 @@ fn view_host_card<'a>(
     if !host.tags.is_empty() {
         parts.push(host.tags.join(", "));
     }
-    let title_units = if is_list { 90 } else { 36 };
-    let sub_units = if is_list { 100 } else { 38 };
-    let subtitle = truncate_visual_width(&parts.join(", "), sub_units);
+    let subtitle = parts.join(", ");
 
     let selected = app.selected_host_id.as_deref() == Some(host.id.as_str());
     let hovered = app.hovered_host_id.as_deref() == Some(host.id.as_str());
@@ -929,17 +917,11 @@ fn view_host_card<'a>(
             badge,
             clipped_col(
                 column![
-                    text(truncate_visual_width(&host.label, title_units))
+                    fit_text(&host.label)
                         .size(13.5)
                         .font(FONT_SEMIBOLD)
-                        .color(palette.fg)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::None),
-                    text(subtitle)
-                        .size(12.0)
-                        .color(palette.fg_muted)
-                        .width(Length::Fill)
-                        .wrapping(text::Wrapping::None),
+                        .color(palette.fg),
+                    fit_text(subtitle).size(12.0).color(palette.fg_muted),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -1271,7 +1253,7 @@ fn confirm_preview_card<'a>(
                 }),
             column![
                 text(title).size(14.0).font(FONT_SEMIBOLD).color(palette.fg),
-                text(subtitle).size(12.5).color(palette.fg_muted),
+                fit_text(subtitle).size(12.5).color(palette.fg_muted),
             ]
             .spacing(2),
         ]
@@ -1424,9 +1406,8 @@ pub fn view_import_modal<'a>(
                         .align_x(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .height(Length::Fixed(92.0))
                     .center_x(Length::Fill)
-                    .center_y(Length::Fill),
+                    .center_y(Length::Fixed(92.0)),
                 )
                 .width(Length::Fill)
                 .padding(0)

@@ -8,6 +8,8 @@ use gema_storage::CloudProvider;
 use iced::widget::{button, column, container, rich_text, row, space, span, text, Column, Row};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::input::{shortcut_hint, LISTED_SHORTCUTS};
 use crate::paths::resolve_data_dir;
@@ -177,7 +179,7 @@ pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
         );
     }
 
-    let sidebar = container(nav)
+    let sidebar = container(modern_scrollable(nav, palette).height(Length::Fill))
         .width(Length::Fixed(SETTINGS_NAV_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
@@ -469,19 +471,18 @@ fn view_terminal_palette_card<'a>(
     let resolved_global =
         resolve_terminal_theme(Some(&app.settings.terminal_theme), app.theme_mode);
     let mut palette_grid = Column::new().spacing(8).width(Length::Fill);
-    for chunk in TERMINAL_THEMES.chunks(3) {
+    let columns = if app.content_width() < 1000.0 { 2 } else { 3 };
+    for chunk in TERMINAL_THEMES.chunks(columns) {
         let mut r = Row::new().spacing(8).width(Length::Fill);
         for t in chunk {
             let active = !auto_selected && resolved_global.id == t.id;
             let card_btn = button(
                 column![
                     row![
-                        text(t.name)
+                        fit_text(t.name)
                             .size(12.5)
                             .font(FONT_SEMIBOLD)
-                            .color(t.foreground)
-                            .wrapping(text::Wrapping::None)
-                            .width(Length::Fill),
+                            .color(t.foreground),
                         container(
                             text(if t.is_dark { "DARK" } else { "LIGHT" })
                                 .size(9.5)
@@ -539,7 +540,7 @@ fn view_terminal_palette_card<'a>(
             });
             r = r.push(card_btn);
         }
-        for _ in chunk.len()..3 {
+        for _ in chunk.len()..columns {
             r = r.push(space::horizontal().width(Length::FillPortion(1)));
         }
         palette_grid = palette_grid.push(r);
@@ -1120,20 +1121,23 @@ fn view_keychain_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
             text("Directory suggested when browsing for private key files.")
                 .size(12.0)
                 .color(palette.fg_muted),
-            row![
-                ghost_btn(
-                    Some(icons::KEY),
-                    "Manage Keychain",
-                    palette,
-                    Message::SelectSection(VaultSection::Keychain),
-                ),
-                ghost_btn(
-                    Some(icons::FINGERPRINT),
-                    "Inspect Known Hosts",
-                    palette,
-                    Message::SelectSection(VaultSection::KnownHosts),
-                ),
-                space::horizontal(),
+            ends_row(
+                row![
+                    ghost_btn(
+                        Some(icons::KEY),
+                        "Manage Keychain",
+                        palette,
+                        Message::SelectSection(VaultSection::Keychain),
+                    ),
+                    ghost_btn(
+                        Some(icons::FINGERPRINT),
+                        "Inspect Known Hosts",
+                        palette,
+                        Message::SelectSection(VaultSection::KnownHosts),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 pill_btn(
                     None,
                     "Save keychain settings",
@@ -1143,9 +1147,8 @@ fn view_keychain_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
                     Color::TRANSPARENT,
                     Message::CommitTerminalSettings,
                 ),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+                10.0,
+            ),
         ]
         .spacing(14),
     )

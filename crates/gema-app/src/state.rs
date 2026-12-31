@@ -3781,6 +3781,9 @@ fn one_bar_window(size: Size, min_size: Size) -> window::Settings {
     }
 }
 
+/// The text field that a tab shows while it gets a new name.
+pub const RENAME_TAB_INPUT_ID: &str = "rename-tab-input";
+
 fn unfocus_all_inputs() -> Task<Message> {
     operation::focus(WidgetId::new("__gema_terminal_focus_sink__"))
 }
@@ -3966,6 +3969,9 @@ impl GemaApp {
             && self.autopilot_dialog.is_none()
             && self.active_snippet_run.is_none()
             && self.split_menu.is_none()
+            && self.context_menu.is_none()
+            && self.renaming_tab.is_none()
+            && self.share_modal.is_none()
     }
 
     /// Whether typing may go to a remote desktop. Anything that can hold a text
@@ -3974,9 +3980,6 @@ impl GemaApp {
     pub fn remote_receives_keyboard(&self) -> bool {
         self.terminal_receives_keyboard(true, false)
             && self.drawer.is_none()
-            && self.context_menu.is_none()
-            && self.renaming_tab.is_none()
-            && self.share_modal.is_none()
             && self.import_modal.is_none()
             && self.remove_confirm_modal.is_none()
             && self.new_team_vault_modal.is_none()
@@ -3996,6 +3999,26 @@ impl GemaApp {
                 .remote_tabs
                 .iter()
                 .any(|t| t.id == tab_id && matches!(t.status, RemoteStatus::Connected))
+    }
+
+    /// The width of the AI panel. It leaves room for what is beside it, also when
+    /// the window has become smaller since the panel was resized.
+    pub fn ai_panel_shown_width(&self) -> f32 {
+        let beside = match self.active_tab {
+            ActiveTab::Vaults | ActiveTab::Settings => crate::views::SIDEBAR_WIDTH + 280.0,
+            _ => 320.0,
+        };
+        self.ai_panel_width
+            .min((self.window_width - beside).max(300.0))
+    }
+
+    /// The width of the window without the AI panel.
+    pub fn content_width(&self) -> f32 {
+        if self.ai_panel.open {
+            self.window_width - self.ai_panel_shown_width()
+        } else {
+            self.window_width
+        }
     }
 
     /// Whether something is open that has to be answered or closed first.
@@ -4677,6 +4700,7 @@ impl GemaApp {
             }
 
             Message::ActivateTab(tab) => {
+                self.finish_renaming_tab();
                 self.active_tab = tab;
                 self.hovered_host_id = None;
                 self.hovered_group_id = None;
@@ -5098,6 +5122,7 @@ impl GemaApp {
                     return Task::none();
                 }
                 if let Some(win_id) = win_opt {
+                    self.finish_renaming_tab();
                     if let Some(dw) = self
                         .detached_windows
                         .iter_mut()
@@ -5122,7 +5147,10 @@ impl GemaApp {
                         .custom_title
                         .clone()
                         .unwrap_or_else(|| tab.title.clone());
+                    self.finish_renaming_tab();
                     self.renaming_tab = Some((tab_id, seed));
+                    let input = || WidgetId::new(RENAME_TAB_INPUT_ID);
+                    return operation::focus(input()).chain(operation::select_all(input()));
                 }
             }
             Message::RenameSessionTabChanged(val) => {
@@ -5131,9 +5159,7 @@ impl GemaApp {
                 }
             }
             Message::CommitRenameSessionTab => {
-                if let Some((tab_id, draft)) = self.renaming_tab.take() {
-                    self.rename_session_tab(tab_id, &draft);
-                }
+                self.finish_renaming_tab();
             }
             Message::CancelRenameSessionTab => {
                 self.renaming_tab = None;
@@ -7846,6 +7872,7 @@ impl GemaApp {
 
     fn close_session_tab(&mut self, tab_id: u64) -> Task<Message> {
         let mut close_win_task = Task::none();
+        let next = self.session_neighbour(tab_id);
         if let Some(pos) = self.sessions.iter().position(|t| t.id == tab_id) {
             let mut tab = self.sessions.remove(pos);
             let owner_window = tab.owner_window;
@@ -7882,49 +7909,61 @@ impl GemaApp {
                 self.renaming_tab = None;
             }
             if let Some(win_id) = owner_window {
-                close_win_task = self.reconcile_detached_window_after_removal(win_id, Some(tab_id));
-            } else if self.active_tab == ActiveTab::Session(tab_id) {
-                self.active_tab = self
-                    .sessions
-                    .iter()
-                    .rev()
-                    .find(|t| t.owner_window.is_none())
-                    .map(|t| ActiveTab::Session(t.id))
-                    .unwrap_or(ActiveTab::Vaults);
+                close_win_task = self.reconcile_detached_window_after_removal(win_id, tab_id, next);
+            } else {
+                close_win_task = self.leave_tab(ActiveTab::Session(tab_id), next);
             }
             self.sync_ai_chat_context();
         }
         close_win_task
     }
 
+    /// The tab to show once `tab` is gone: the one on its right, or else on its left.
+    fn neighbour_tab(&self, tab: ActiveTab, owner_win: Option<window::Id>) -> Option<ActiveTab> {
+        let tabs = self.window_closable_tabs(owner_win);
+        let pos = tabs.iter().position(|t| *t == tab)?;
+        tabs.get(pos + 1)
+            .or_else(|| tabs.get(pos.checked_sub(1)?))
+            .copied()
+    }
+
+    fn session_neighbour(&self, tab_id: u64) -> Option<ActiveTab> {
+        let owner = self.sessions.iter().find(|t| t.id == tab_id)?.owner_window;
+        self.neighbour_tab(ActiveTab::Session(tab_id), owner)
+    }
+
+    /// Goes on to `next` when the main window showed `gone`.
+    fn leave_tab(&mut self, gone: ActiveTab, next: Option<ActiveTab>) -> Task<Message> {
+        if self.active_tab != gone {
+            return Task::none();
+        }
+        self.update(Message::ActivateTab(next.unwrap_or(ActiveTab::Vaults)))
+    }
+
     fn reconcile_detached_window_after_removal(
         &mut self,
         win_id: window::Id,
-        removed_tab_id: Option<u64>,
+        removed_tab_id: u64,
+        next: Option<ActiveTab>,
     ) -> Task<Message> {
-        let next_tab_id = self
-            .sessions
-            .iter()
-            .rev()
-            .find(|t| t.owner_window == Some(win_id))
-            .map(|t| t.id);
-        match next_tab_id {
-            Some(next_id) => {
-                if let Some(dw) = self
-                    .detached_windows
-                    .iter_mut()
-                    .find(|w| w.window_id == win_id)
-                {
-                    if removed_tab_id.is_none() || Some(dw.active_session_id) == removed_tab_id {
-                        dw.active_session_id = next_id;
-                    }
-                }
-                Task::none()
-            }
-            None => {
-                self.detached_windows.retain(|w| w.window_id != win_id);
-                window::close(win_id)
-            }
+        let Some(ActiveTab::Session(next_id)) = next else {
+            self.detached_windows.retain(|w| w.window_id != win_id);
+            return window::close(win_id);
+        };
+        if let Some(dw) = self
+            .detached_windows
+            .iter_mut()
+            .find(|w| w.window_id == win_id && w.active_session_id == removed_tab_id)
+        {
+            dw.active_session_id = next_id;
+        }
+        Task::none()
+    }
+
+    /// Keeps the name typed so far, also when the user just goes on elsewhere.
+    fn finish_renaming_tab(&mut self) {
+        if let Some((tab_id, draft)) = self.renaming_tab.take() {
+            self.rename_session_tab(tab_id, &draft);
         }
     }
 
@@ -7951,6 +7990,7 @@ impl GemaApp {
             return;
         };
         let prev_len = self.sessions.len();
+        let shown_in_main = self.active_tab;
         match target {
             SessionTarget::SavedHost(host_id) => self.open_host_tab(&host_id),
             SessionTarget::QuickSsh {
@@ -7987,13 +8027,7 @@ impl GemaApp {
                     }
                 }
             }
-            self.active_tab = self
-                .sessions
-                .iter()
-                .rev()
-                .find(|t| t.owner_window.is_none())
-                .map(|t| ActiveTab::Session(t.id))
-                .unwrap_or(ActiveTab::Vaults);
+            self.active_tab = shown_in_main;
         }
     }
 
@@ -8195,6 +8229,7 @@ impl GemaApp {
         if !self.sessions.iter().any(|t| t.id == target_tab_id) {
             return Task::none();
         }
+        let next = self.session_neighbour(source_tab_id);
         let source_tab = self.sessions.remove(src_idx);
         let src_owner = source_tab.owner_window;
         let source_panes: Vec<PaneSession> = source_tab.panes.panes.into_values().collect();
@@ -8246,9 +8281,9 @@ impl GemaApp {
             self.active_tab = ActiveTab::Session(target_tab_id);
         }
         let close_task = if let Some(src_win) = src_owner {
-            self.reconcile_detached_window_after_removal(src_win, Some(source_tab_id))
+            self.reconcile_detached_window_after_removal(src_win, source_tab_id, next)
         } else {
-            Task::none()
+            self.leave_tab(ActiveTab::Session(source_tab_id), next)
         };
         self.sync_ai_chat_context();
         close_task
@@ -8307,6 +8342,7 @@ impl GemaApp {
         if !self.sessions.iter().any(|t| t.id == tab_id) {
             return Task::none();
         }
+        let next = self.session_neighbour(tab_id);
         let (window_id, open_task) =
             open_one_bar_window(Size::new(1120.0, 720.0), Size::new(640.0, 420.0));
         let origin_win = {
@@ -8326,18 +8362,9 @@ impl GemaApp {
             height: 720.0,
         });
         let close_origin_task = if let Some(src_win) = origin_win {
-            self.reconcile_detached_window_after_removal(src_win, Some(tab_id))
+            self.reconcile_detached_window_after_removal(src_win, tab_id, next)
         } else {
-            if self.active_tab == ActiveTab::Session(tab_id) {
-                self.active_tab = self
-                    .sessions
-                    .iter()
-                    .rev()
-                    .find(|t| t.owner_window.is_none())
-                    .map(|t| ActiveTab::Session(t.id))
-                    .unwrap_or(ActiveTab::Vaults);
-            }
-            Task::none()
+            self.leave_tab(ActiveTab::Session(tab_id), next)
         };
         self.sync_ai_chat_context();
         Task::batch([open_task.discard(), close_origin_task])
@@ -8348,6 +8375,7 @@ impl GemaApp {
         tab_id: u64,
         target_window: Option<window::Id>,
     ) -> Task<Message> {
+        let next = self.session_neighbour(tab_id);
         let Some(origin_win) = self.sessions.iter_mut().find(|t| t.id == tab_id).map(|t| {
             let prev = t.owner_window;
             t.owner_window = target_window;
@@ -8359,18 +8387,9 @@ impl GemaApp {
             return Task::none();
         }
         let close_origin_task = if let Some(src_win) = origin_win {
-            self.reconcile_detached_window_after_removal(src_win, Some(tab_id))
+            self.reconcile_detached_window_after_removal(src_win, tab_id, next)
         } else {
-            if self.active_tab == ActiveTab::Session(tab_id) {
-                self.active_tab = self
-                    .sessions
-                    .iter()
-                    .rev()
-                    .find(|t| t.owner_window.is_none())
-                    .map(|t| ActiveTab::Session(t.id))
-                    .unwrap_or(ActiveTab::Vaults);
-            }
-            Task::none()
+            self.leave_tab(ActiveTab::Session(tab_id), next)
         };
         let focus_target = if let Some(dst_win) = target_window {
             if let Some(dw) = self
@@ -8620,6 +8639,9 @@ impl GemaApp {
                 }
             }
             Message::Terminal(tab_id, term_msg) => {
+                if matches!(term_msg, TerminalMessage::StartSelection(..)) {
+                    self.finish_renaming_tab();
+                }
                 return self.handle_terminal_canvas_msg(tab_id, term_msg);
             }
             Message::ClipboardRead(tab_id, pane, maybe_text) => {
@@ -12102,14 +12124,9 @@ impl GemaApp {
                 self.open_remote_desktop(&remote_id);
             }
             Message::CloseRemoteTab(tab_id) => {
+                let next = self.neighbour_tab(ActiveTab::Remote(tab_id), None);
                 self.remote_tabs.retain(|t| t.id != tab_id);
-                if self.active_tab == ActiveTab::Remote(tab_id) {
-                    self.active_tab = self
-                        .remote_tabs
-                        .last()
-                        .map(|t| ActiveTab::Remote(t.id))
-                        .unwrap_or(ActiveTab::Vaults);
-                }
+                return self.leave_tab(ActiveTab::Remote(tab_id), next);
             }
             Message::ReconnectRemote(tab_id) => self.reconnect_remote(tab_id),
             Message::RemoteInput(tab_id, mut inputs) => {
@@ -12275,14 +12292,9 @@ impl GemaApp {
                 }
             }
             Message::CloseLogTab(tab_id) => {
+                let next = self.neighbour_tab(ActiveTab::Log(tab_id), None);
                 self.open_log_tabs.retain(|t| t.id != tab_id);
-                if self.active_tab == ActiveTab::Log(tab_id) {
-                    self.active_tab = self
-                        .open_log_tabs
-                        .last()
-                        .map(|t| ActiveTab::Log(t.id))
-                        .unwrap_or(ActiveTab::Vaults);
-                }
+                return self.leave_tab(ActiveTab::Log(tab_id), next);
             }
             Message::LogsRefresh => {
                 if let Ok(profiles) = self.store.list_browser_profiles() {
@@ -12664,6 +12676,18 @@ impl GemaApp {
         {
             self.autopilot_dialog = None;
             return Task::none();
+        }
+        if !self.command_palette.open && key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+            if self.active_prompt.is_some() {
+                self.cancel_active_prompt();
+                return Task::none();
+            }
+            if self.share_modal.is_some() {
+                return self.update(Message::CloseShareModal);
+            }
+            if self.active_snippet_run.take().is_some() || self.sftp.modal.take().is_some() {
+                return Task::none();
+            }
         }
         if !self.command_palette.open
             && (self.vault_switcher_open
@@ -14364,21 +14388,17 @@ impl GemaApp {
                 self.sync_ai_chat_context();
             }
             Message::BrowserCloseTab(id) => {
+                let next = self.neighbour_tab(ActiveTab::Browser(id), None);
                 if let Some(pos) = self.browser.tabs.iter().position(|t| t.id == id) {
                     let mut removed = self.browser.tabs.remove(pos);
                     if let Some(tx) = removed.cmd_tx.take() {
                         let _ = tx.send(BrowserCommand::Close);
                     }
                     if self.active_tab == ActiveTab::Browser(id) {
-                        if !self.browser.tabs.is_empty() {
-                            let next_idx = pos.min(self.browser.tabs.len() - 1);
-                            self.active_tab = ActiveTab::Browser(self.browser.tabs[next_idx].id);
-                        } else {
-                            self.active_tab = ActiveTab::Vaults;
+                        if next.is_none() {
                             self.active_section = VaultSection::Browser;
                         }
-                        self.sync_ai_chat_context();
-                        return Task::none();
+                        return self.leave_tab(ActiveTab::Browser(id), next);
                     }
                 }
             }
@@ -21948,6 +21968,146 @@ mod tests {
         (app, win)
     }
 
+    #[tokio::test]
+    async fn closing_the_active_tab_shows_its_neighbour() {
+        let (mut app, _) = app_with_tabs();
+        push_session(&mut app, 4, None);
+        // The bar shows 1, 2, 4 and the log 3.
+        let _ = app.update(Message::CloseSessionTab(1));
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(4)));
+        let _ = app.update(Message::CloseSessionTab(4));
+        assert_eq!(app.active_tab, ActiveTab::Log(3));
+        let _ = app.update(Message::CloseLogTab(3));
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+        let _ = app.update(Message::CloseSessionTab(2));
+        assert_eq!(app.active_tab, ActiveTab::Vaults);
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_in_its_own_window_shows_its_neighbour() {
+        let (mut app, _) = app_with_tabs();
+        let other = window::Id::unique();
+        for id in [7, 8, 9] {
+            push_session(&mut app, id, Some(other));
+        }
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: other,
+            active_session_id: 7,
+            width: 1120.0,
+            height: 720.0,
+        });
+        let _ = app.update(Message::CloseSessionTab(7));
+        assert_eq!(app.detached_windows[0].active_session_id, 8);
+        let _ = app.update(Message::CloseSessionTab(8));
+        assert_eq!(app.detached_windows[0].active_session_id, 9);
+    }
+
+    #[tokio::test]
+    async fn closing_the_other_tabs_shows_the_one_that_is_kept() {
+        let (mut app, _) = app_with_tabs();
+        push_session(&mut app, 4, None);
+        let _ = app.close_other_tabs(ActiveTab::Session(2), None);
+        assert_eq!(app.active_tab, ActiveTab::Session(2));
+
+        let (mut app, _) = app_with_tabs();
+        push_session(&mut app, 4, None);
+        let _ = app.update(Message::ActivateTab(ActiveTab::Session(4)));
+        let _ = app.close_tabs_to_right(ActiveTab::Session(1), None);
+        assert_eq!(app.active_tab, ActiveTab::Session(1));
+    }
+
+    #[tokio::test]
+    async fn duplicating_a_tab_in_its_own_window_leaves_the_main_window_alone() {
+        let (mut app, _) = app_with_tabs();
+        let other = window::Id::unique();
+        push_session(&mut app, 7, Some(other));
+        app.detached_windows.push(DetachedTerminalWindow {
+            window_id: other,
+            active_session_id: 7,
+            width: 1120.0,
+            height: 720.0,
+        });
+        for tab in [ActiveTab::Session(1), ActiveTab::Settings] {
+            let _ = app.update(Message::ActivateTab(tab));
+            let _ = app.update(Message::DuplicateSessionTab(7));
+            assert_eq!(app.active_tab, tab);
+            let newest = app.sessions.last().unwrap();
+            assert_eq!(newest.owner_window, Some(other));
+            assert_eq!(app.detached_windows[0].active_session_id, newest.id);
+        }
+    }
+
+    #[test]
+    fn renaming_a_tab_keeps_the_keyboard_until_another_tab_is_shown() {
+        let (mut app, _) = app_with_tabs();
+        assert!(app.terminal_receives_keyboard(true, false));
+        let _ = app.update(Message::StartRenameSessionTab(1));
+        assert!(!app.terminal_receives_keyboard(true, false));
+        let _ = app.update(Message::RenameSessionTabChanged("build".into()));
+        let _ = app.update(Message::ActivateTabInWindow(None, 2));
+        assert!(app.renaming_tab.is_none());
+        assert_eq!(app.sessions[0].title, "build");
+        assert!(app.terminal_receives_keyboard(true, false));
+
+        // A click into the terminal ends it as well.
+        let _ = app.update(Message::StartRenameSessionTab(2));
+        let _ = app.update(Message::RenameSessionTabChanged("logs".into()));
+        let pane = app.sessions[1].focused_pane;
+        let _ = app.update(Message::Terminal(
+            2,
+            TerminalMessage::StartSelection(pane, 0, 0),
+        ));
+        assert!(app.renaming_tab.is_none());
+        assert_eq!(app.sessions[1].title, "logs");
+    }
+
+    #[test]
+    fn keys_stay_out_of_the_shell_while_a_menu_or_the_share_dialog_is_open() {
+        let (mut app, _) = app_with_tabs();
+        let _ = app.update(Message::OpenContextMenu(Vec::new()));
+        assert!(!app.terminal_receives_keyboard(true, false));
+        let _ = app.update(Message::CloseContextMenu);
+        assert!(app.terminal_receives_keyboard(true, false));
+    }
+
+    #[test]
+    fn escape_closes_dialogs_that_have_a_cancel_button() {
+        let (mut app, win) = app_with_tabs();
+        let escape = || {
+            Message::WindowKeyPressed(
+                win,
+                keyboard::Key::Named(keyboard::key::Named::Escape),
+                keyboard::Modifiers::empty(),
+            )
+        };
+        app.sftp.modal = Some(SftpModalState::NewFolder {
+            side: SftpPaneSide::Left,
+            name: String::new(),
+            error: None,
+        });
+        let _ = app.update(escape());
+        assert!(app.sftp.modal.is_none());
+
+        app.share_modal = Some(ShareModalState {
+            pane_id: 1,
+            tab_id: 1,
+            title: "tab 1".into(),
+            cols: 80,
+            rows: 24,
+            server_url: None,
+            mode: ShareAccessMode::ViewOnly,
+            ttl_minutes: 60,
+            passcode: String::new(),
+            creating: false,
+            error: None,
+        });
+        assert!(!app.terminal_receives_keyboard(true, false));
+        let _ = app.update(escape());
+        assert!(app.share_modal.is_none());
+        assert!(app.terminal_receives_keyboard(true, false));
+    }
+
     #[test]
     fn tab_shortcuts_follow_the_tab_bar_and_stay_out_of_the_shell() {
         let (mut app, win) = app_with_tabs();
@@ -23490,6 +23650,35 @@ mod tests {
             .find(|e| e.window_id == win_id)
             .expect("editor doc");
         assert!(!ed.dirty);
+    }
+
+    #[test]
+    fn a_wide_ai_panel_gives_way_in_a_small_window() {
+        let mut app = test_app();
+        app.ai_panel.open = true;
+        app.ai_panel_width = 700.0;
+        for width in [760.0, 1000.0, 1280.0, 1920.0] {
+            app.window_width = width;
+            let left = app.content_width() - crate::views::SIDEBAR_WIDTH;
+            assert!(left >= 240.0, "{left} px left at {width}");
+            let mut ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(width, 480.0),
+                crate::views::view_app(&app),
+            );
+            let close = ui
+                .find(iced::widget::Id::new(crate::views::ai_panel::AI_CLOSE_ID))
+                .expect("the close button")
+                .bounds();
+            assert!(close.width >= 28.0, "{close:?} at {width}");
+            assert!(close.x + close.width <= width, "{close:?} at {width}");
+        }
+        app.window_width = 1920.0;
+        assert_eq!(
+            app.ai_panel_shown_width(),
+            700.0,
+            "the chosen width is kept"
+        );
     }
 
     #[test]

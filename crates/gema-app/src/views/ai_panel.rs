@@ -20,6 +20,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels, Shadow, Vector,
 };
 
+use crate::fit_text::fit_text;
 use crate::icons;
 use crate::state::{
     ActiveTab, AiChatEntry, AiCommandProposal, AiPendingApprovalUi, AutopilotDialogState,
@@ -28,9 +29,10 @@ use crate::state::{
 use crate::theme::{Palette, ThemeMode};
 use crate::views::{
     centered_icon, dialog_shell, dropdown_menu_style, dropdown_style, h_divider, modern_scrollable,
-    pill_btn, transparent_btn, truncate_ellipsis, FONT_MEDIUM, FONT_SEMIBOLD,
+    pill_btn, transparent_btn, truncate_ellipsis, with_tip, FONT_MEDIUM, FONT_SEMIBOLD,
 };
 
+pub const AI_CLOSE_ID: &str = "__gema_ai_close__";
 pub const AI_TIMELINE_SCROLL_ID: &str = "__gema_ai_timeline_scroll__";
 pub const AI_COMPOSER_WIDGET_ID: &str = "__gema_ai_composer_input__";
 pub const AI_COMPOSER_LINE_HEIGHT: f32 = 18.0;
@@ -124,14 +126,17 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
         ..container::Style::default()
     });
 
-    let icon_action = |bytes: &'static [u8], msg: Message| -> Element<'a, Message> {
-        button(centered_icon(bytes, 14.0, palette.fg_muted))
+    // A narrow panel has no room for the model name beside its buttons.
+    let model_badge = (app.ai_panel_shown_width() >= 360.0).then_some(model_badge);
+
+    let icon_action = |bytes: &'static [u8], tip: &'static str, msg: Message| {
+        let action = button(centered_icon(bytes, 14.0, palette.fg_muted))
             .width(Length::Fixed(28.0))
             .height(Length::Fixed(28.0))
             .padding(0)
             .on_press(msg)
-            .style(transparent_btn(palette))
-            .into()
+            .style(transparent_btn(palette));
+        with_tip(action, tip)
     };
 
     let header = container(
@@ -143,9 +148,9 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                 .color(palette.fg),
             model_badge,
             space::horizontal(),
-            icon_action(icons::TRASH, Message::AiClearChat),
-            icon_action(icons::SETTINGS, Message::OpenAiSettings),
-            icon_action(icons::CLOSE, Message::ToggleAiPanel),
+            icon_action(icons::TRASH, "Clear chat", Message::AiClearChat),
+            icon_action(icons::SETTINGS, "AI settings", Message::OpenAiSettings),
+            container(icon_action(icons::CLOSE, "Close", Message::ToggleAiPanel)).id(AI_CLOSE_ID),
         ]
         .spacing(7)
         .align_y(Alignment::Center),
@@ -263,20 +268,14 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
                     },
                     ..container::Style::default()
                 }),
-            container(
-                text(
-                    active_session_title
-                        .as_deref()
-                        .map(|t| truncate_ellipsis(t, 22))
-                        .unwrap_or_else(|| "No active terminal".to_string()),
-                )
-                .size(11.5)
-                .font(FONT_MEDIUM)
-                .color(palette.fg_muted)
-                .wrapping(text::Wrapping::None),
+            fit_text(
+                active_session_title
+                    .clone()
+                    .unwrap_or_else(|| "No active terminal".to_string())
             )
-            .width(Length::Fill)
-            .clip(true),
+            .size(11.5)
+            .font(FONT_MEDIUM)
+            .color(palette.fg_muted),
             screen_ctx_btn,
             mode_picker_btn,
         ]
@@ -812,7 +811,7 @@ pub fn view_ai_panel<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mess
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .width(Length::Fixed(app.ai_panel_width))
+        .width(Length::Fixed(app.ai_panel_shown_width()))
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(panel_bar_bg)),

@@ -260,10 +260,12 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
                     }),
                 text("Select a note to edit or create a new one")
                     .size(14.5)
+                    .align_x(Alignment::Center)
                     .font(FONT_SEMIBOLD)
                     .color(palette.fg),
                 text("Keep runbooks, incident notes, and server Markdown snippets alongside your vault.")
                     .size(12.5)
+                    .align_x(Alignment::Center)
                     .color(palette.fg_muted),
                 container(ghost_btn(
                     Some(icons::PLUS),
@@ -280,6 +282,7 @@ pub fn view_notes_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, 
         .height(Length::Fill)
         .center_x(Length::Fill)
         .center_y(Length::Fill)
+        .padding(24)
         .style(move |_| container::Style {
             background: Some(Background::Color(palette.bg)),
             ..container::Style::default()

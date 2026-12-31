@@ -16,6 +16,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Rectangle};
 
+use crate::fit_text::fit_text;
+use crate::frames::ends_row;
 use crate::icons;
 use crate::state::{
     BrowserEngineMode, BrowserFrameData, BrowserInspectorTab, BrowserState, BrowserSurfaceMsg,
@@ -24,8 +26,7 @@ use crate::state::{
 use crate::theme::Palette;
 use crate::views::{
     clipped_col, modern_scrollable, responsive_grid, screen_toolbar, search_input_box,
-    section_heading, toolbar_icon_btn, truncate_visual_width, FONT_MEDIUM, FONT_SEMIBOLD,
-    SIDEBAR_WIDTH,
+    section_heading, toolbar_icon_btn, FONT_MEDIUM, FONT_SEMIBOLD, SIDEBAR_WIDTH,
 };
 
 const MOUSE_MOVE_INTERVAL_HOVER: Duration = Duration::from_millis(16);
@@ -956,7 +957,7 @@ pub fn view_browser_profiles_screen<'a>(
     palette: Palette,
 ) -> Element<'a, Message> {
     let is_list = app.settings.hosts_view == HostsViewPref::List;
-    let avail_w = (app.window_width - SIDEBAR_WIDTH - 48.0).max(260.0);
+    let avail_w = (app.content_width() - SIDEBAR_WIDTH - 48.0).max(260.0);
 
     let new_profile_btn = button(
         container(
@@ -1005,22 +1006,24 @@ pub fn view_browser_profiles_screen<'a>(
 
     let toolbar = screen_toolbar(
         palette,
-        row![
-            new_profile_btn,
-            incognito_btn,
-            space::horizontal(),
-            search_input_box(
-                "Filter browser profiles...",
-                &app.browser_profile_search,
-                220.0,
-                palette,
-                Message::BrowserProfileSearchChanged,
-            ),
-            toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
+        ends_row(
+            row![new_profile_btn, incognito_btn,]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            row![
+                search_input_box(
+                    "Filter browser profiles...",
+                    &app.browser_profile_search,
+                    220.0,
+                    palette,
+                    Message::BrowserProfileSearchChanged,
+                ),
+                toolbar_icon_btn(view_icon, false, palette, Message::ToggleHostsView),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            8.0,
+        ),
     );
 
     let q = app.browser_profile_search.trim().to_ascii_lowercase();
@@ -1057,6 +1060,7 @@ pub fn view_browser_profiles_screen<'a>(
                     .color(palette.fg),
                 text("Create separate browser profiles (e.g. Facebook Account A, Facebook Account B, Coolify Prod) so each keeps its own cookies, logins, and cache across app restarts.")
                     .size(12.5)
+                    .align_x(Alignment::Center)
                     .color(palette.fg_muted),
                 row![
                     chip_btn(
@@ -1243,8 +1247,6 @@ fn view_browser_profile_card<'a>(
     ];
 
     let height = if is_list { 54.0 } else { 68.0 };
-    let label_units = if is_list { 90 } else { 36 };
-    let sub_units = if is_list { 120 } else { 42 };
 
     let card_btn = button(
         container(
@@ -1252,18 +1254,14 @@ fn view_browser_profile_card<'a>(
                 badge,
                 clipped_col(
                     column![
-                        text(truncate_visual_width(&profile.label, label_units))
+                        fit_text(&profile.label)
                             .size(13.5)
                             .font(FONT_SEMIBOLD)
-                            .color(palette.fg)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
-                        text(truncate_visual_width(&subtitle, sub_units))
+                            .color(palette.fg),
+                        fit_text(&subtitle)
                             .size(11.5)
                             .font(Font::MONOSPACE)
-                            .color(palette.fg_muted)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::None),
+                            .color(palette.fg_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
