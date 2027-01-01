@@ -101,6 +101,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::ai_files::{describe_error, read_local, write_local};
+use crate::app_lock::{AppLock, LockMessage};
 use crate::code_editor::EditorContent;
 use crate::icons;
 use crate::input::{
@@ -2221,6 +2222,7 @@ pub enum PaletteAction {
     OpenSection(VaultSection),
     OpenSftp,
     OpenSettings,
+    Lock,
     ConnectHost(String),
     RunSnippet(String),
     ApplyTerminalTheme(String),
@@ -2987,6 +2989,7 @@ pub enum Message {
     NoOp,
     WindowFocused(window::Id, bool),
     LinkFailed(String),
+    Lock(LockMessage),
     CopyLink(String),
     WindowResized(f32),
     WindowResizedFor(window::Id, f32, f32),
@@ -3812,6 +3815,7 @@ pub struct GemaApp {
     pub active_snippet_run: Option<SnippetRunModalState>,
     pub snippet_batch: Option<SnippetBatch>,
     pub last_batch_id: u64,
+    pub lock: AppLock,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
     /// Gema ends once the last editor has closed.
@@ -3968,6 +3972,7 @@ impl GemaApp {
         let ai_draft = AiSettingsDraft::from_settings(&settings, has_ai_key);
         let theme_mode = ThemeMode::from_preference(settings.theme);
         let _ = store.prune_session_logs(settings.log_retention_days);
+        let starts_locked = settings.app_lock;
 
         let mut app = Self {
             store,
@@ -4072,6 +4077,7 @@ impl GemaApp {
             active_snippet_run: None,
             snippet_batch: None,
             last_batch_id: 0,
+            lock: AppLock::at_start(starts_locked),
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
             quits_after_editors: false,
@@ -4232,6 +4238,9 @@ impl GemaApp {
     }
 
     pub fn title_for_window(&self, win: window::Id) -> String {
+        if self.lock.locked {
+            return "Gema Terminal".to_string();
+        }
         if let Some(ed) = self.sftp_editors.iter().find(|e| e.window_id == win) {
             let dot = if ed.dirty { "● " } else { "" };
             return format!("{dot}{} — Gema Editor", ed.filename);
@@ -4246,6 +4255,10 @@ impl GemaApp {
     }
 
     pub fn view_window(&self, win: window::Id) -> iced::Element<'_, Message> {
+        if self.lock.locked {
+            let palette = crate::theme::Palette::for_mode(self.theme_mode);
+            return views::app_lock::view_locked(self, win, palette);
+        }
         if let Some(ed) = self.sftp_editors.iter().find(|e| e.window_id == win) {
             return views::sftp::view_sftp_editor_window(
                 ed,
@@ -4371,6 +4384,7 @@ impl GemaApp {
             window::close_events().map(Message::WindowClosed),
             window::close_requests().map(Message::WindowCloseRequested),
             crate::updates::subscription(self),
+            crate::app_lock::subscription(self),
             keys,
             ui_events,
         ];
@@ -4542,8 +4556,13 @@ impl GemaApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.lock_refuses(&message) {
+            return Task::none();
+        }
         let task = self.handle(message);
-        self.connect_waiting_panes();
+        if !self.lock.locked {
+            self.connect_waiting_panes();
+        }
         self.remember_open_tabs();
         task
     }
@@ -4551,12 +4570,18 @@ impl GemaApp {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => {}
-            Message::WindowFocused(win_id, true) => self.focused_window = Some(win_id),
+            Message::WindowFocused(win_id, true) => {
+                self.focused_window = Some(win_id);
+                if self.lock.locked {
+                    return crate::app_lock::focus_input();
+                }
+            }
             Message::WindowFocused(win_id, false) => {
                 if self.focused_window == Some(win_id) {
                     self.focused_window = None;
                 }
             }
+            Message::Lock(message) => return self.handle_lock(message),
             Message::LinkFailed(err) => self.set_toast(ToastTone::Danger, err),
             Message::CopyLink(url) => return iced::clipboard::write(url),
             Message::WindowResized(width) => {
@@ -12697,6 +12722,7 @@ impl GemaApp {
         self.context_menu = None;
         self.split_menu = None;
         match shortcut {
+            WindowShortcut::Lock => self.handle_lock(LockMessage::Now),
             WindowShortcut::NewLocalTerminal => {
                 self.open_local_tab_in_window(owner);
                 unfocus_all_inputs()
@@ -13452,6 +13478,12 @@ impl GemaApp {
             subtitle: "Appearance, terminal font, logging, and import/export".to_string(),
             action: PaletteAction::OpenSettings,
         });
+        entries.push(PaletteEntry {
+            category: "Navigation",
+            title: "Lock Gema".to_string(),
+            subtitle: "Ask for the password before anything is shown again".to_string(),
+            action: PaletteAction::Lock,
+        });
 
         for host in &self.hosts {
             let port = if host.telnet_enabled {
@@ -13548,6 +13580,7 @@ impl GemaApp {
             PaletteAction::OpenSection(section) => self.update(Message::SelectSection(section)),
             PaletteAction::OpenSftp => self.update(Message::ActivateTab(ActiveTab::Sftp)),
             PaletteAction::OpenSettings => self.update(Message::ActivateTab(ActiveTab::Settings)),
+            PaletteAction::Lock => self.update(Message::Lock(LockMessage::Now)),
             PaletteAction::ConnectHost(id) => self.update(Message::OpenHostTerminal(id)),
             PaletteAction::RunSnippet(id) => self.update(Message::RunSnippet(id)),
             PaletteAction::ApplyTerminalTheme(id) => {

@@ -822,3 +822,50 @@ fn browser_profiles_crud_and_persist_across_reopen() {
         .expect("delete profile");
     assert!(reopened.list_browser_profiles().unwrap().is_empty());
 }
+
+#[test]
+fn the_app_lock_opens_only_with_its_password_and_keeps_none() {
+    use gema_storage::{vault::LockCheck, SecretStore};
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let store = VaultStore::open_in_memory(secrets.clone()).expect("store");
+    assert_eq!(
+        store.check_app_lock("x").expect("check"),
+        LockCheck::NoPassword
+    );
+
+    store.set_app_lock("correct horse").expect("set");
+    let saved = secrets.get_secret("gema:app_lock").expect("read");
+    assert!(!saved.expect("entry").contains("correct horse"));
+    assert_eq!(
+        store.remove_app_lock("wrong").expect("check"),
+        LockCheck::Wrong
+    );
+    assert_eq!(
+        store.check_app_lock("correct horse").expect("check"),
+        LockCheck::Right
+    );
+
+    secrets.set_secret("gema:app_lock", "{}").expect("damage");
+    assert!(store.check_app_lock("correct horse").is_err());
+
+    let closed = VaultStore::open_in_memory(Arc::new(UnavailableSecretStore)).expect("store");
+    assert!(closed.set_app_lock("correct horse").is_err());
+    assert!(closed.check_app_lock("correct horse").is_err());
+}
+
+#[test]
+fn an_import_does_not_open_the_app_lock() {
+    let open = |secrets| VaultStore::open_in_memory(Arc::new(secrets)).expect("store");
+    let from = open(InMemorySecretStore::new());
+    let here = open(InMemorySecretStore::new());
+    let mut settings = here.get_settings().expect("settings");
+    settings.app_lock = true;
+    settings.lock_after_minutes = 5;
+    here.save_settings(&settings).expect("save");
+
+    let file = gema_storage::export_lintas_json(&from, None).expect("export");
+    gema_storage::import_lintas_json(&here, &file, None).expect("import");
+    let settings = here.get_settings().expect("settings");
+    assert!(settings.app_lock && settings.lock_after_minutes == 5);
+}

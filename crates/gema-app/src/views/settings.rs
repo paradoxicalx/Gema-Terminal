@@ -16,6 +16,7 @@ use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
 use crate::terminal_font::{available_presets, PRESET_FAMILIES};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
+use crate::views::app_lock::view_lock_settings;
 use crate::views::{
     card_style, field_card_style, ghost_btn, h_divider, modern_dropdown, modern_field,
     modern_input, modern_scrollable, pill_btn, segmented_control, toggle_row, v_divider, FONT_BOLD,
@@ -191,7 +192,12 @@ pub fn view_settings_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
         SettingsSection::Terminal => view_terminal_settings(app, palette),
         SettingsSection::Ai => view_ai_settings(app, palette),
         SettingsSection::Connection => view_connection_settings(app, palette),
-        SettingsSection::Keychain => view_keychain_settings(app, palette),
+        SettingsSection::Keychain => column![
+            view_keychain_settings(app, palette),
+            view_lock_settings(app, palette),
+        ]
+        .spacing(16)
+        .into(),
         SettingsSection::Shortcuts => view_shortcuts_settings(palette),
         SettingsSection::Logs => view_logs_settings(app, palette),
         SettingsSection::Theme => view_theme_settings(app, palette),

@@ -32,6 +32,24 @@ use crate::secrets::{
 };
 
 const AI_API_KEY_SECRET: &str = "gema:ai:api_key";
+const APP_LOCK_SECRET: &str = "gema:app_lock";
+const APP_LOCK_TEXT: &str = "gema app lock";
+
+/// What a password for the app lock turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockCheck {
+    Right,
+    Wrong,
+    /// The keychain works, but has no password for the lock.
+    NoPassword,
+}
+
+/// A text that only the right password can decrypt. The password itself is not kept.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LockVerifier {
+    kdf: gema_crypto::export_crypto::KdfParams,
+    sealed: String,
+}
 const SYNC_TOKEN_SECRET: &str = "gema:sync:bearer_token";
 const SYNC_PRIVATE_KEY_SECRET: &str = "gema:sync:x25519_private_key";
 
@@ -902,6 +920,40 @@ impl VaultStore {
             Some(secret) => self.secrets.set_secret(AI_API_KEY_SECRET, secret),
             None => self.secrets.delete_secret(AI_API_KEY_SECRET),
         }
+    }
+
+    /// Keeps a verifier for the password of the app lock in the keychain. Slow on purpose.
+    pub fn set_app_lock(&self, password: &str) -> Result<(), GemaError> {
+        use gema_crypto::export_crypto::{derive_key, new_kdf, seal_value};
+        let kdf = new_kdf();
+        let sealed = seal_value(&*derive_key(password, &kdf)?, APP_LOCK_TEXT)?;
+        let verifier = serde_json::to_string(&LockVerifier { kdf, sealed })
+            .map_err(|err| GemaError::Storage(format!("failed to save the app lock: {err}")))?;
+        self.secrets.set_secret(APP_LOCK_SECRET, &verifier)
+    }
+
+    /// Fails when the keychain cannot be read. The app has to stay locked then.
+    pub fn check_app_lock(&self, password: &str) -> Result<LockCheck, GemaError> {
+        use gema_crypto::export_crypto::{derive_key, open_value};
+        let Some(verifier) = self.secrets.get_secret(APP_LOCK_SECRET)? else {
+            return Ok(LockCheck::NoPassword);
+        };
+        let verifier: LockVerifier = serde_json::from_str(&verifier)
+            .map_err(|_| GemaError::Storage("The saved lock password is damaged".to_string()))?;
+        let key = derive_key(password, &verifier.kdf)?;
+        Ok(match open_value(&key, &verifier.sealed) {
+            Ok(text) if text.as_str() == APP_LOCK_TEXT => LockCheck::Right,
+            _ => LockCheck::Wrong,
+        })
+    }
+
+    /// Removes the password of the app lock if `password` is the right one.
+    pub fn remove_app_lock(&self, password: &str) -> Result<LockCheck, GemaError> {
+        let check = self.check_app_lock(password)?;
+        if check == LockCheck::Right {
+            self.secrets.delete_secret(APP_LOCK_SECRET)?;
+        }
+        Ok(check)
     }
 
     // -------------------------------------------------------------------------

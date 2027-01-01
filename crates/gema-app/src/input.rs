@@ -31,6 +31,7 @@ pub enum WindowShortcut {
     PreviousTab,
     /// Counted from 1, in the order of the tab bar.
     GoToTab(usize),
+    Lock,
 }
 
 impl WindowShortcut {
@@ -165,6 +166,7 @@ pub enum ShortcutHint {
     Broadcast,
     SplitRight,
     SplitDown,
+    Lock,
 }
 
 /// The keys to show for `hint` on this system.
@@ -183,6 +185,7 @@ pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
         ShortcutHint::Broadcast => ("⌘⇧B", "Ctrl+Shift+B"),
         ShortcutHint::SplitRight => ("⌘D", "Ctrl+Shift+D"),
         ShortcutHint::SplitDown => ("⌘⇧D", "Ctrl+Shift+E"),
+        ShortcutHint::Lock => ("⌘⇧L", "Ctrl+Shift+L"),
     };
     if is_macos {
         macos
@@ -192,7 +195,7 @@ pub fn shortcut_hint(hint: ShortcutHint, is_macos: bool) -> &'static str {
 }
 
 /// The shortcuts that the Shortcuts page of Settings lists, in its order.
-pub const LISTED_SHORTCUTS: [(&str, ShortcutHint); 13] = [
+pub const LISTED_SHORTCUTS: [(&str, ShortcutHint); 14] = [
     ("New local terminal", ShortcutHint::NewLocalTerminal),
     ("Close pane or tab", ShortcutHint::CloseTab),
     ("Split right", ShortcutHint::SplitRight),
@@ -206,6 +209,7 @@ pub const LISTED_SHORTCUTS: [(&str, ShortcutHint); 13] = [
     ("Find in terminal", ShortcutHint::FindInTerminal),
     ("Copy / paste in terminal", ShortcutHint::CopyPaste),
     ("Settings", ShortcutHint::Settings),
+    ("Lock Gema", ShortcutHint::Lock),
 ];
 
 /// Returns the window shortcut matched by a key press.
@@ -264,6 +268,7 @@ pub fn match_window_shortcut(
         't' if modifiers == letters => Some(WindowShortcut::NewLocalTerminal),
         'w' if modifiers == letters => Some(WindowShortcut::CloseTab),
         'a' if modifiers == ai => Some(WindowShortcut::ToggleAi),
+        'l' if modifiers == letters | Modifiers::SHIFT => Some(WindowShortcut::Lock),
         _ => None,
     }
 }
@@ -1054,6 +1059,7 @@ mod tests {
                         ShortcutHint::ToggleAi => Some(WindowShortcut::ToggleAi),
                         ShortcutHint::NextTab => Some(WindowShortcut::NextTab),
                         ShortcutHint::PreviousTab => Some(WindowShortcut::PreviousTab),
+                        ShortcutHint::Lock => Some(WindowShortcut::Lock),
                         ShortcutHint::GoToTab => Some(WindowShortcut::GoToTab([1, 9][i])),
                         _ => None,
                     };

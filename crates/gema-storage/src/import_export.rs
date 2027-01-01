@@ -868,7 +868,11 @@ pub fn import_lintas_json(
     }
 
     // 9. Settings
-    if let Some(settings) = doc.data.settings {
+    if let Some(mut settings) = doc.data.settings {
+        // A file from elsewhere must not open the lock of this computer.
+        let here = store.get_settings()?;
+        settings.app_lock = here.app_lock;
+        settings.lock_after_minutes = here.lock_after_minutes;
         store.save_settings(&settings)?;
     }
 

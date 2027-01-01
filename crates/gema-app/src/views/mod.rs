@@ -2,6 +2,7 @@
 //! styles, and modal/toast overlays matching Lintas Terminal.
 
 pub mod ai_panel;
+pub mod app_lock;
 pub mod browser;
 pub mod code_highlight;
 pub mod command_palette;
@@ -28,8 +29,8 @@ use iced::widget::{
     stack, text, text_input, toggler, tooltip, Column, Row,
 };
 use iced::{
-    border, font, mouse, Alignment, Background, Border, Color, Element, Font, Length, Padding,
-    Point, Rectangle, Shadow, Size, Vector,
+    border, font, mouse, window, Alignment, Background, Border, Color, Element, Font, Length,
+    Padding, Point, Rectangle, Shadow, Size, Vector,
 };
 
 use crate::fit_text::{fit_text, TIP_BACKGROUND, TIP_BORDER, TIP_DELAY, TIP_TEXT};
@@ -44,7 +45,7 @@ use crate::state::{
 use crate::tab_strip::TabStrip;
 use crate::theme::{Palette, ThemeMode};
 
-pub const TITLEBAR_HEIGHT: f32 = 42.0;
+pub(crate) const TITLEBAR_HEIGHT: f32 = 42.0;
 const TAB_STRIP: iced::widget::Id = iced::widget::Id::new("titlebar-tabs");
 const ADD_TAB_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-add-tab");
 const CONTEXT_MENU: iced::widget::Id = iced::widget::Id::new("context-menu");
@@ -349,7 +350,7 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
 }
 
 /// Leaves room for the window buttons that macOS draws over the bar.
-fn titlebar_padding(is_macos: bool) -> Padding {
+pub(crate) fn titlebar_padding(is_macos: bool) -> Padding {
     Padding::from([0.0, 8.0]).left(if is_macos { 78.0 } else { 8.0 })
 }
 
@@ -2610,6 +2611,48 @@ fn view_tab_detach_hint<'a>(palette: Palette) -> Element<'a, Message> {
     .into()
 }
 
+/// Minimize, maximize and close for a window without a bar of the system.
+pub(crate) fn window_buttons<'a>(win_id: window::Id, palette: Palette) -> Element<'a, Message> {
+    let win_min = icon_btn(
+        icons::MINUS,
+        16.0,
+        palette.titlebar_fg,
+        Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+        Message::MinimizeWindowFor(win_id),
+    );
+    let win_max = icon_btn(
+        icons::SQUARE,
+        13.0,
+        palette.titlebar_fg,
+        Color::from_rgba(1.0, 1.0, 1.0, 0.1),
+        Message::MaximizeWindowFor(win_id),
+    );
+    let win_close = button(centered_icon(icons::CLOSE, 16.0, Color::WHITE))
+        .width(Length::Fixed(32.0))
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(Message::CloseWindowFor(win_id))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(
+                if matches!(status, button::Status::Hovered) {
+                    Color::from_rgb8(0xe5, 0x48, 0x4d)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+    row![win_min, win_max, win_close]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 pub fn view_detached_terminal_window<'a>(
     app: &'a GemaApp,
     palette: Palette,
@@ -2730,45 +2773,7 @@ pub fn view_detached_terminal_window<'a>(
     }
 
     if !is_macos {
-        let win_min = icon_btn(
-            icons::MINUS,
-            16.0,
-            palette.titlebar_fg,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
-            Message::MinimizeWindowFor(win_id),
-        );
-        let win_max = icon_btn(
-            icons::SQUARE,
-            13.0,
-            palette.titlebar_fg,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.1),
-            Message::MaximizeWindowFor(win_id),
-        );
-        let win_close = button(centered_icon(icons::CLOSE, 16.0, Color::WHITE))
-            .width(Length::Fixed(32.0))
-            .height(Length::Fixed(32.0))
-            .padding(0)
-            .on_press(Message::CloseWindowFor(win_id))
-            .style(move |_, status| button::Style {
-                background: Some(Background::Color(
-                    if matches!(status, button::Status::Hovered) {
-                        Color::from_rgb8(0xe5, 0x48, 0x4d)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            });
-        bar = bar.push(
-            row![win_min, win_max, win_close]
-                .spacing(2)
-                .align_y(Alignment::Center),
-        );
+        bar = bar.push(window_buttons(win_id, palette));
     }
 
     let titlebar = container(bar)

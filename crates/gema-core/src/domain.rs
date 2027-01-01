@@ -917,6 +917,10 @@ pub struct Settings {
     pub restore_tabs: bool,
     /// Tell when a long command ended in a terminal that is not in view.
     pub notify_commands: bool,
+    /// Ask for a password when Gema starts or was not used for a while.
+    pub app_lock: bool,
+    /// `0` locks only at the start and by hand.
+    pub lock_after_minutes: u32,
 }
 
 impl Default for Settings {
@@ -954,6 +958,8 @@ impl Default for Settings {
             auto_reconnect: true,
             restore_tabs: true,
             notify_commands: true,
+            app_lock: false,
+            lock_after_minutes: 15,
         }
     }
 }

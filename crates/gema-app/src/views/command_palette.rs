@@ -159,6 +159,7 @@ fn palette_icon(action: &PaletteAction) -> &'static [u8] {
         PaletteAction::ToggleTheme | PaletteAction::ApplyTerminalTheme(_) => icons::PALETTE,
         PaletteAction::OpenSection(s) => s.icon_bytes(),
         PaletteAction::OpenSftp => icons::ARROWS_LR,
+        PaletteAction::Lock => icons::LOCK,
         PaletteAction::OpenSettings
         | PaletteAction::OpenAiSettings
         | PaletteAction::OpenTeamSyncSettings
