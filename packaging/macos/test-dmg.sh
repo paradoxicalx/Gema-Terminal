@@ -38,7 +38,12 @@ wait_until() {
     return 1
 }
 install_from() {
-    hdiutil attach -quiet -readonly -nobrowse -mountpoint "$IMAGE" "$1"
+    # macOS is sometimes busy for a moment.
+    for ATTEMPT in 1 2 3 4 5; do
+        hdiutil attach -quiet -readonly -nobrowse -mountpoint "$IMAGE" "$1" && break
+        [ "$ATTEMPT" -lt 5 ] || exit 1
+        sleep "$ATTEMPT"
+    done
     check "the image shows the Applications folder" [ "$(readlink "$IMAGE/Applications")" = /Applications ]
     rm -rf "$APP"
     ditto "$IMAGE/Gema Terminal.app" "$APP"

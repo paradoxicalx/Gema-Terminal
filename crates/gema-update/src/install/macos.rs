@@ -7,16 +7,19 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use rustix::fs::{access, renameat_with, Access, RenameFlags, CWD};
 
-use super::check_file;
+use super::{check_file, retry_while_busy};
 use crate::{storage, Release, UpdateError};
 
 /// Name of the app in the disk image. The user may have renamed the installed one.
 const APP: &str = "Gema Terminal.app";
 const PROGRAM: &str = "Contents/MacOS/gema-terminal";
 const IDENTIFIER: &str = "io.github.paradoxicalx.gema-terminal";
+/// First pause when the system is busy; all pauses together take ten seconds.
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Whether this copy is an app that the user may replace. That is not so for a
 /// build from source, inside the disk image, or in the read-only place where
@@ -63,13 +66,15 @@ fn replace(app: &Path, release: &Release, package: &Path) -> Result<(), UpdateEr
         .installer
         .as_ref()
         .ok_or_else(|| UpdateError::NoInstaller(release.version.clone()))?;
-    check_file(&mut File::open(package).map_err(storage)?, installer)?;
-
     let folder = app.parent().ok_or_else(|| failed("no folder"))?;
     let work = WorkFolder::new(folder)?;
     let new = work.0.join(APP);
     {
-        let image = Image::open(package, work.0.join("image"))?;
+        // The file could change during a pause, so each attempt checks it again.
+        let image = retry_while_busy(BUSY_PAUSE, || {
+            check_file(&mut File::open(package).map_err(storage)?, installer)?;
+            Image::open(package, work.0.join("image"))
+        })?;
         run("/usr/bin/ditto", [image.0.join(APP).as_path(), &new])?;
     }
     run(
@@ -158,7 +163,7 @@ struct Image(PathBuf);
 
 impl Image {
     fn open(file: &Path, at: PathBuf) -> Result<Self, UpdateError> {
-        std::fs::create_dir(&at).map_err(storage)?;
+        std::fs::create_dir_all(&at).map_err(storage)?;
         let options = [
             "attach",
             "-readonly",
@@ -226,7 +231,7 @@ mod tests {
         let package = dir.join("a b;$(x).dmg");
         let create = ["create", "-quiet", "-format", "UDZO", "-srcfolder"].map(Path::new);
         let all = create.into_iter().chain([content.as_path(), &package]);
-        run("/usr/bin/hdiutil", all).unwrap();
+        retry_while_busy(BUSY_PAUSE, || run("/usr/bin/hdiutil", all.clone())).unwrap();
         let bytes = std::fs::read(&package).unwrap();
         let release = Release {
             version: "9.0.0".to_string(),

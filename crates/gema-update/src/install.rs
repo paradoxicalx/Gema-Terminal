@@ -62,3 +62,69 @@ fn check_file(
     }
     Ok(())
 }
+
+/// Repeats a step while macOS says that it is busy, which passes in seconds.
+/// Waits `pause` after the first attempt and longer after each further one.
+/// Every other error is returned at once.
+#[cfg(any(target_os = "macos", test))]
+fn retry_while_busy<T>(
+    pause: std::time::Duration,
+    mut step: impl FnMut() -> Result<T, crate::UpdateError>,
+) -> Result<T, crate::UpdateError> {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..ATTEMPTS {
+        match step() {
+            Err(crate::UpdateError::Install(why))
+                if why.contains("Resource temporarily unavailable")
+                    || why.contains("Resource busy") =>
+            {
+                std::thread::sleep(pause * attempt);
+            }
+            result => return result,
+        }
+    }
+    step()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::retry_while_busy;
+    use crate::UpdateError;
+
+    const BUSY: &str = "hdiutil: attach failed - Resource temporarily unavailable";
+
+    /// The result and the number of attempts when the first `failures` fail.
+    fn attempts(failures: u32, reason: &str) -> (Result<(), UpdateError>, u32) {
+        let mut count = 0;
+        let result = retry_while_busy(Duration::ZERO, || {
+            count += 1;
+            if count <= failures {
+                return Err(UpdateError::Install(reason.to_string()));
+            }
+            Ok(())
+        });
+        (result, count)
+    }
+
+    #[test]
+    fn a_busy_system_is_asked_again() {
+        assert_eq!(attempts(0, BUSY), (Ok(()), 1));
+        assert_eq!(attempts(2, BUSY), (Ok(()), 3));
+        assert_eq!(attempts(1, "hdiutil: attach failed - Resource busy").1, 2);
+    }
+
+    #[test]
+    fn a_system_that_stays_busy_is_reported() {
+        let error = Err(UpdateError::Install(BUSY.to_string()));
+        assert_eq!(attempts(u32::MAX, BUSY), (error, 5));
+    }
+
+    #[test]
+    fn other_errors_are_not_repeated() {
+        let (result, count) = attempts(1, "hdiutil: attach failed - image not recognized");
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+}
