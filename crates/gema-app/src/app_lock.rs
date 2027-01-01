@@ -6,7 +6,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use gema_storage::vault::LockCheck;
+use gema_core::{domain::Settings, GemaError};
+use gema_storage::{vault::LockCheck, VaultStore};
 use iced::widget::{operation, Id};
 use iced::{event, Subscription, Task};
 use zeroize::Zeroize;
@@ -54,6 +55,13 @@ impl AppLock {
         Self {
             locked: is_on,
             ..Self::default()
+        }
+    }
+
+    /// A locked editor window cannot ask what to do with its changes.
+    pub fn tell_about_changes(&mut self) {
+        if self.locked {
+            self.error = Some("Unlock first. This file has unsaved changes".to_string());
         }
     }
 
@@ -121,6 +129,17 @@ pub fn subscription(app: &GemaApp) -> Subscription<Message> {
     });
     let tick = iced::time::every(Duration::from_secs(5)).map(|_| Message::Lock(LockMessage::Tick));
     Subscription::batch([input, tick])
+}
+
+/// Settings that cannot be read must not open the lock.
+pub fn settings_at_start(read: Result<Settings, GemaError>, store: &VaultStore) -> Settings {
+    read.unwrap_or_else(|err| {
+        tracing::error!(error = %err, "failed to read the settings");
+        Settings {
+            app_lock: store.has_app_lock().unwrap_or(true),
+            ..Settings::default()
+        }
+    })
 }
 
 pub fn focus_input() -> Task<Message> {
@@ -295,7 +314,7 @@ impl GemaApp {
 
 /// Comparing a password is slow on purpose and would stop the window.
 fn in_background<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, gema_core::GemaError> + Send + 'static,
+    work: impl FnOnce() -> Result<T, GemaError> + Send + 'static,
     done: impl Fn(Result<T, String>) -> LockMessage + Send + 'static,
 ) -> Task<Message> {
     Task::perform(tokio::task::spawn_blocking(work), move |result| {
@@ -364,6 +383,30 @@ mod tests {
         assert!(app.lock.locked);
         send(&mut app, LockMessage::Checked(Ok(LockCheck::NoPassword)));
         assert!(!app.lock.locked && !app.settings.app_lock);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_do_not_open_it() {
+        let store = test_app().store;
+        let broken = || Err(GemaError::Storage("damaged".into()));
+        assert!(!settings_at_start(broken(), &store).app_lock, "never set");
+        store.set_app_lock("correct horse").expect("set");
+        assert!(settings_at_start(broken(), &store).app_lock);
+        let secrets = Arc::new(gema_storage::UnavailableSecretStore);
+        let store = VaultStore::open_in_memory(secrets).expect("store");
+        assert!(settings_at_start(broken(), &store).app_lock);
+    }
+
+    #[test]
+    fn a_locked_editor_does_not_drop_its_changes() {
+        let mut app = locked_app();
+        let window = window::Id::unique();
+        let mut editor = crate::state::tests::editor_doc(window);
+        editor.dirty = true;
+        app.sftp_editors.push(editor);
+        let _ = app.update(Message::CloseWindowFor(window));
+        assert_eq!(app.sftp_editors.len(), 1);
+        assert!(app.sftp_editors[0].confirms_close && app.lock.error.is_some());
     }
 
     #[test]

@@ -124,6 +124,7 @@ use crate::snippet_batch::{BatchMessage, SnippetBatch};
 use crate::terminal_font::TerminalFont;
 use crate::terminal_view::TerminalMessage;
 use crate::theme::{resolve_terminal_theme, TerminalThemeDef, ThemeMode, TERMINAL_THEMES};
+use crate::vault_backup::{BackupMessage, VaultBackups};
 use crate::views;
 
 const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
@@ -2990,6 +2991,7 @@ pub enum Message {
     WindowFocused(window::Id, bool),
     LinkFailed(String),
     Lock(LockMessage),
+    Backup(BackupMessage),
     CopyLink(String),
     WindowResized(f32),
     WindowResizedFor(window::Id, f32, f32),
@@ -3816,6 +3818,7 @@ pub struct GemaApp {
     pub snippet_batch: Option<SnippetBatch>,
     pub last_batch_id: u64,
     pub lock: AppLock,
+    pub backups: VaultBackups,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
     /// Gema ends once the last editor has closed.
@@ -3938,9 +3941,10 @@ impl GemaApp {
                 let win_task = app.open_main_window();
                 let hermes_task = app.spawn_hermes_refresh();
                 let update_task = Task::done(Message::Update(crate::updates::UpdateMsg::AutoCheck));
+                let backup_task = Task::done(Message::Backup(BackupMessage::Check));
                 (
                     app,
-                    Task::batch([win_task, init_task, hermes_task, update_task]),
+                    Task::batch([win_task, init_task, hermes_task, update_task, backup_task]),
                 )
             }
             Err(err) => {
@@ -3965,7 +3969,7 @@ impl GemaApp {
 
     /// Deterministic constructor injected with an explicit [`VaultStore`] (used by tests).
     pub fn new_with_store(store: Arc<VaultStore>) -> (Self, Task<Message>) {
-        let settings = store.get_settings().unwrap_or_default();
+        let settings = crate::app_lock::settings_at_start(store.get_settings(), &store);
         let data_draft = DataTransferDraft::from_settings(&settings);
         let secrets_available = store.get_ai_api_key().is_ok();
         let has_ai_key = store.has_ai_api_key();
@@ -4078,6 +4082,7 @@ impl GemaApp {
             snippet_batch: None,
             last_batch_id: 0,
             lock: AppLock::at_start(starts_locked),
+            backups: VaultBackups::default(),
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
             quits_after_editors: false,
@@ -4385,6 +4390,7 @@ impl GemaApp {
             window::close_requests().map(Message::WindowCloseRequested),
             crate::updates::subscription(self),
             crate::app_lock::subscription(self),
+            crate::vault_backup::subscription(self),
             keys,
             ui_events,
         ];
@@ -4582,6 +4588,7 @@ impl GemaApp {
                 }
             }
             Message::Lock(message) => return self.handle_lock(message),
+            Message::Backup(message) => return self.handle_backup(message),
             Message::LinkFailed(err) => self.set_toast(ToastTone::Danger, err),
             Message::CopyLink(url) => return iced::clipboard::write(url),
             Message::WindowResized(width) => {
@@ -4669,6 +4676,7 @@ impl GemaApp {
                     }
                     ed.menu = None;
                     ed.confirms_close = true;
+                    self.lock.tell_about_changes();
                 }
             }
             Message::WindowClosed(closed_id) => {
@@ -4814,6 +4822,9 @@ impl GemaApp {
             Message::CloseWindowFor(win_id) => {
                 if self.main_window_id == Some(win_id) {
                     self.close_all_browser_sessions();
+                }
+                if self.sftp_editor_mut(win_id).is_some() {
+                    return self.update(Message::WindowCloseRequested(win_id));
                 }
                 return window::close(win_id);
             }
@@ -19624,7 +19635,7 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn describe_report(report: &ImportReport) -> String {
+pub(crate) fn describe_report(report: &ImportReport) -> String {
     let mut parts = vec![
         format!("{} imported", report.imported),
         format!("{} updated", report.updated),
@@ -20182,6 +20193,11 @@ pub(crate) mod tests {
             VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("mem"),
         );
         GemaApp::new_with_store(store).0
+    }
+
+    pub(crate) fn editor_doc(window: window::Id) -> SftpEditorDoc {
+        let (side, name) = (SftpPaneSide::Left, "a.txt".to_string());
+        SftpEditorDoc::new(window, side, name.clone(), name, "one".to_string(), true)
     }
 
     #[test]

@@ -869,3 +869,31 @@ fn an_import_does_not_open_the_app_lock() {
     let settings = here.get_settings().expect("settings");
     assert!(settings.app_lock && settings.lock_after_minutes == 5);
 }
+
+#[test]
+fn an_import_without_secrets_keeps_the_saved_ones() {
+    let store = VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("store");
+    let secret = || SecretUpdate::Set(Zeroizing::new("hunter2".to_string()));
+    let host = store
+        .save_host(HostInput {
+            label: "web".into(),
+            address: "web.example.test".into(),
+            password: secret(),
+            ..HostInput::default()
+        })
+        .expect("host");
+    let identity = store
+        .save_identity(IdentityInput {
+            label: "me".into(),
+            username: "me".into(),
+            password: secret(),
+            ..IdentityInput::default()
+        })
+        .expect("identity");
+    let plain = gema_storage::export_lintas_json(&store, None).expect("export");
+    gema_storage::import_lintas_json(&store, &plain, None).expect("import");
+    let saved = store.get_host_secrets(&host.id).expect("secrets").password;
+    assert_eq!(saved.expect("kept").as_str(), "hunter2");
+    let saved = store.get_identity_password(&identity.id).expect("read");
+    assert_eq!(saved.expect("kept").as_str(), "hunter2");
+}

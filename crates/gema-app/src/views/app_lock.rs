@@ -89,8 +89,10 @@ pub fn view_locked<'a>(
             shadow: palette.shadow_card(),
             ..container::Style::default()
         });
+    // Editor windows have the bar of the system.
+    let has_own_bar = !app.sftp_editors.iter().any(|ed| ed.window_id == window);
     let base = column![
-        bar,
+        has_own_bar.then_some(bar),
         container(card)
             .padding(16)
             .center_x(Length::Fill)

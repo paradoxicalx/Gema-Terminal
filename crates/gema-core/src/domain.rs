@@ -921,6 +921,8 @@ pub struct Settings {
     pub app_lock: bool,
     /// `0` locks only at the start and by hand.
     pub lock_after_minutes: u32,
+    /// Save the vault in a private folder once a day, without secrets.
+    pub auto_backup: bool,
 }
 
 impl Default for Settings {
@@ -960,6 +962,7 @@ impl Default for Settings {
             notify_commands: true,
             app_lock: false,
             lock_after_minutes: 15,
+            auto_backup: true,
         }
     }
 }

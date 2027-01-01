@@ -16,6 +16,7 @@ use crate::paths::resolve_data_dir;
 use crate::state::{ActiveTab, GemaApp, Message, SettingsSection, SyncAuthMode, VaultSection};
 use crate::terminal_font::{available_presets, PRESET_FAMILIES};
 use crate::theme::{resolve_terminal_theme, Palette, TERMINAL_THEMES};
+use crate::vault_backup::BackupMessage;
 use crate::views::app_lock::view_lock_settings;
 use crate::views::{
     card_style, field_card_style, ghost_btn, h_divider, modern_dropdown, modern_field,
@@ -1555,6 +1556,81 @@ fn view_about_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Me
         .into()
 }
 
+fn view_backup_card<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
+    let send = Message::Backup;
+    let backups = &app.backups;
+    let mut card = Column::new()
+        .spacing(12)
+        .push(card_heading("AUTOMATIC BACKUPS", palette))
+        .push(toggle_row(
+            palette,
+            "Back up the vault once a day",
+            Some("When something changed. The last 10 are kept on this computer, without passwords, private keys and settings."),
+            app.settings.auto_backup,
+            move |on| send(BackupMessage::Enabled(on)),
+        ));
+    for file in &backups.files {
+        let asks = backups.asks_restore.as_ref() == Some(&file.path);
+        let label = column![
+            text(file.label()).size(13.0).color(palette.fg),
+            text(format!("{} KB", file.bytes.div_ceil(1024)))
+                .size(11.5)
+                .color(palette.fg_muted),
+        ]
+        .width(Length::Fill);
+        let buttons = if asks {
+            row![
+                ghost_btn(
+                    None,
+                    "Cancel",
+                    palette,
+                    send(BackupMessage::AskRestore(None))
+                ),
+                pill_btn(
+                    None,
+                    "Restore now",
+                    palette.primary_blue,
+                    palette.primary_btn_hover,
+                    Color::WHITE,
+                    Color::TRANSPARENT,
+                    send(BackupMessage::Restore(file.path.clone())),
+                ),
+            ]
+        } else {
+            row![ghost_btn(
+                None,
+                "Restore",
+                palette,
+                send(BackupMessage::AskRestore(Some(file.path.clone()))),
+            )]
+        };
+        card = card.push(h_divider(palette.border)).push(
+            row![label, buttons.spacing(8)]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        );
+        if asks {
+            card = card.push(
+                text("Entries from this backup come back and replace the same entries of today. Newer entries stay. Hosts that were deleted come back without their password, and deleted keys have to be added again. The vault of today is backed up first.")
+                    .size(12.5)
+                    .color(palette.fg_muted),
+            );
+        }
+    }
+    let label = if backups.busy {
+        "One moment…"
+    } else {
+        "Back up now"
+    };
+    card = card.push(row![ghost_btn(
+        None,
+        label,
+        palette,
+        send(BackupMessage::Now)
+    )]);
+    section_card(palette, card)
+}
+
 fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {
     let mut export_col = Column::new()
         .spacing(12)
@@ -1765,10 +1841,15 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
 
     let cloud_card = section_card(palette, cloud_col);
 
-    column![export_card, import_card, cloud_card]
-        .spacing(18)
-        .width(Length::Fill)
-        .into()
+    column![
+        view_backup_card(app, palette),
+        export_card,
+        import_card,
+        cloud_card
+    ]
+    .spacing(18)
+    .width(Length::Fill)
+    .into()
 }
 
 fn view_ai_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Message> {

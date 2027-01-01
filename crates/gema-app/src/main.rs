@@ -32,6 +32,7 @@ mod terminal_links;
 mod terminal_view;
 mod theme;
 mod updates;
+mod vault_backup;
 mod views;
 
 #[cfg(feature = "smoke-test")]

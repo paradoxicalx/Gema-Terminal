@@ -464,6 +464,13 @@ pub fn import_lintas_json(
         }
     };
 
+    // A file without secrets says nothing about the ones that are saved here.
+    let secret_update = |secret: Option<Zeroizing<String>>| match secret {
+        Some(secret) => SecretUpdate::Set(secret),
+        None if decryption_key.is_none() => SecretUpdate::Keep,
+        None => SecretUpdate::Clear,
+    };
+
     let mut report = ImportReport::default();
     let count_entry = |exists: bool, report: &mut ImportReport| {
         if exists {
@@ -477,6 +484,9 @@ pub fn import_lintas_json(
     let mut key_ids: HashSet<Id> = store.list_keys()?.into_iter().map(|k| k.id).collect();
     for k in doc.data.keys {
         let Some(private_key) = open_opt(k.private_key.as_deref())? else {
+            if key_ids.contains(&k.id) {
+                continue; // It is still here, with its private key.
+            }
             report.skipped.push(SkippedItem {
                 item: format!("key {}", k.label),
                 reason: "exported without secrets".to_string(),
@@ -532,10 +542,7 @@ pub fn import_lintas_json(
         store.list_identities()?.into_iter().map(|i| i.id).collect();
     for ident in doc.data.identities {
         let exists = identity_ids.contains(&ident.id);
-        let password_update = match open_opt(ident.password.as_deref())? {
-            Some(pw) => SecretUpdate::Set(pw),
-            None => SecretUpdate::Clear,
-        };
+        let password_update = secret_update(open_opt(ident.password.as_deref())?);
         let valid_key_id = filter_key(ident.key_id, &key_ids);
         let input = IdentityInput {
             id: non_empty_id(ident.id.clone()),
@@ -640,9 +647,9 @@ pub fn import_lintas_json(
             report.duplicates.push(h.label.clone());
         }
 
-        let pw_update = to_secret_update(open_opt(h.password.as_deref())?);
-        let telnet_pw_update = to_secret_update(open_opt(h.telnet_password.as_deref())?);
-        let proxy_pw_update = to_secret_update(open_opt(h.proxy_password.as_deref())?);
+        let pw_update = secret_update(open_opt(h.password.as_deref())?);
+        let telnet_pw_update = secret_update(open_opt(h.telnet_password.as_deref())?);
+        let proxy_pw_update = secret_update(open_opt(h.proxy_password.as_deref())?);
 
         let group_id = h.group_id.filter(|id| group_ids.contains(id));
         let identity_id = filter_ident(h.identity_id, &identity_ids);
@@ -807,7 +814,7 @@ pub fn import_lintas_json(
         .collect();
     for d in doc.data.remote_desktops {
         let exists = remote_ids.contains(&d.id);
-        let password = to_secret_update(open_opt(d.password.as_deref())?);
+        let password = secret_update(open_opt(d.password.as_deref())?);
         let item = format!("remote desktop {}", d.label);
         let input = |password| RemoteDesktopInput {
             id: non_empty_id(d.id.clone()),
@@ -873,6 +880,7 @@ pub fn import_lintas_json(
         let here = store.get_settings()?;
         settings.app_lock = here.app_lock;
         settings.lock_after_minutes = here.lock_after_minutes;
+        settings.auto_backup = here.auto_backup;
         store.save_settings(&settings)?;
     }
 
@@ -1198,13 +1206,6 @@ fn non_empty_id(id: String) -> Option<Id> {
         None
     } else {
         Some(trimmed.to_string())
-    }
-}
-
-fn to_secret_update(val: Option<Zeroizing<String>>) -> SecretUpdate {
-    match val {
-        Some(secret) => SecretUpdate::Set(secret),
-        None => SecretUpdate::Clear,
     }
 }
 

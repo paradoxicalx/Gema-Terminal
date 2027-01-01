@@ -932,6 +932,11 @@ impl VaultStore {
         self.secrets.set_secret(APP_LOCK_SECRET, &verifier)
     }
 
+    /// Whether a password for the app lock is saved.
+    pub fn has_app_lock(&self) -> Result<bool, GemaError> {
+        Ok(self.secrets.get_secret(APP_LOCK_SECRET)?.is_some())
+    }
+
     /// Fails when the keychain cannot be read. The app has to stay locked then.
     pub fn check_app_lock(&self, password: &str) -> Result<LockCheck, GemaError> {
         use gema_crypto::export_crypto::{derive_key, open_value};
