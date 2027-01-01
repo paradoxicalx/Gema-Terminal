@@ -230,8 +230,11 @@ mod tests {
         change(&make_app(&content, identifier, version));
         let package = dir.join("a b;$(x).dmg");
         let create = ["create", "-quiet", "-format", "UDZO", "-srcfolder"].map(Path::new);
-        let all = create.into_iter().chain([content.as_path(), &package]);
-        retry_while_busy(BUSY_PAUSE, || run("/usr/bin/hdiutil", all.clone())).unwrap();
+        retry_while_busy(BUSY_PAUSE, || {
+            let all = create.into_iter().chain([content.as_path(), &package]);
+            run("/usr/bin/hdiutil", all)
+        })
+        .unwrap();
         let bytes = std::fs::read(&package).unwrap();
         let release = Release {
             version: "9.0.0".to_string(),
