@@ -911,6 +911,10 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Unix seconds of the last update check, `0` if never.
     pub last_update_check: i64,
+    /// Try again when a connection is lost.
+    pub auto_reconnect: bool,
+    /// Open the tabs from last time when Gema starts.
+    pub restore_tabs: bool,
 }
 
 impl Default for Settings {
@@ -945,6 +949,8 @@ impl Default for Settings {
             ai_agent_mode: AiAgentMode::Readonly,
             auto_check_updates: false,
             last_update_check: 0,
+            auto_reconnect: true,
+            restore_tabs: true,
         }
     }
 }

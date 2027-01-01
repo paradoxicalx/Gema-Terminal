@@ -49,6 +49,7 @@ use iced::{stream, Subscription};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use zeroize::Zeroizing;
 
+use crate::reconnect::may_recover;
 use crate::state::summarize_errors;
 
 /// Transfers that a server gets at the same time. The others wait, because servers
@@ -893,6 +894,8 @@ pub enum BridgeEvent {
         tab_id: u64,
         pane_id: u64,
         message: String,
+        /// Whether trying again later may work.
+        may_recover: bool,
     },
     PortForwardState {
         id: String,
@@ -1102,6 +1105,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1134,6 +1138,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1186,6 +1191,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1196,6 +1202,7 @@ impl SessionBridge {
                 let _ = event_tx.send(BridgeEvent::Failed {
                     tab_id,
                     pane_id,
+                    may_recover: false,
                     message: "failed to acquire Telnet event receiver".to_string(),
                 });
                 return;
@@ -1210,48 +1217,49 @@ impl SessionBridge {
 
             loop {
                 tokio::select! {
-                    ev = rx.recv() => {
-                        if !forward_session_event(&event_tx, tab_id, pane_id, ev) {
-                            break;
-                        }
-                    }
-                    cmd = cmd_rx.recv() => {
-                        match cmd {
-                            Some(SessionCommand::Write(bytes)) => {
-                                if let Err(err) = session.write(&bytes) {
-                                    let _ = event_tx.send(BridgeEvent::Failed {
-                                        tab_id,
-                                        pane_id,
-                                        message: err.to_string(),
-                                    });
-                                    break;
+                                    ev = rx.recv() => {
+                                        if !forward_session_event(&event_tx, tab_id, pane_id, ev) {
+                                            break;
+                                        }
+                                    }
+                                    cmd = cmd_rx.recv() => {
+                                        match cmd {
+                                            Some(SessionCommand::Write(bytes)) => {
+                                                if let Err(err) = session.write(&bytes) {
+                                                    let _ = event_tx.send(BridgeEvent::Failed {
+                                                        tab_id,
+                                                        pane_id,
+                                                        may_recover: may_recover(&err),
+                message: err.to_string(),
+                                                    });
+                                                    break;
+                                                }
+                                            }
+                                            Some(SessionCommand::Resize(size)) => {
+                                                let _ = session.resize(size);
+                                            }
+                                            Some(SessionCommand::FetchMetrics) => {
+                                                let _ = event_tx.send(BridgeEvent::Metrics {
+                                                    tab_id,
+                                                    pane_id,
+                                                    result: Err(
+                                                        "Server Health Dashboard is supported for SSH and Local sessions"
+                                                            .to_string(),
+                                                    ),
+                                                });
+                                            }
+                                            Some(SessionCommand::ExecCapture { reply, .. }) => {
+                                                let _ = reply.send(ExecCaptureResult {
+                                                    output: "Autonomous capture is supported for SSH and Local sessions".to_string(),
+                                                    exit_code: Some(1),
+                                                    timed_out: false,
+                                                    stopped: false,
+                                                });
+                                            }
+                                            Some(SessionCommand::Close) | None => break,
+                                        }
+                                    }
                                 }
-                            }
-                            Some(SessionCommand::Resize(size)) => {
-                                let _ = session.resize(size);
-                            }
-                            Some(SessionCommand::FetchMetrics) => {
-                                let _ = event_tx.send(BridgeEvent::Metrics {
-                                    tab_id,
-                                    pane_id,
-                                    result: Err(
-                                        "Server Health Dashboard is supported for SSH and Local sessions"
-                                            .to_string(),
-                                    ),
-                                });
-                            }
-                            Some(SessionCommand::ExecCapture { reply, .. }) => {
-                                let _ = reply.send(ExecCaptureResult {
-                                    output: "Autonomous capture is supported for SSH and Local sessions".to_string(),
-                                    exit_code: Some(1),
-                                    timed_out: false,
-                                    stopped: false,
-                                });
-                            }
-                            Some(SessionCommand::Close) | None => break,
-                        }
-                    }
-                }
             }
 
             session.close();
@@ -1281,6 +1289,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1289,6 +1298,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: false,
                         message: format!("serial open task failed: {err}"),
                     });
                     return;
@@ -1299,6 +1309,7 @@ impl SessionBridge {
                 let _ = event_tx.send(BridgeEvent::Failed {
                     tab_id,
                     pane_id,
+                    may_recover: false,
                     message: "failed to acquire Serial event receiver".to_string(),
                 });
                 return;
@@ -1313,46 +1324,47 @@ impl SessionBridge {
 
             loop {
                 tokio::select! {
-                    ev = rx.recv() => {
-                        if !forward_session_event(&event_tx, tab_id, pane_id, ev) {
-                            break;
-                        }
-                    }
-                    cmd = cmd_rx.recv() => {
-                        match cmd {
-                            Some(SessionCommand::Write(bytes)) => {
-                                if let Err(err) = session.write(&bytes) {
-                                    let _ = event_tx.send(BridgeEvent::Failed {
-                                        tab_id,
-                                        pane_id,
-                                        message: err.to_string(),
-                                    });
-                                    break;
+                                    ev = rx.recv() => {
+                                        if !forward_session_event(&event_tx, tab_id, pane_id, ev) {
+                                            break;
+                                        }
+                                    }
+                                    cmd = cmd_rx.recv() => {
+                                        match cmd {
+                                            Some(SessionCommand::Write(bytes)) => {
+                                                if let Err(err) = session.write(&bytes) {
+                                                    let _ = event_tx.send(BridgeEvent::Failed {
+                                                        tab_id,
+                                                        pane_id,
+                                                        may_recover: may_recover(&err),
+                message: err.to_string(),
+                                                    });
+                                                    break;
+                                                }
+                                            }
+                                            Some(SessionCommand::Resize(_)) => {}
+                                            Some(SessionCommand::FetchMetrics) => {
+                                                let _ = event_tx.send(BridgeEvent::Metrics {
+                                                    tab_id,
+                                                    pane_id,
+                                                    result: Err(
+                                                        "Server Health Dashboard is supported for SSH and Local sessions"
+                                                            .to_string(),
+                                                    ),
+                                                });
+                                            }
+                                            Some(SessionCommand::ExecCapture { reply, .. }) => {
+                                                let _ = reply.send(ExecCaptureResult {
+                                                    output: "Autonomous capture is supported for SSH and Local sessions".to_string(),
+                                                    exit_code: Some(1),
+                                                    timed_out: false,
+                                                    stopped: false,
+                                                });
+                                            }
+                                            Some(SessionCommand::Close) | None => break,
+                                        }
+                                    }
                                 }
-                            }
-                            Some(SessionCommand::Resize(_)) => {}
-                            Some(SessionCommand::FetchMetrics) => {
-                                let _ = event_tx.send(BridgeEvent::Metrics {
-                                    tab_id,
-                                    pane_id,
-                                    result: Err(
-                                        "Server Health Dashboard is supported for SSH and Local sessions"
-                                            .to_string(),
-                                    ),
-                                });
-                            }
-                            Some(SessionCommand::ExecCapture { reply, .. }) => {
-                                let _ = reply.send(ExecCaptureResult {
-                                    output: "Autonomous capture is supported for SSH and Local sessions".to_string(),
-                                    exit_code: Some(1),
-                                    timed_out: false,
-                                    stopped: false,
-                                });
-                            }
-                            Some(SessionCommand::Close) | None => break,
-                        }
-                    }
-                }
             }
 
             let _ = tokio::task::spawn_blocking(move || session.close()).await;
@@ -1410,6 +1422,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1434,6 +1447,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+may_recover: false,
                         message: format!(
                             "Could not launch local mosh-client (ensure mosh is installed locally): {err}"
                         ),
@@ -1505,6 +1519,7 @@ impl SessionBridge {
                     let _ = event_tx.send(BridgeEvent::Failed {
                         tab_id,
                         pane_id,
+                        may_recover: may_recover(&err),
                         message: err.to_string(),
                     });
                     return;
@@ -1526,173 +1541,188 @@ impl SessionBridge {
 
             loop {
                 tokio::select! {
-                    maybe_ev = ssh.recv_event() => {
-                        match maybe_ev {
-                            Some(SessionEvent::Output(bytes)) => {
-                                if !os_detected {
-                                    if os_detect_buf.len() < 4096 {
-                                        let remaining = 4096 - os_detect_buf.len();
-                                        let chunk = &bytes[..bytes.len().min(remaining)];
-                                        os_detect_buf.push_str(&String::from_utf8_lossy(chunk));
+                                    maybe_ev = ssh.recv_event() => {
+                                        match maybe_ev {
+                                            Some(SessionEvent::Output(bytes)) => {
+                                                if !os_detected {
+                                                    if os_detect_buf.len() < 4096 {
+                                                        let remaining = 4096 - os_detect_buf.len();
+                                                        let chunk = &bytes[..bytes.len().min(remaining)];
+                                                        os_detect_buf.push_str(&String::from_utf8_lossy(chunk));
+                                                    }
+                                                    if let Some(os_key) = crate::os_badge::detect_os_from_banner(&os_detect_buf) {
+                                                        os_detected = true;
+                                                        os_probe_pending = false;
+                                                        if let Some(ref hid) = detect_host_id {
+                                                            if persist_detected_host_os(&store, hid, os_key) {
+                                                                let _ = event_tx.send(BridgeEvent::VaultChanged);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(cap) = active_capture.as_mut() {
+                                                    if cap.on_output_bytes(&bytes) {
+                                                        if let Some(done) = active_capture.take() {
+                                                            done.finish_parsed();
+                                                        }
+                                                    }
+                                                }
+                                                let _ = event_tx.send(BridgeEvent::Output { tab_id, pane_id, bytes });
+                                            }
+                                            Some(SessionEvent::TitleChanged(title)) => {
+                                                let _ = event_tx.send(BridgeEvent::TitleChanged { tab_id, pane_id, title });
+                                            }
+                                            Some(SessionEvent::Exited(code)) => {
+                                                if let Some(cap) = active_capture.take() {
+                                                    cap.finish_interrupted(true, false);
+                                                }
+                                                let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code });
+                                                break;
+                                            }
+                                            Some(SessionEvent::Error(message)) => {
+                                                if let Some(cap) = active_capture.take() {
+                                                    cap.finish_interrupted(true, false);
+                                                }
+                                                let _ = event_tx.send(BridgeEvent::Failed { tab_id, pane_id,
+                may_recover: false, message });
+                                                break;
+                                            }
+                                            None => {
+                                                if let Some(cap) = active_capture.take() {
+                                                    cap.finish_interrupted(true, false);
+                                                }
+                                                let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code: None });
+                                                break;
+                                            }
+                                        }
                                     }
-                                    if let Some(os_key) = crate::os_badge::detect_os_from_banner(&os_detect_buf) {
-                                        os_detected = true;
+                                    _ = async {
+                                        if os_probe_pending && !os_detected {
+                                            tokio::time::sleep_until(os_probe_deadline).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
                                         os_probe_pending = false;
                                         if let Some(ref hid) = detect_host_id {
-                                            if persist_detected_host_os(&store, hid, os_key) {
-                                                let _ = event_tx.send(BridgeEvent::VaultChanged);
+                                            if let Ok(raw) = ssh
+                                                .exec_command(
+                                                    "cat /etc/os-release 2>/dev/null || uname -s 2>/dev/null",
+                                                    Duration::from_secs(3),
+                                                )
+                                                .await
+                                            {
+                                                if let Some(os_key) = crate::os_badge::detect_os_from_os_release(&raw) {
+                                                    os_detected = true;
+                                                    if persist_detected_host_os(&store, hid, os_key) {
+                                                        let _ = event_tx.send(BridgeEvent::VaultChanged);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ = async {
+                                        if active_capture.is_some() {
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        } else {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    } => {
+                                        if let Some(cap) = active_capture.as_ref() {
+                                            let stopped = cap.cancel.load(Ordering::Relaxed);
+                                            let timed_out = tokio::time::Instant::now() >= cap.deadline;
+                                            if stopped || timed_out {
+                                                let _ = ssh.write(b"\x03").await;
+                                                if let Some(done) = active_capture.take() {
+                                                    done.finish_interrupted(stopped, timed_out);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    maybe_cmd = cmd_rx.recv() => {
+                                        match maybe_cmd {
+                                            Some(SessionCommand::Write(bytes)) => {
+                                                if let Err(err) = ssh.write(&bytes).await {
+                                                    // The shell may have ended just before this key.
+                                                    let end = tokio::time::timeout(Duration::from_secs(1), async {
+                                                        while let Some(event) = ssh.recv_event().await {
+                                                            if let SessionEvent::Exited(code) = event {
+                                                                return Some(code);
+                                                            }
+                                                        }
+                                                        None
+                                                    });
+                                                    if let Ok(Some(code)) = end.await {
+                                                        let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code });
+                                                        break;
+                                                    }
+                                                    let _ = event_tx.send(BridgeEvent::Failed {
+                                                        tab_id,
+                                                        pane_id,
+                                                        may_recover: may_recover(&err),
+                message: err.to_string(),
+                                                    });
+                                                    break;
+                                                }
+                                            }
+                                            Some(SessionCommand::Resize(new_size)) => {
+                                                let _ = ssh.resize(new_size).await;
+                                            }
+                                            Some(SessionCommand::FetchMetrics) => {
+                                                let result = match ssh
+                                                    .exec_command(
+                                                        METRICS_COMMAND,
+                                                        std::time::Duration::from_secs(4),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(raw) => Ok(parse_linux_metrics_output(&raw)),
+                                                    Err(err) => Err(err.to_string()),
+                                                };
+                                                let _ = event_tx.send(BridgeEvent::Metrics {
+                                                    tab_id,
+                                                    pane_id,
+                                                    result,
+                                                });
+                                            }
+                                            Some(SessionCommand::ExecCapture {
+                                                command,
+                                                nonce,
+                                                timeout,
+                                                cancel,
+                                                shell_kind,
+                                                reply,
+                                            }) => {
+                                                if let Some(prev) = active_capture.take() {
+                                                    prev.finish_interrupted(true, false);
+                                                }
+                                                let wrapped = CaptureTracker::wrap_command_for_shell(
+                                                    &command,
+                                                    &nonce,
+                                                    shell_kind,
+                                                );
+                                                if let Err(err) = ssh.write(wrapped.as_bytes()).await {
+                                                    let _ = reply.send(ExecCaptureResult {
+                                                        output: err.to_string(),
+                                                        exit_code: Some(1),
+                                                        timed_out: false,
+                                                        stopped: false,
+                                                    });
+                                                } else {
+                                                    active_capture =
+                                                        Some(CaptureTracker::new(nonce, timeout, cancel, reply));
+                                                }
+                                            }
+                                            Some(SessionCommand::Close) | None => {
+                                                if let Some(cap) = active_capture.take() {
+                                                    cap.finish_interrupted(true, false);
+                                                }
+                                                let _ = ssh.close().await;
+                                                break;
                                             }
                                         }
                                     }
                                 }
-                                if let Some(cap) = active_capture.as_mut() {
-                                    if cap.on_output_bytes(&bytes) {
-                                        if let Some(done) = active_capture.take() {
-                                            done.finish_parsed();
-                                        }
-                                    }
-                                }
-                                let _ = event_tx.send(BridgeEvent::Output { tab_id, pane_id, bytes });
-                            }
-                            Some(SessionEvent::TitleChanged(title)) => {
-                                let _ = event_tx.send(BridgeEvent::TitleChanged { tab_id, pane_id, title });
-                            }
-                            Some(SessionEvent::Exited(code)) => {
-                                if let Some(cap) = active_capture.take() {
-                                    cap.finish_interrupted(true, false);
-                                }
-                                let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code });
-                                break;
-                            }
-                            Some(SessionEvent::Error(message)) => {
-                                if let Some(cap) = active_capture.take() {
-                                    cap.finish_interrupted(true, false);
-                                }
-                                let _ = event_tx.send(BridgeEvent::Failed { tab_id, pane_id, message });
-                                break;
-                            }
-                            None => {
-                                if let Some(cap) = active_capture.take() {
-                                    cap.finish_interrupted(true, false);
-                                }
-                                let _ = event_tx.send(BridgeEvent::Exited { tab_id, pane_id, code: None });
-                                break;
-                            }
-                        }
-                    }
-                    _ = async {
-                        if os_probe_pending && !os_detected {
-                            tokio::time::sleep_until(os_probe_deadline).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        os_probe_pending = false;
-                        if let Some(ref hid) = detect_host_id {
-                            if let Ok(raw) = ssh
-                                .exec_command(
-                                    "cat /etc/os-release 2>/dev/null || uname -s 2>/dev/null",
-                                    Duration::from_secs(3),
-                                )
-                                .await
-                            {
-                                if let Some(os_key) = crate::os_badge::detect_os_from_os_release(&raw) {
-                                    os_detected = true;
-                                    if persist_detected_host_os(&store, hid, os_key) {
-                                        let _ = event_tx.send(BridgeEvent::VaultChanged);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ = async {
-                        if active_capture.is_some() {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        if let Some(cap) = active_capture.as_ref() {
-                            let stopped = cap.cancel.load(Ordering::Relaxed);
-                            let timed_out = tokio::time::Instant::now() >= cap.deadline;
-                            if stopped || timed_out {
-                                let _ = ssh.write(b"\x03").await;
-                                if let Some(done) = active_capture.take() {
-                                    done.finish_interrupted(stopped, timed_out);
-                                }
-                            }
-                        }
-                    }
-                    maybe_cmd = cmd_rx.recv() => {
-                        match maybe_cmd {
-                            Some(SessionCommand::Write(bytes)) => {
-                                if let Err(err) = ssh.write(&bytes).await {
-                                    let _ = event_tx.send(BridgeEvent::Failed {
-                                        tab_id,
-                                        pane_id,
-                                        message: err.to_string(),
-                                    });
-                                    break;
-                                }
-                            }
-                            Some(SessionCommand::Resize(new_size)) => {
-                                let _ = ssh.resize(new_size).await;
-                            }
-                            Some(SessionCommand::FetchMetrics) => {
-                                let result = match ssh
-                                    .exec_command(
-                                        METRICS_COMMAND,
-                                        std::time::Duration::from_secs(4),
-                                    )
-                                    .await
-                                {
-                                    Ok(raw) => Ok(parse_linux_metrics_output(&raw)),
-                                    Err(err) => Err(err.to_string()),
-                                };
-                                let _ = event_tx.send(BridgeEvent::Metrics {
-                                    tab_id,
-                                    pane_id,
-                                    result,
-                                });
-                            }
-                            Some(SessionCommand::ExecCapture {
-                                command,
-                                nonce,
-                                timeout,
-                                cancel,
-                                shell_kind,
-                                reply,
-                            }) => {
-                                if let Some(prev) = active_capture.take() {
-                                    prev.finish_interrupted(true, false);
-                                }
-                                let wrapped = CaptureTracker::wrap_command_for_shell(
-                                    &command,
-                                    &nonce,
-                                    shell_kind,
-                                );
-                                if let Err(err) = ssh.write(wrapped.as_bytes()).await {
-                                    let _ = reply.send(ExecCaptureResult {
-                                        output: err.to_string(),
-                                        exit_code: Some(1),
-                                        timed_out: false,
-                                        stopped: false,
-                                    });
-                                } else {
-                                    active_capture =
-                                        Some(CaptureTracker::new(nonce, timeout, cancel, reply));
-                                }
-                            }
-                            Some(SessionCommand::Close) | None => {
-                                if let Some(cap) = active_capture.take() {
-                                    cap.finish_interrupted(true, false);
-                                }
-                                let _ = ssh.close().await;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         });
     }
@@ -2633,6 +2663,7 @@ async fn run_pty_event_loop(
         let _ = event_tx.send(BridgeEvent::Failed {
             tab_id,
             pane_id,
+            may_recover: false,
             message: format!("failed to acquire {label} event receiver"),
         });
         return;
@@ -2651,143 +2682,144 @@ async fn run_pty_event_loop(
 
     loop {
         tokio::select! {
-            maybe_ev = pty_rx.recv() => {
-                if let Some(SessionEvent::Output(ref bytes)) = maybe_ev {
-                    if let Some(window) = window.as_mut() {
-                        window.feed(bytes);
-                    }
-                    if let Some(cap) = active_capture.as_mut() {
-                        if cap.on_output_bytes(bytes) {
-                            if let Some(done) = active_capture.take() {
-                                done.finish_parsed();
+                    maybe_ev = pty_rx.recv() => {
+                        if let Some(SessionEvent::Output(ref bytes)) = maybe_ev {
+                            if let Some(window) = window.as_mut() {
+                                window.feed(bytes);
+                            }
+                            if let Some(cap) = active_capture.as_mut() {
+                                if cap.on_output_bytes(bytes) {
+                                    if let Some(done) = active_capture.take() {
+                                        done.finish_parsed();
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if !forward_session_event(&event_tx, tab_id, pane_id, maybe_ev) {
-                    if let Some(cap) = active_capture.take() {
-                        cap.finish_interrupted(true, false);
-                    }
-                    break;
-                }
-            }
-            _ = async {
-                if active_capture.is_some() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if let Some(cap) = active_capture.as_ref() {
-                    let stopped = cap.cancel.load(Ordering::Relaxed);
-                    let timed_out = tokio::time::Instant::now() >= cap.deadline;
-                    if stopped || timed_out {
-                        let _ = pty.write(b"\x03");
-                        if let Some(done) = active_capture.take() {
-                            done.finish_interrupted(stopped, timed_out);
-                        }
-                    }
-                }
-            }
-            maybe_cmd = cmd_rx.recv() => {
-                match maybe_cmd {
-                    Some(SessionCommand::Write(bytes)) => {
-                        if let Err(err) = pty.write(&bytes) {
-                            let _ = event_tx.send(BridgeEvent::Failed {
-                                tab_id,
-                                pane_id,
-                                message: err.to_string(),
-                            });
+                        if !forward_session_event(&event_tx, tab_id, pane_id, maybe_ev) {
+                            if let Some(cap) = active_capture.take() {
+                                cap.finish_interrupted(true, false);
+                            }
                             break;
                         }
                     }
-                    Some(SessionCommand::Resize(new_size)) => {
-                        size = new_size;
-                        if let Some(window) = window.as_mut() {
-                            window.resize(new_size);
-                        }
-                        if let Some(cap) = active_capture.as_mut() {
-                            cap.resize(new_size);
-                        }
-                        let _ = pty.resize(new_size);
-                    }
-                    Some(SessionCommand::FetchMetrics) => {
-                        if label == "PTY" {
-                            let tx = event_tx.clone();
-                            tokio::spawn(async move {
-                                let res = collect_local_host_metrics().await;
-                                let _ = tx.send(BridgeEvent::Metrics {
-                                    tab_id,
-                                    pane_id,
-                                    result: res,
-                                });
-                            });
+                    _ = async {
+                        if active_capture.is_some() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         } else {
-                            let _ = event_tx.send(BridgeEvent::Metrics {
-                                tab_id,
-                                pane_id,
-                                result: Err(
-                                    "Server Health Dashboard is supported for SSH and Local sessions"
-                                        .to_string(),
-                                ),
-                            });
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Some(cap) = active_capture.as_ref() {
+                            let stopped = cap.cancel.load(Ordering::Relaxed);
+                            let timed_out = tokio::time::Instant::now() >= cap.deadline;
+                            if stopped || timed_out {
+                                let _ = pty.write(b"\x03");
+                                if let Some(done) = active_capture.take() {
+                                    done.finish_interrupted(stopped, timed_out);
+                                }
+                            }
                         }
                     }
-                    Some(SessionCommand::ExecCapture {
-                        command,
-                        nonce,
-                        timeout,
-                        cancel,
-                        shell_kind,
-                        reply,
-                    }) => {
-                        if label == "PTY" {
-                            if let Some(prev) = active_capture.take() {
-                                prev.finish_interrupted(true, false);
-                            }
-                            let wrapped = CaptureTracker::wrap_command_for_shell(
-                                &command,
-                                &nonce,
-                                shell_kind,
-                            );
-                            if let Err(err) = pty.write(wrapped.as_bytes()) {
-                                let _ = reply.send(ExecCaptureResult {
-                                    output: err.to_string(),
-                                    exit_code: Some(1),
-                                    timed_out: false,
-                                    stopped: false,
-                                });
-                            } else {
-                                let tracker = CaptureTracker::new(nonce, timeout, cancel, reply);
-                                active_capture = Some(if shell_kind.redraws_screen() {
-                                    let cursor = window.as_ref().map_or((0, 0), |window| {
-                                        let cursor = window.snapshot().cursor;
-                                        (cursor.row, cursor.col)
+                    maybe_cmd = cmd_rx.recv() => {
+                        match maybe_cmd {
+                            Some(SessionCommand::Write(bytes)) => {
+                                if let Err(err) = pty.write(&bytes) {
+                                    let _ = event_tx.send(BridgeEvent::Failed {
+                                        tab_id,
+                                        pane_id,
+                                        may_recover: may_recover(&err),
+        message: err.to_string(),
                                     });
-                                    tracker.on_screen(size, cursor)
-                                } else {
-                                    tracker
-                                });
+                                    break;
+                                }
                             }
-                        } else {
-                            let _ = reply.send(ExecCaptureResult {
-                                output: "Autonomous capture is supported for SSH and Local sessions"
-                                    .to_string(),
-                                exit_code: Some(1),
-                                timed_out: false,
-                                stopped: false,
-                            });
+                            Some(SessionCommand::Resize(new_size)) => {
+                                size = new_size;
+                                if let Some(window) = window.as_mut() {
+                                    window.resize(new_size);
+                                }
+                                if let Some(cap) = active_capture.as_mut() {
+                                    cap.resize(new_size);
+                                }
+                                let _ = pty.resize(new_size);
+                            }
+                            Some(SessionCommand::FetchMetrics) => {
+                                if label == "PTY" {
+                                    let tx = event_tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = collect_local_host_metrics().await;
+                                        let _ = tx.send(BridgeEvent::Metrics {
+                                            tab_id,
+                                            pane_id,
+                                            result: res,
+                                        });
+                                    });
+                                } else {
+                                    let _ = event_tx.send(BridgeEvent::Metrics {
+                                        tab_id,
+                                        pane_id,
+                                        result: Err(
+                                            "Server Health Dashboard is supported for SSH and Local sessions"
+                                                .to_string(),
+                                        ),
+                                    });
+                                }
+                            }
+                            Some(SessionCommand::ExecCapture {
+                                command,
+                                nonce,
+                                timeout,
+                                cancel,
+                                shell_kind,
+                                reply,
+                            }) => {
+                                if label == "PTY" {
+                                    if let Some(prev) = active_capture.take() {
+                                        prev.finish_interrupted(true, false);
+                                    }
+                                    let wrapped = CaptureTracker::wrap_command_for_shell(
+                                        &command,
+                                        &nonce,
+                                        shell_kind,
+                                    );
+                                    if let Err(err) = pty.write(wrapped.as_bytes()) {
+                                        let _ = reply.send(ExecCaptureResult {
+                                            output: err.to_string(),
+                                            exit_code: Some(1),
+                                            timed_out: false,
+                                            stopped: false,
+                                        });
+                                    } else {
+                                        let tracker = CaptureTracker::new(nonce, timeout, cancel, reply);
+                                        active_capture = Some(if shell_kind.redraws_screen() {
+                                            let cursor = window.as_ref().map_or((0, 0), |window| {
+                                                let cursor = window.snapshot().cursor;
+                                                (cursor.row, cursor.col)
+                                            });
+                                            tracker.on_screen(size, cursor)
+                                        } else {
+                                            tracker
+                                        });
+                                    }
+                                } else {
+                                    let _ = reply.send(ExecCaptureResult {
+                                        output: "Autonomous capture is supported for SSH and Local sessions"
+                                            .to_string(),
+                                        exit_code: Some(1),
+                                        timed_out: false,
+                                        stopped: false,
+                                    });
+                                }
+                            }
+                            Some(SessionCommand::Close) | None => {
+                                if let Some(cap) = active_capture.take() {
+                                    cap.finish_interrupted(true, false);
+                                }
+                                break;
+                            }
                         }
-                    }
-                    Some(SessionCommand::Close) | None => {
-                        if let Some(cap) = active_capture.take() {
-                            cap.finish_interrupted(true, false);
-                        }
-                        break;
                     }
                 }
-            }
-        }
     }
 
     // Closing waits for the reader, which may be waiting for room in this channel.
@@ -2858,6 +2890,7 @@ fn forward_session_event(
             let _ = event_tx.send(BridgeEvent::Failed {
                 tab_id,
                 pane_id,
+                may_recover: false,
                 message,
             });
             false

@@ -848,6 +848,7 @@ async fn open_pty_shell_session(
 
     let reader_task = tokio::spawn(async move {
         let mut exit_code: Option<i32> = None;
+        let mut closed = false;
         while let Some(msg) = read_half.wait().await {
             match msg {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
@@ -858,12 +859,22 @@ async fn open_pty_shell_session(
                 ChannelMsg::ExitStatus { exit_status } => {
                     exit_code = i32::try_from(exit_status).ok();
                 }
-                ChannelMsg::Close => break,
+                ChannelMsg::Close => {
+                    closed = true;
+                    break;
+                }
                 ChannelMsg::Eof => {}
                 _ => {}
             }
         }
-        let _ = tx.send(SessionEvent::Exited(exit_code)).await;
+        // A server closes the channel when the shell ends. Without that, the network or
+        // the server is gone.
+        let end = if closed || exit_code.is_some() {
+            SessionEvent::Exited(exit_code)
+        } else {
+            SessionEvent::Error("The connection was lost".to_string())
+        };
+        let _ = tx.send(end).await;
     });
 
     Ok(SshSession {

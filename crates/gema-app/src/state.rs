@@ -270,6 +270,34 @@ pub struct RemoteTab {
 const CLIPBOARD_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl RemoteTab {
+    fn new(
+        id: u64,
+        desktop: &RemoteDesktop,
+        status: RemoteStatus,
+        input_tx: mpsc::UnboundedSender<RemoteInput>,
+    ) -> Self {
+        Self {
+            id,
+            protocol: desktop.protocol,
+            remote_id: desktop.id.clone(),
+            title: desktop.label.clone(),
+            status,
+            framebuffer: gema_remote::Framebuffer::new(),
+            image: crate::remote::TiledImage::default(),
+            dirty: false,
+            input_tx,
+            clipboard_sync: false,
+            last_clipboard: None,
+            held_input: None,
+            fit_to_window: false,
+            viewport: (0, 0),
+            last_fit_request: None,
+            pending_fit: None,
+            pointer: None,
+            last_upload: None,
+        }
+    }
+
     /// Sends any input held back for the clipboard, in its original order.
     fn release_held_input(&mut self) {
         for input in self.held_input.take().into_iter().flat_map(|(_, v)| v) {
@@ -2144,6 +2172,8 @@ pub enum PaneStatus {
     Connected,
     Failed(String),
     Exited(Option<i32>),
+    /// From last time. Connects when it is shown.
+    Waiting,
 }
 
 pub const COMMAND_PALETTE_INPUT_ID: &str = "gema-command-palette-input";
@@ -2829,6 +2859,10 @@ pub struct PaneSession {
     pub connection_logs: Vec<String>,
     pub ever_ready: bool,
     pub reconnecting: bool,
+    pub retry: Option<crate::reconnect::Retry>,
+    pub connected_at: Option<Instant>,
+    /// Runs one command instead of a shell, so it is not opened again next time.
+    pub runs_command: bool,
 }
 
 impl PaneSession {
@@ -2867,6 +2901,9 @@ impl PaneSession {
             connection_logs,
             ever_ready,
             reconnecting: false,
+            retry: None,
+            connected_at: None,
+            runs_command: false,
         }
     }
 }
@@ -2906,6 +2943,7 @@ impl SessionTab {
             return match pane.status {
                 PaneStatus::Connected => palette.ok,
                 PaneStatus::Connecting(_) => palette.warn,
+                PaneStatus::Waiting => palette.fg_muted,
                 PaneStatus::Failed(_) | PaneStatus::Exited(_) => palette.danger,
             };
         }
@@ -3242,6 +3280,8 @@ pub enum Message {
     SettingsKeepaliveInput(String),
     SettingsTimeoutInput(String),
     SetLogSessions(bool),
+    SetAutoReconnect(bool),
+    SetRestoreTabs(bool),
     SettingsLogRetentionInput(String),
     SettingsMaxLogSizeInput(String),
     CommitTerminalSettings,
@@ -3338,6 +3378,9 @@ pub enum Message {
     SelectTerminalDrawerTab(TerminalDrawerTab),
     InsertCommandInActivePane(String),
     ReconnectPane(u64, u64),
+    /// Gives up on a lost connection.
+    StopRetrying(u64, u64),
+    RetryTick,
     PaneClicked(u64, pane_grid::Pane),
     PaneDragged(u64, pane_grid::DragEvent),
     PaneResized(u64, pane_grid::ResizeEvent),
@@ -3757,9 +3800,11 @@ pub struct GemaApp {
     pub sessions: Vec<SessionTab>,
     pub open_log_tabs: Vec<OpenLogTab>,
     pub remote_tabs: Vec<RemoteTab>,
+    /// State of the tabs when they were last saved.
+    pub(crate) saved_tabs_mark: u64,
     next_toast_id: u64,
-    next_tab_id: u64,
-    next_pane_id: u64,
+    pub(crate) next_tab_id: u64,
+    pub(crate) next_pane_id: u64,
 }
 
 #[cfg(not(test))]
@@ -4002,11 +4047,13 @@ impl GemaApp {
             sessions: Vec::new(),
             open_log_tabs: Vec::new(),
             remote_tabs: Vec::new(),
+            saved_tabs_mark: 0,
             next_toast_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
         };
         app.refresh_vault();
+        app.restore_open_tabs();
         #[cfg(not(test))]
         cleanup_stale_browser_profiles();
         (app, Task::none())
@@ -4325,6 +4372,9 @@ impl GemaApp {
                     .map(|_| Message::AutopilotTick),
             );
         }
+        if self.any_pane_waits_to_retry() {
+            subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::RetryTick));
+        }
         if !self.toasts.is_empty() {
             subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::ToastTick));
         }
@@ -4443,6 +4493,13 @@ impl GemaApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.connect_waiting_panes();
+        self.remember_open_tabs();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => {}
             Message::WindowResized(width) => {
@@ -5556,6 +5613,8 @@ impl GemaApp {
             | Message::SettingsKeepaliveInput(_)
             | Message::SettingsTimeoutInput(_)
             | Message::SetLogSessions(_)
+            | Message::SetAutoReconnect(_)
+            | Message::SetRestoreTabs(_)
             | Message::SettingsLogRetentionInput(_)
             | Message::SettingsMaxLogSizeInput(_)
             | Message::SetTerminalAutocomplete(_)
@@ -5645,6 +5704,8 @@ impl GemaApp {
             | Message::SelectTerminalDrawerTab(_)
             | Message::InsertCommandInActivePane(_)
             | Message::ReconnectPane(_, _)
+            | Message::StopRetrying(_, _)
+            | Message::RetryTick
             | Message::PaneClicked(_, _)
             | Message::PaneDragged(_, _)
             | Message::PaneResized(_, _)
@@ -6154,28 +6215,30 @@ impl GemaApp {
             return;
         };
         self.next_tab_id += 1;
-        self.remote_tabs.push(RemoteTab {
+        self.remote_tabs.push(RemoteTab::new(
             id,
-            protocol: desktop.protocol,
-            remote_id: remote_id.to_string(),
-            title: desktop.label,
-            status: RemoteStatus::Connecting,
-            framebuffer: gema_remote::Framebuffer::new(),
-            image: crate::remote::TiledImage::default(),
-            dirty: false,
+            &desktop,
+            RemoteStatus::Connecting,
             input_tx,
-            clipboard_sync: false,
-            last_clipboard: None,
-            held_input: None,
-            fit_to_window: false,
-            viewport: (0, 0),
-            last_fit_request: None,
-            pending_fit: None,
-            pointer: None,
-            last_upload: None,
-        });
+        ));
         self.terminal_keyboard_focused = false;
         self.active_tab = ActiveTab::Remote(id);
+    }
+
+    /// A tab from last time. The user starts it with its Reconnect button.
+    pub(crate) fn restore_remote_desktop(&mut self, remote_id: &str) {
+        let Some(desktop) = self.remote_desktops.iter().find(|d| d.id == remote_id) else {
+            return;
+        };
+        let (input_tx, _) = mpsc::unbounded_channel();
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.remote_tabs.push(RemoteTab::new(
+            id,
+            desktop,
+            RemoteStatus::Disconnected,
+            input_tx,
+        ));
     }
 
     /// Restarts a dropped or failed session in the same tab. Does nothing while
@@ -7180,6 +7243,15 @@ impl GemaApp {
             Message::SettingsScrollbackInput(v) => self.data_draft.scrollback_input = v,
             Message::SettingsKeepaliveInput(v) => self.data_draft.keepalive_input = v,
             Message::SettingsTimeoutInput(v) => self.data_draft.timeout_input = v,
+            Message::SetAutoReconnect(enabled) => {
+                self.apply_settings_update(|s| s.auto_reconnect = enabled);
+            }
+            Message::SetRestoreTabs(enabled) => {
+                self.apply_settings_update(|s| s.restore_tabs = enabled);
+                if !enabled {
+                    self.forget_open_tabs();
+                }
+            }
             Message::SetLogSessions(enabled) => {
                 self.apply_settings_update(|s| s.log_sessions = enabled);
             }
@@ -8118,6 +8190,7 @@ impl GemaApp {
         else {
             return;
         };
+        self.stop_retrying(tab_id, pane_id);
         self.reconnect_pane(tab_id, pane_id);
     }
 
@@ -8694,7 +8767,10 @@ impl GemaApp {
                     );
                 }
             }
+            Message::RetryTick => self.retry_due_panes(Instant::now()),
+            Message::StopRetrying(tab_id, pane_id) => self.stop_retrying(tab_id, pane_id),
             Message::ReconnectPane(tab_id, pane_id) => {
+                self.stop_retrying(tab_id, pane_id);
                 self.reconnect_pane(tab_id, pane_id);
             }
             Message::PaneClicked(tab_id, pane) => {
@@ -9101,7 +9177,7 @@ impl GemaApp {
         }
     }
 
-    fn reconnect_pane(&mut self, tab_id: u64, pane_id: u64) {
+    pub(crate) fn reconnect_pane(&mut self, tab_id: u64, pane_id: u64) {
         let mut stale_logger = None;
         self.update_pane_session(tab_id, pane_id, |pane| {
             stale_logger = pane.logger.take();
@@ -9155,11 +9231,10 @@ impl GemaApp {
                         telnet_cfg.host, telnet_cfg.port
                     );
                     self.update_pane_session(tab_id, pane_id, |pane| {
-                        pane.status = PaneStatus::Connecting(ConnectionProgress {
+                        pane.show_connecting(ConnectionProgress {
                             step: ConnectionStep::Connecting,
                             message: connect_msg,
                         });
-                        pane.cmd_tx = None;
                         pane.startup_snippet_id = None;
                         pane.backspace = backspace;
                     });
@@ -9191,16 +9266,10 @@ impl GemaApp {
                     )
                 };
                 self.update_pane_session(tab_id, pane_id, |pane| {
-                    pane.connection_logs.push(connect_msg.clone());
-                    if pane.ever_ready {
-                        pane.reconnecting = true;
-                    } else {
-                        pane.status = PaneStatus::Connecting(ConnectionProgress {
-                            step: ConnectionStep::Connecting,
-                            message: connect_msg,
-                        });
-                    }
-                    pane.cmd_tx = None;
+                    pane.show_connecting(ConnectionProgress {
+                        step: ConnectionStep::Connecting,
+                        message: connect_msg,
+                    });
                     pane.startup_snippet_id = startup_snippet;
                     pane.backspace = backspace;
                 });
@@ -9232,11 +9301,10 @@ impl GemaApp {
                 username,
             } => {
                 self.update_pane_session(tab_id, pane_id, |pane| {
-                    pane.status = PaneStatus::Connecting(ConnectionProgress {
+                    pane.show_connecting(ConnectionProgress {
                         step: ConnectionStep::Connecting,
                         message: format!("Reconnecting to Telnet {host}:{port}…"),
                     });
-                    pane.cmd_tx = None;
                 });
                 self.bridge.spawn_telnet(
                     tab_id,
@@ -9256,14 +9324,13 @@ impl GemaApp {
             }
             SessionTarget::Serial(config) => {
                 self.update_pane_session(tab_id, pane_id, |pane| {
-                    pane.status = PaneStatus::Connecting(ConnectionProgress {
+                    pane.show_connecting(ConnectionProgress {
                         step: ConnectionStep::Connecting,
                         message: format!(
                             "Reopening serial port {} @ {} baud…",
                             config.path, config.baud_rate
                         ),
                     });
-                    pane.cmd_tx = None;
                 });
                 self.bridge.spawn_serial(tab_id, pane_id, config);
             }
@@ -9287,7 +9354,7 @@ impl GemaApp {
                 );
                 let known_hosts = self.store.find_known_hosts(&host, port).unwrap_or_default();
                 self.update_pane_session(tab_id, pane_id, |pane| {
-                    pane.status = PaneStatus::Connecting(ConnectionProgress {
+                    pane.show_connecting(ConnectionProgress {
                         step: ConnectionStep::Connecting,
                         message: if is_mosh {
                             format!("Reconnecting Mosh to {host}:{port}…")
@@ -9295,7 +9362,6 @@ impl GemaApp {
                             format!("Reconnecting to {host}:{port}")
                         },
                     });
-                    pane.cmd_tx = None;
                 });
                 let connection = ResolvedConnection {
                     host,
@@ -9618,6 +9684,7 @@ impl GemaApp {
                     pane.status = PaneStatus::Connected;
                     pane.ever_ready = true;
                     pane.reconnecting = false;
+                    pane.connected_at = Some(Instant::now());
                     pane.connection_logs
                         .push("Interactive shell ready".to_string());
                     let _ = cmd_tx.send(SessionCommand::Resize(pane.last_size));
@@ -9706,6 +9773,8 @@ impl GemaApp {
                 let mut finished_logger = None;
                 self.update_pane_session(tab_id, pane_id, |pane| {
                     pane.cmd_tx = None;
+                    pane.reconnecting = false;
+                    pane.retry = None;
                     pane.status = PaneStatus::Exited(code);
                     let notice = format!("\r\n[Session exited with status {:?}]\r\n", code);
                     if let Some(logger) = &pane.logger {
@@ -9728,14 +9797,21 @@ impl GemaApp {
                 tab_id,
                 pane_id,
                 message,
+                may_recover,
             } => {
                 self.stop_share_for_pane(pane_id);
+                let retried =
+                    self.retry_later(tab_id, pane_id, &message, may_recover, Instant::now());
                 let mut finished_logger = None;
                 self.update_pane_session(tab_id, pane_id, |pane| {
+                    finished_logger = pane.logger.take();
+                    if retried {
+                        return;
+                    }
                     pane.cmd_tx = None;
                     pane.reconnecting = false;
+                    pane.retry = None;
                     pane.connection_logs.push(format!("Error: {message}"));
-                    finished_logger = pane.logger.take();
                     pane.status = PaneStatus::Failed(message);
                 });
                 if let Some(mut logger) = finished_logger {
@@ -10924,7 +11000,7 @@ impl GemaApp {
         out
     }
 
-    fn update_pane_session(
+    pub(crate) fn update_pane_session(
         &mut self,
         tab_id: u64,
         pane_id: u64,
@@ -14955,12 +15031,13 @@ impl GemaApp {
                 let pane_id = self.next_pane_id;
                 self.next_pane_id += 1;
 
-                let pane_session = PaneSession::new(
+                let mut pane_session = PaneSession::new(
                     pane_id,
                     title.clone(),
                     SessionTarget::Local,
                     PaneStatus::Connected,
                 );
+                pane_session.runs_command = true;
                 self.bridge.spawn_local_pty_command(
                     tab_id,
                     pane_id,
@@ -19975,11 +20052,11 @@ fn slice_scrollback_with_filter(raw: &str, lines: usize, filter: Option<&str>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    fn test_app() -> GemaApp {
+    pub(crate) fn test_app() -> GemaApp {
         let store = Arc::new(
             VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("mem"),
         );

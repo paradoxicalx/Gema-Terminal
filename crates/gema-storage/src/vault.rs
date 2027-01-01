@@ -79,6 +79,8 @@ pub struct VaultStore {
     secrets: Arc<dyn SecretStore>,
 }
 
+const OPEN_TABS: &str = "openTabs";
+
 impl VaultStore {
     /// Opens or creates a file-backed Vault database with `0700` dir and `0600` file permissions.
     pub fn open(path: &Path, secrets: Arc<dyn SecretStore>) -> Result<Self, GemaError> {
@@ -857,6 +859,33 @@ impl VaultStore {
             .map_err(map_sql_err)?;
         }
         tx.commit().map_err(map_sql_err)
+    }
+
+    /// The tabs that were open last time, in the format of the app. Kept beside the
+    /// settings, but not a part of them: exports do not contain it.
+    pub fn get_open_tabs(&self) -> Result<Option<String>, GemaError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [OPEN_TABS],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)
+    }
+
+    pub fn set_open_tabs(&self, tabs: Option<&str>) -> Result<(), GemaError> {
+        let conn = self.lock_conn()?;
+        match tabs {
+            Some(tabs) => conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![OPEN_TABS, tabs],
+            ),
+            None => conn.execute("DELETE FROM settings WHERE key = ?1", [OPEN_TABS]),
+        }
+        .map_err(map_sql_err)?;
+        Ok(())
     }
 
     pub fn has_ai_api_key(&self) -> bool {

@@ -1,5 +1,6 @@
 //! Native Serial / UART port enumeration and async-bridged session I/O.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ const READ_CHUNK_SIZE: usize = 4 * 1024;
 const PORT_READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Serial frame data bits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SerialDataBits {
     Five,
     Six,
@@ -55,7 +56,7 @@ impl fmt::Display for SerialDataBits {
 }
 
 /// Serial frame stop bits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SerialStopBits {
     #[default]
     One,
@@ -91,7 +92,7 @@ impl fmt::Display for SerialStopBits {
 }
 
 /// Serial frame parity bit configuration.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SerialParity {
     #[default]
     None,
@@ -122,7 +123,7 @@ impl fmt::Display for SerialParity {
 }
 
 /// Serial line flow control mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SerialFlowControl {
     #[default]
     None,
@@ -166,7 +167,7 @@ impl fmt::Display for SerialPortInfo {
 }
 
 /// Configuration for opening a [`SerialSession`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerialConfig {
     pub path: String,
     pub baud_rate: u32,

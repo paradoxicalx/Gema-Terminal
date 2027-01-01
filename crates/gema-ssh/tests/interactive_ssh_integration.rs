@@ -588,3 +588,61 @@ async fn a_saved_certificate_logs_in_where_only_its_authority_is_known() {
     session.close().await.expect("close");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_lost_connection_is_not_reported_as_the_end_of_the_shell() {
+    // Forwards to the server until it is told to cut the line.
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "ops".to_string(),
+        password: Some("pw".to_string()),
+        ..Default::default()
+    })
+    .await
+    .expect("server");
+    let target = server.addr();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let port = listener.local_addr().expect("address").port();
+    let line = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.expect("accept");
+        let mut server = tokio::net::TcpStream::connect(target)
+            .await
+            .expect("server");
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    let store =
+        Arc::new(VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("store"));
+    let mut session = SshSession::connect_interactive(
+        SshInteractiveConfig {
+            connection: base_connection("127.0.0.1", port, Some("ops")),
+            secrets: ResolvedSecrets {
+                password: Some(Zeroizing::new("pw".to_string())),
+                ..ResolvedSecrets::default()
+            },
+            known_hosts: Vec::new(),
+            keepalive_seconds: 30,
+            timeout_seconds: 10,
+            term_size: Default::default(),
+            channel_capacity: 64,
+            progress_tx: None,
+            agent: None,
+        },
+        MockPrompter::new(store, HostKeyDecision::Accept),
+    )
+    .await
+    .expect("connect");
+
+    line.abort();
+    let end = loop {
+        match timeout(Duration::from_secs(5), session.recv_event())
+            .await
+            .expect("in time")
+        {
+            Some(SessionEvent::Output(_) | SessionEvent::TitleChanged(_)) => {}
+            end => break end,
+        }
+    };
+    assert!(matches!(end, Some(SessionEvent::Error(_))), "{end:?}");
+    server.shutdown().await;
+}

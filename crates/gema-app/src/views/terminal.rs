@@ -2,6 +2,8 @@
 //! split target picker popover, translucent orange BroadcastBar, floating top-right Find overlay,
 //! 1-bar icon-only 5-tab TerminalDrawer, dialog_shell PromptDialog modals, and flip-above Autocomplete.
 
+use std::time::Instant;
+
 use gema_ssh::ConnectionStep;
 use gema_sync::share::ShareAccessMode;
 use iced::widget::pane_grid::{self, Axis, PaneGrid};
@@ -87,7 +89,7 @@ pub fn view_session_tab<'a>(
                 PaneStatus::Connected => palette.ok,
                 PaneStatus::Connecting(_) => palette.warn,
                 PaneStatus::Failed(_) => palette.danger,
-                PaneStatus::Exited(_) => palette.fg_muted,
+                PaneStatus::Exited(_) | PaneStatus::Waiting => palette.fg_muted,
             };
             let title_row = container(
                 row![
@@ -825,7 +827,7 @@ fn view_pane_body_inner<'a>(
                 })
                 .into()
         }
-        PaneStatus::Connected | PaneStatus::Exited(_) => {
+        PaneStatus::Connected | PaneStatus::Exited(_) | PaneStatus::Waiting => {
             let tab_id = tab.id;
             let term_kbd_focused = app.terminal_receives_keyboard(is_focused, session.find.open);
             let show_autocomplete = term_kbd_focused
@@ -885,7 +887,51 @@ fn view_pane_body_inner<'a>(
                 .height(Length::Fill)
                 .push(term_layer);
 
-            if session.reconnecting {
+            if let Some(at) = session.retry.and_then(|retry| retry.at) {
+                let seconds = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                let banner = container(
+                    row![
+                        icons::icon(icons::ALERT_TRIANGLE, 14.0, palette.warn),
+                        text(format!("Connection lost. Trying again in {seconds} s"))
+                            .size(12.5)
+                            .font(FONT_MEDIUM)
+                            .color(palette.fg)
+                            .width(Length::Fill),
+                        pill_btn(
+                            Some(icons::REFRESH),
+                            "Try now",
+                            palette.primary_btn,
+                            palette.primary_btn_hover,
+                            Color::WHITE,
+                            Color::TRANSPARENT,
+                            Message::ReconnectPane(tab_id, session.id),
+                        ),
+                        pill_btn(
+                            None,
+                            "Stop",
+                            palette.bg_input,
+                            palette.hover,
+                            palette.fg,
+                            palette.border,
+                            Message::StopRetrying(tab_id, session.id),
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 14])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(palette.bg_elev)),
+                    border: Border {
+                        width: 1.0,
+                        color: palette.border,
+                        radius: 0.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+                col = col.push(banner);
+            } else if session.reconnecting {
                 let recon_banner = container(
                     row![
                         icons::icon(icons::REFRESH, 13.5, palette.accent),
@@ -1316,6 +1362,7 @@ fn view_terminal_drawer<'a>(
                         PaneStatus::Connecting(_) => ("Connecting", palette.warn),
                         PaneStatus::Failed(_) => ("Failed", palette.danger),
                         PaneStatus::Exited(_) => ("Exited", palette.fg_muted),
+                        PaneStatus::Waiting => ("Not connected", palette.fg_muted),
                     };
                     (p.title.as_str(), kind, st, col)
                 }
