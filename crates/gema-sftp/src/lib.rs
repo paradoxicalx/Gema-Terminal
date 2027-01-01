@@ -16,4 +16,8 @@ pub use policy::{
     assert_local_open_allowed, assert_local_read_allowed, assert_local_write_allowed,
     canonicalize_with_ancestor, resolve_local_path, PathPolicyContext,
 };
-pub use transfer::{run_transfer, TransferDirection, TransferProgress, TransferState};
+pub use russh_sftp::client::SftpSession;
+pub use transfer::{
+    run_transfer, OnExisting, TransferDirection, TransferJob, TransferProgress, TransferSide,
+    TransferState,
+};

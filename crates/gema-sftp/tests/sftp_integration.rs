@@ -9,8 +9,8 @@ use gema_core::credentials::{ResolvedConnection, ResolvedSecrets};
 use gema_core::domain::{BackspaceMode, KnownHostEntry};
 use gema_core::{HostKeyDecision, TermSize};
 use gema_sftp::{
-    run_transfer, EntryKind, PathPolicyContext, RemoteSftpClient, TransferDirection,
-    TransferProgress, TransferState,
+    run_transfer, EntryKind, OnExisting, PathPolicyContext, RemoteSftpClient, TransferDirection,
+    TransferJob, TransferProgress, TransferSide, TransferState,
 };
 use gema_ssh::test_server::{SftpSubsystemHook, TestSshServer, TestSshServerConfig};
 use gema_ssh::{
@@ -498,12 +498,14 @@ async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
     let events_cb = Arc::clone(&events);
     let cancel = Arc::new(AtomicBool::new(false));
     let up_res = run_transfer(
-        client.sftp_session(),
-        "tx-up".into(),
-        TransferDirection::Upload,
-        src_local.clone(),
-        "/big.bin".into(),
-        ctx.clone(),
+        job(
+            &client,
+            TransferDirection::Upload,
+            &src_local,
+            "/big.bin",
+            &ctx,
+            OnExisting::Replace,
+        ),
         cancel,
         move |p| {
             events_cb.lock().unwrap().push(p);
@@ -516,12 +518,14 @@ async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
     // 2) Download back cleanly
     let dst_local = work_dir.join("downloaded.bin");
     let down_res = run_transfer(
-        client.sftp_session(),
-        "tx-down".into(),
-        TransferDirection::Download,
-        dst_local.clone(),
-        "/big.bin".into(),
-        ctx.clone(),
+        job(
+            &client,
+            TransferDirection::Download,
+            &dst_local,
+            "/big.bin",
+            &ctx,
+            OnExisting::Replace,
+        ),
         Arc::new(AtomicBool::new(false)),
         |_| {},
     )
@@ -533,12 +537,14 @@ async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
     let cancelled_local = work_dir.join("cancelled.bin");
     let cancel_flag = Arc::new(AtomicBool::new(true));
     let cancel_res = run_transfer(
-        client.sftp_session(),
-        "tx-cancel".into(),
-        TransferDirection::Download,
-        cancelled_local.clone(),
-        "/big.bin".into(),
-        ctx.clone(),
+        job(
+            &client,
+            TransferDirection::Download,
+            &cancelled_local,
+            "/big.bin",
+            &ctx,
+            OnExisting::Replace,
+        ),
         cancel_flag,
         |_| {},
     )
@@ -548,12 +554,14 @@ async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
 
     // 4) Policy violation: uploading ~/.ssh/id_ed25519 or downloading to ~/.bashrc fails
     let bad_up = run_transfer(
-        client.sftp_session(),
-        "tx-bad-up".into(),
-        TransferDirection::Upload,
-        ssh_dir.join("id_ed25519"),
-        "/leaked".into(),
-        ctx.clone(),
+        job(
+            &client,
+            TransferDirection::Upload,
+            &ssh_dir.join("id_ed25519"),
+            "/leaked",
+            &ctx,
+            OnExisting::Replace,
+        ),
         Arc::new(AtomicBool::new(false)),
         |_| {},
     )
@@ -562,12 +570,14 @@ async fn sftp_transfer_upload_download_progress_cancel_and_path_policy() {
     assert!(!remote_root.path().join("leaked").exists());
 
     let bad_down = run_transfer(
-        client.sftp_session(),
-        "tx-bad-down".into(),
-        TransferDirection::Download,
-        home.join(".bashrc"),
-        "/big.bin".into(),
-        ctx,
+        job(
+            &client,
+            TransferDirection::Download,
+            &home.join(".bashrc"),
+            "/big.bin",
+            &ctx,
+            OnExisting::Replace,
+        ),
         Arc::new(AtomicBool::new(false)),
         |_| {},
     )
@@ -647,6 +657,28 @@ async fn connect_to(remote_root: &Path) -> (TestSshServer, RemoteSftpClient) {
     (server, client)
 }
 
+fn job(
+    client: &RemoteSftpClient,
+    direction: TransferDirection,
+    local: &Path,
+    remote: &str,
+    ctx: &PathPolicyContext,
+    existing: OnExisting,
+) -> TransferJob {
+    let local = TransferSide::Local(local.to_path_buf(), ctx.clone());
+    let remote = TransferSide::Remote(remote.into(), client.sftp_session());
+    let (from, to) = match direction {
+        TransferDirection::Upload => (local, remote),
+        _ => (remote, local),
+    };
+    TransferJob {
+        id: "tx".into(),
+        from,
+        to,
+        existing,
+    }
+}
+
 async fn transfer(
     client: &RemoteSftpClient,
     direction: TransferDirection,
@@ -655,17 +687,116 @@ async fn transfer(
     ctx: &PathPolicyContext,
     cancelled: bool,
 ) -> TransferProgress {
-    run_transfer(
-        client.sftp_session(),
-        "tx".into(),
-        direction,
-        local.to_path_buf(),
-        remote.into(),
-        ctx.clone(),
-        Arc::new(AtomicBool::new(cancelled)),
-        |_| {},
-    )
-    .await
+    let job = job(client, direction, local, remote, ctx, OnExisting::Replace);
+    run_transfer(job, Arc::new(AtomicBool::new(cancelled)), |_| {}).await
+}
+
+#[tokio::test]
+async fn existing_files_are_only_replaced_after_an_answer() {
+    let remote_root = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let home = local.path().join("home");
+    let remote = remote_root.path();
+    let ctx = PathPolicyContext::new(&home, local.path().join("data"));
+    let (server, client) = connect_to(remote).await;
+    let run = async |direction, local: &Path, remote: &str, existing| {
+        let job = job(&client, direction, local, remote, &ctx, existing);
+        run_transfer(job, Arc::new(AtomicBool::new(false)), |_| {}).await
+    };
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+
+    for (direction, from, to) in [
+        (TransferDirection::Upload, home.as_path(), remote),
+        (TransferDirection::Download, remote, home.as_path()),
+    ] {
+        for root in [home.as_path(), remote] {
+            let _ = fs::remove_dir_all(root.join("dir"));
+            fs::create_dir_all(root.join("dir/sub")).unwrap();
+        }
+        fs::write(from.join("a.txt"), "new").unwrap();
+        fs::write(to.join("a.txt"), "old").unwrap();
+        fs::write(from.join("dir/first.txt"), "new").unwrap();
+        fs::write(from.join("dir/sub/b.txt"), "new").unwrap();
+        fs::write(to.join("dir/sub/b.txt"), "old").unwrap();
+
+        let (file, folder) = (home.join("a.txt"), home.join("dir"));
+        let end = run(direction, &file, "/a.txt", OnExisting::Ask).await;
+        assert_eq!(end.state, TransferState::NeedsAnswer, "{:?}", end.error);
+        assert_eq!(
+            (end.existing, end.existing_names),
+            (1, vec!["a.txt".into()])
+        );
+        assert_eq!(read(to.join("a.txt")), "old");
+        let end = run(direction, &file, "/a.txt", OnExisting::Keep).await;
+        assert_eq!((end.state, end.existing), (TransferState::Completed, 1));
+        assert_eq!(read(to.join("a.txt")), "old");
+        let end = run(direction, &file, "/a.txt", OnExisting::Replace).await;
+        assert_eq!(end.state, TransferState::Completed);
+        assert_eq!(read(to.join("a.txt")), "new");
+
+        // The question comes before the first file of a folder.
+        let end = run(direction, &folder, "/dir", OnExisting::Ask).await;
+        assert_eq!(end.state, TransferState::NeedsAnswer, "{:?}", end.error);
+        let names = end.existing_names.iter().map(|n| n.replace('\\', "/"));
+        assert_eq!(names.collect::<Vec<_>>(), ["dir/sub/b.txt"]);
+        assert!(!to.join("dir/first.txt").exists());
+        let end = run(direction, &folder, "/dir", OnExisting::Keep).await;
+        assert_eq!((end.state, end.existing), (TransferState::Completed, 1));
+        assert_eq!((end.bytes_transferred, end.total_bytes), (3, 3));
+        assert_eq!(read(to.join("dir/first.txt")), "new");
+        assert_eq!(read(to.join("dir/sub/b.txt")), "old");
+
+        // Nothing to ask when nothing is there.
+        fs::remove_dir_all(to.join("dir")).unwrap();
+        let end = run(direction, &folder, "/dir", OnExisting::Ask).await;
+        assert_eq!(end.state, TransferState::Completed, "{:?}", end.error);
+        assert_eq!(read(to.join("dir/sub/b.txt")), "new");
+    }
+
+    client.close().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn files_are_copied_from_one_server_to_another() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fs::create_dir_all(root_a.path().join("site/css")).unwrap();
+    fs::write(root_a.path().join("site/css/main.css"), vec![b'c'; 200_000]).unwrap();
+    fs::write(root_a.path().join("a.txt"), "a").unwrap();
+    let (server_a, a) = connect_to(root_a.path()).await;
+    let (server_b, b) = connect_to(root_b.path()).await;
+    let (server_c, a_again) = connect_to(root_a.path()).await;
+    let run = async |path: &str, to: &RemoteSftpClient, existing| {
+        let job = TransferJob {
+            id: "tx".into(),
+            from: TransferSide::Remote(path.into(), a.sftp_session()),
+            to: TransferSide::Remote(path.into(), to.sftp_session()),
+            existing,
+        };
+        run_transfer(job, Arc::new(AtomicBool::new(false)), |_| {}).await
+    };
+
+    let end = run("/site", &b, OnExisting::Ask).await;
+    assert_eq!(end.state, TransferState::Completed, "{:?}", end.error);
+    assert_eq!(end.direction, TransferDirection::Between);
+    assert_eq!(end.bytes_transferred, 200_000);
+    let copy = fs::read(root_b.path().join("site/css/main.css")).unwrap();
+    assert_eq!(copy.len(), 200_000);
+    let end = run("/site", &b, OnExisting::Ask).await;
+    assert_eq!(end.state, TransferState::NeedsAnswer);
+
+    // Both sides show the same server: the file must not be emptied.
+    let end = run("/a.txt", &a_again, OnExisting::Replace).await;
+    assert_eq!(end.state, TransferState::Failed);
+    assert!(end.error.unwrap().contains("same file"));
+    assert_eq!(fs::read(root_a.path().join("a.txt")).unwrap(), b"a");
+
+    for client in [a, b, a_again] {
+        client.close().await.unwrap();
+    }
+    for server in [server_a, server_b, server_c] {
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]

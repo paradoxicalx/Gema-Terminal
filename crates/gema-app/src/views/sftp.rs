@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::{Local, TimeZone};
-use gema_sftp::{EntryKind, FileEntry, TransferDirection, TransferState};
+use gema_sftp::{EntryKind, FileEntry, OnExisting, TransferDirection, TransferState};
 use iced::keyboard::{self, key};
 use iced::widget::{
     button, canvas, column, container, mouse_area, row, scrollable, space, stack, text,
@@ -80,6 +80,7 @@ pub fn view_drag_label<'a>(
         Some(side) => {
             let verb = match app.sftp.transfer_direction(drag.source) {
                 Some(TransferDirection::Upload) => "Upload",
+                Some(TransferDirection::Between) => "Copy",
                 _ => "Download",
             };
             let folder = drag
@@ -1618,6 +1619,7 @@ fn view_transfer_row<'a>(palette: Palette, item: &'a SftpTransferItem) -> Elemen
     let (dir_icon, dir_color) = match p.direction {
         TransferDirection::Upload => (icons::ARROW_UP, palette.accent),
         TransferDirection::Download => (icons::DOWNLOAD, palette.ok),
+        TransferDirection::Between => (icons::COPY, palette.accent),
     };
     let ratio = if p.total_bytes > 0 {
         (p.bytes_transferred as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
@@ -1635,7 +1637,7 @@ fn view_transfer_row<'a>(palette: Palette, item: &'a SftpTransferItem) -> Elemen
     let bar_color = match p.state {
         TransferState::Completed => palette.ok,
         TransferState::Failed => palette.danger,
-        TransferState::Cancelled => palette.warn,
+        TransferState::Cancelled | TransferState::NeedsAnswer => palette.warn,
         _ => palette.accent,
     };
 
@@ -1716,6 +1718,14 @@ fn view_transfer_row<'a>(palette: Palette, item: &'a SftpTransferItem) -> Elemen
                 Message::SftpCancelTransfer(p.id.clone()),
             ));
         }
+        TransferState::NeedsAnswer => {
+            row_el = row_el.push(
+                button(text("Files exist. Decide").size(11.0).color(palette.warn))
+                    .padding([2, 6])
+                    .on_press(Message::SftpAskExisting)
+                    .style(transparent_btn(palette)),
+            );
+        }
         TransferState::Completed => {
             row_el = row_el.push(
                 row![
@@ -1755,6 +1765,69 @@ const MAX_NAMES_IN_DIALOG: usize = 8;
 
 pub fn view_sftp_modal<'a>(palette: Palette, modal: &'a SftpModalState) -> Element<'a, Message> {
     let dialog_box: Element<'a, Message> = match modal {
+        SftpModalState::Existing { count, names } => {
+            let question = match count {
+                1 => "The target already has this file:".to_string(),
+                _ => format!("The target already has {count} of these files:"),
+            };
+            let mut shown: Vec<String> = names
+                .iter()
+                .take(MAX_NAMES_IN_DIALOG)
+                .map(|name| truncate_ellipsis(name, 52))
+                .collect();
+            if *count > shown.len() {
+                shown.push(format!("and {} more", count - shown.len()));
+            }
+            let body = column![
+                text(question).size(13.5).color(palette.fg),
+                text(shown.join("\n")).size(12.5).color(palette.fg),
+                text("Replacing cannot be undone. Keeping them copies only the other files.")
+                    .size(12.5)
+                    .color(palette.fg_muted),
+            ]
+            .spacing(8)
+            .into();
+            let actions = row![
+                pill_btn(
+                    None,
+                    "Cancel",
+                    palette.bg_input,
+                    palette.hover,
+                    palette.fg,
+                    palette.border,
+                    Message::SftpCancelModal,
+                ),
+                pill_btn(
+                    None,
+                    "Replace",
+                    palette.danger,
+                    palette.danger_hover,
+                    Color::WHITE,
+                    Color::TRANSPARENT,
+                    Message::SftpAnswerExisting(OnExisting::Replace),
+                ),
+                pill_btn(
+                    None,
+                    "Keep Existing",
+                    palette.primary_btn,
+                    palette.primary_btn_hover,
+                    Color::WHITE,
+                    Color::TRANSPARENT,
+                    Message::SftpAnswerExisting(OnExisting::Keep),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into();
+            dialog_shell(
+                palette,
+                "Replace Files?",
+                460.0,
+                body,
+                actions,
+                Message::SftpCancelModal,
+            )
+        }
         SftpModalState::NewFolder { name, error, .. } => {
             let mut body = Column::new().spacing(12).push(modern_field(
                 "Folder Name",

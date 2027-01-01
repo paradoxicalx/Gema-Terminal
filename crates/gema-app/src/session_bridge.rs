@@ -27,8 +27,9 @@ use gema_remote::{
     RemoteInput, VncAuth, VncConfig, VncConnectError, VncSession,
 };
 use gema_sftp::{
-    run_transfer, FileEntry, PathPolicyContext, RemoteSftpClient, TransferDirection,
-    TransferProgress, MAX_EDITOR_FILE_BYTES,
+    run_transfer, FileEntry, OnExisting, PathPolicyContext, RemoteSftpClient, SftpSession,
+    TransferDirection, TransferJob, TransferProgress, TransferSide, TransferState,
+    MAX_EDITOR_FILE_BYTES,
 };
 use gema_ssh::{
     bootstrap_mosh_via_jumps, connect_proxy_stream, connect_transport, start_port_forward,
@@ -604,10 +605,65 @@ pub enum SftpCommand {
         direction: TransferDirection,
         local_path: PathBuf,
         remote_path: String,
+        existing: OnExisting,
         cancel: Arc<AtomicBool>,
         policy_ctx: PathPolicyContext,
     },
+    /// Copies from this server to the one behind `target`.
+    CopyTo {
+        transfer_id: String,
+        from: String,
+        to: String,
+        existing: OnExisting,
+        cancel: Arc<AtomicBool>,
+        target: mpsc::UnboundedSender<SftpCommand>,
+    },
+    /// The second half of [`Self::CopyTo`], sent by the server that has the files.
+    CopyFrom {
+        transfer_id: String,
+        source: SharedSftp,
+        from: String,
+        to: String,
+        existing: OnExisting,
+        cancel: Arc<AtomicBool>,
+    },
     Close,
+}
+
+impl SftpCommand {
+    /// Says what to do with existing files, if this copies any.
+    pub fn answer_existing(&mut self, answer: OnExisting) {
+        if let Self::Transfer { existing, .. } | Self::CopyTo { existing, .. } = self {
+            *existing = answer;
+        }
+    }
+}
+
+/// The connection to a server, for a copy to another one.
+#[derive(Clone)]
+pub struct SharedSftp(Arc<SftpSession>);
+
+impl std::fmt::Debug for SharedSftp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedSftp")
+    }
+}
+
+/// Copies as soon as fewer than [`MAX_ACTIVE_TRANSFERS`] others are running.
+fn spawn_transfer(
+    job: TransferJob,
+    cancel: Arc<AtomicBool>,
+    slots: &Arc<Semaphore>,
+    event_tx: &mpsc::UnboundedSender<BridgeEvent>,
+) {
+    let (slots, tx) = (Arc::clone(slots), event_tx.clone());
+    tokio::spawn(async move {
+        let _slot = slots.acquire_owned().await;
+        let report = move |progress| {
+            let _ = tx.send(BridgeEvent::SftpTransferProgress(progress));
+        };
+        run_transfer(job, cancel, report).await;
+    });
 }
 
 /// Shell syntax dialect used when wrapping [`SessionCommand::ExecCapture`] commands.
@@ -1990,28 +2046,67 @@ impl SessionBridge {
                         direction,
                         local_path,
                         remote_path,
+                        existing,
                         cancel,
                         policy_ctx,
                     } => {
-                        let sftp = client.sftp_session();
-                        let tx = event_tx.clone();
-                        let slots = Arc::clone(&transfer_slots);
-                        tokio::spawn(async move {
-                            let _slot = slots.acquire_owned().await;
-                            let _ = run_transfer(
-                                sftp,
-                                transfer_id,
-                                direction,
-                                local_path,
-                                remote_path,
-                                policy_ctx,
-                                cancel,
-                                move |progress| {
-                                    let _ = tx.send(BridgeEvent::SftpTransferProgress(progress));
-                                },
-                            )
-                            .await;
+                        let local = TransferSide::Local(local_path, policy_ctx);
+                        let remote = TransferSide::Remote(remote_path, client.sftp_session());
+                        let (from, to) = match direction {
+                            TransferDirection::Upload => (local, remote),
+                            _ => (remote, local),
+                        };
+                        let job = TransferJob {
+                            id: transfer_id,
+                            from,
+                            to,
+                            existing,
+                        };
+                        spawn_transfer(job, cancel, &transfer_slots, &event_tx);
+                    }
+                    SftpCommand::CopyTo {
+                        transfer_id,
+                        from,
+                        to,
+                        existing,
+                        cancel,
+                        target,
+                    } => {
+                        let handed_over = target.send(SftpCommand::CopyFrom {
+                            transfer_id: transfer_id.clone(),
+                            source: SharedSftp(client.sftp_session()),
+                            from: from.clone(),
+                            to,
+                            existing,
+                            cancel,
                         });
+                        if handed_over.is_err() {
+                            let mut progress = TransferProgress::queued(
+                                transfer_id,
+                                from.rsplit('/').next().unwrap_or(&from).to_string(),
+                                TransferDirection::Between,
+                                0,
+                            );
+                            progress.state = TransferState::Failed;
+                            progress.error = Some("The target server is disconnected".to_string());
+                            let _ = event_tx.send(BridgeEvent::SftpTransferProgress(progress));
+                        }
+                    }
+                    SftpCommand::CopyFrom {
+                        transfer_id,
+                        source,
+                        from,
+                        to,
+                        existing,
+                        cancel,
+                    } => {
+                        let job = TransferJob {
+                            id: transfer_id,
+                            from: TransferSide::Remote(from, source.0),
+                            to: TransferSide::Remote(to, client.sftp_session()),
+                            existing,
+                        };
+                        spawn_transfer(job, cancel, &transfer_slots, &event_tx);
                     }
                 }
             }

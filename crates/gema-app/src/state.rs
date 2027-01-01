@@ -59,7 +59,7 @@ use gema_remote::{RemoteEvent, RemoteInput, VncConfig};
 use gema_sftp::{
     assert_local_read_allowed, assert_local_write_allowed, download_target, list_local_dir,
     local_chmod, local_delete, local_mkdir, local_read_text, local_rename, local_write_text,
-    resolve_local_path, validate_single_name, EntryKind, FileEntry, PathPolicyContext,
+    resolve_local_path, validate_single_name, EntryKind, FileEntry, OnExisting, PathPolicyContext,
     TransferDirection, TransferProgress, TransferState,
 };
 use gema_ssh::{
@@ -1559,9 +1559,39 @@ pub struct SftpTransferItem {
     pub progress: TransferProgress,
     pub cancel: Arc<AtomicBool>,
     pub dst_side: SftpPaneSide,
+    /// Files that were started together share one answer about existing files.
+    batch: u64,
+    /// The server that got `command`, which is sent again with the answer.
+    server: tokio::sync::mpsc::UnboundedSender<SftpCommand>,
+    command: SftpCommand,
+}
+
+impl SftpTransferItem {
+    /// Sends the transfer again, now with what to do about existing files.
+    fn start_again(&mut self, answer: OnExisting) {
+        self.command.answer_existing(answer);
+        self.progress.state = if self.server.send(self.command.clone()).is_ok() {
+            TransferState::Queued
+        } else {
+            self.progress.error = Some("The server is disconnected".to_string());
+            TransferState::Failed
+        };
+    }
+}
+
+/// Where a file is and where it is copied to.
+enum TransferPaths {
+    Disk { local: PathBuf, remote: String },
+    Servers { from: String, to: String },
 }
 
 pub enum SftpModalState {
+    /// What to do with files that the target already has.
+    Existing {
+        count: usize,
+        /// The first of them.
+        names: Vec<String>,
+    },
     NewFolder {
         side: SftpPaneSide,
         name: String,
@@ -1614,6 +1644,9 @@ pub struct SftpState {
     pub right: SftpPaneState,
     pub transfers: Vec<SftpTransferItem>,
     pub modal: Option<SftpModalState>,
+    /// Answers about existing files for [`SftpTransferItem::batch`].
+    existing_answers: HashMap<u64, OnExisting>,
+    next_batch: u64,
     pub drag: Option<SftpDrag>,
     /// The pane under the mouse.
     pub hovered_side: Option<SftpPaneSide>,
@@ -1633,6 +1666,8 @@ impl SftpState {
             right,
             transfers: Vec::new(),
             modal: None,
+            existing_answers: HashMap::new(),
+            next_batch: 0,
             drag: None,
             hovered_side: None,
             compare_mode: false,
@@ -1669,6 +1704,9 @@ impl SftpState {
         match (&self.pane(source).mode, target) {
             (SftpPaneMode::Local, SftpPaneMode::Remote { .. }) => Some(TransferDirection::Upload),
             (SftpPaneMode::Remote { .. }, SftpPaneMode::Local) => Some(TransferDirection::Download),
+            (SftpPaneMode::Remote { .. }, SftpPaneMode::Remote { .. }) => {
+                Some(TransferDirection::Between)
+            }
             _ => None,
         }
     }
@@ -3399,6 +3437,9 @@ pub enum Message {
     SftpEditorSaveAndClose(window::Id),
     /// Closes the window without saving.
     SftpEditorClose(window::Id),
+    /// What to do with the files that the target already has.
+    SftpAnswerExisting(OnExisting),
+    SftpAskExisting,
     SftpSubmitModal,
     SftpCancelModal,
 
@@ -5710,6 +5751,8 @@ impl GemaApp {
             | Message::SftpEditorCancelClose(_)
             | Message::SftpEditorSaveAndClose(_)
             | Message::SftpEditorClose(_)
+            | Message::SftpAnswerExisting(_)
+            | Message::SftpAskExisting
             | Message::SftpSubmitModal
             | Message::SftpCancelModal => return self.handle_sftp_message(message),
 
@@ -9843,6 +9886,18 @@ impl GemaApp {
                 let dst_side = item.dst_side;
                 item.progress = progress.clone();
                 match progress.state {
+                    TransferState::NeedsAnswer => {
+                        if let Some(answer) = self.sftp.existing_answers.get(&item.batch) {
+                            item.start_again(*answer);
+                        } else if self.active_tab == ActiveTab::Sftp {
+                            self.sftp_ask_existing();
+                        } else {
+                            self.set_toast(
+                                ToastTone::Warning,
+                                "Files with the same name exist. Open SFTP to decide.",
+                            );
+                        }
+                    }
                     TransferState::Queued | TransferState::Transferring => return Task::none(),
                     TransferState::Completed if progress.skipped > 0 => self.set_toast(
                         ToastTone::Warning,
@@ -17534,7 +17589,9 @@ impl GemaApp {
                 self.sftp.transfers.retain(|t| {
                     matches!(
                         t.progress.state,
-                        TransferState::Queued | TransferState::Transferring
+                        TransferState::Queued
+                            | TransferState::Transferring
+                            | TransferState::NeedsAnswer
                     )
                 });
             }
@@ -17712,7 +17769,23 @@ impl GemaApp {
             Message::SftpEditorClose(win_id) => return self.close_sftp_editor(win_id),
             Message::SftpSubmitModal => self.sftp_submit_modal(),
             Message::SftpCancelModal => {
+                if let Some(SftpModalState::Existing { .. }) = self.sftp.modal.take() {
+                    for item in &mut self.sftp.transfers {
+                        if item.progress.state == TransferState::NeedsAnswer {
+                            item.progress.state = TransferState::Cancelled;
+                        }
+                    }
+                }
+            }
+            Message::SftpAskExisting => self.sftp_ask_existing(),
+            Message::SftpAnswerExisting(answer) => {
                 self.sftp.modal = None;
+                let waiting =
+                    |t: &&mut SftpTransferItem| t.progress.state == TransferState::NeedsAnswer;
+                for item in self.sftp.transfers.iter_mut().filter(waiting) {
+                    self.sftp.existing_answers.insert(item.batch, answer);
+                    item.start_again(answer);
+                }
             }
             _ => {}
         }
@@ -18082,6 +18155,7 @@ impl GemaApp {
             let (verb, target, icon) = match direction {
                 TransferDirection::Upload => ("Upload", "Remote", icons::UPLOAD),
                 TransferDirection::Download => ("Download", "Local", icons::DOWNLOAD),
+                TransferDirection::Between => ("Copy", "Other Server", icons::COPY),
             };
             let label = match count {
                 1 => format!("{verb} to {target}"),
@@ -18199,7 +18273,11 @@ impl GemaApp {
         };
         let remote_path = join_posix_path(&self.sftp.pane(side).current_path, &name);
         let direction = TransferDirection::Upload;
-        self.sftp_queue_transfers(side, direction, side, vec![(name, 0, path, remote_path)]);
+        let paths = TransferPaths::Disk {
+            local: path,
+            remote: remote_path,
+        };
+        self.sftp_queue_transfers(side, direction, side, vec![(name, 0, paths)]);
     }
 
     /// Copies files and folders of a pane to `folder` in the other one.
@@ -18223,14 +18301,21 @@ impl GemaApp {
 
         let mut jobs = Vec::new();
         for entry in entries {
-            let (local, remote) = match direction {
-                TransferDirection::Upload => (
-                    PathBuf::from(&entry.path),
-                    join_posix_path(folder, &entry.name),
-                ),
+            let paths = match direction {
+                TransferDirection::Upload => TransferPaths::Disk {
+                    local: PathBuf::from(&entry.path),
+                    remote: join_posix_path(folder, &entry.name),
+                },
+                TransferDirection::Between => TransferPaths::Servers {
+                    from: entry.path,
+                    to: join_posix_path(folder, &entry.name),
+                },
                 TransferDirection::Download => {
                     match download_target(Path::new(folder), &entry.name) {
-                        Ok(target) => (target, entry.path),
+                        Ok(target) => TransferPaths::Disk {
+                            local: target,
+                            remote: entry.path,
+                        },
                         Err(err) => {
                             self.set_toast(
                                 ToastTone::Danger,
@@ -18246,11 +18331,11 @@ impl GemaApp {
             } else {
                 0
             };
-            jobs.push((entry.name, size, local, remote));
+            jobs.push((entry.name, size, paths));
         }
         let remote_side = match direction {
             TransferDirection::Upload => dst_side,
-            TransferDirection::Download => src_side,
+            TransferDirection::Download | TransferDirection::Between => src_side,
         };
         self.sftp_queue_transfers(remote_side, direction, dst_side, jobs);
         if left_out > 0 {
@@ -18261,48 +18346,85 @@ impl GemaApp {
         }
     }
 
-    /// Queues transfers, each with its name, size, local path and remote path.
+    /// Queues transfers, each with its name and size. The server of `remote_side`
+    /// gets the command.
     fn sftp_queue_transfers(
         &mut self,
         remote_side: SftpPaneSide,
         direction: TransferDirection,
         dst_side: SftpPaneSide,
-        jobs: Vec<(String, u64, PathBuf, String)>,
+        jobs: Vec<(String, u64, TransferPaths)>,
     ) {
         let Some(cmd_tx) = self.sftp.pane(remote_side).cmd_tx.clone() else {
             self.set_toast(ToastTone::Warning, "Remote SFTP channel is not ready");
             return;
         };
+        let other_tx = self
+            .sftp
+            .pane(opposite_sftp_side(remote_side))
+            .cmd_tx
+            .clone();
+        let batch = self.sftp.next_batch;
+        self.sftp.next_batch += 1;
         let policy_ctx = self.sftp.policy_ctx();
         let mut items = Vec::new();
-        for (filename, total_bytes, local_path, remote_path) in jobs {
+        for (filename, total_bytes, paths) in jobs {
             let transfer_id = uuid::Uuid::new_v4().to_string();
             let cancel = Arc::new(AtomicBool::new(false));
-            items.push(SftpTransferItem {
-                progress: TransferProgress {
-                    id: transfer_id.clone(),
-                    filename,
+            let command = match paths {
+                TransferPaths::Disk { local, remote } => SftpCommand::Transfer {
+                    transfer_id: transfer_id.clone(),
                     direction,
-                    bytes_transferred: 0,
-                    total_bytes,
-                    speed_bytes_per_sec: 0,
-                    state: TransferState::Queued,
-                    skipped: 0,
-                    error: None,
+                    local_path: local,
+                    remote_path: remote,
+                    existing: OnExisting::Ask,
+                    cancel: Arc::clone(&cancel),
+                    policy_ctx: policy_ctx.clone(),
                 },
-                cancel: Arc::clone(&cancel),
-                dst_side,
-            });
-            let _ = cmd_tx.send(SftpCommand::Transfer {
-                transfer_id,
-                direction,
-                local_path,
-                remote_path,
+                TransferPaths::Servers { from, to } => {
+                    let Some(target) = other_tx.clone() else {
+                        self.set_toast(ToastTone::Warning, "Remote SFTP channel is not ready");
+                        return;
+                    };
+                    SftpCommand::CopyTo {
+                        transfer_id: transfer_id.clone(),
+                        from,
+                        to,
+                        existing: OnExisting::Ask,
+                        cancel: Arc::clone(&cancel),
+                        target,
+                    }
+                }
+            };
+            let _ = cmd_tx.send(command.clone());
+            items.push(SftpTransferItem {
+                progress: TransferProgress::queued(transfer_id, filename, direction, total_bytes),
                 cancel,
-                policy_ctx: policy_ctx.clone(),
+                dst_side,
+                batch,
+                server: cmd_tx.clone(),
+                command,
             });
         }
         self.sftp.transfers.splice(0..0, items);
+    }
+
+    /// Shows the question about files that the target already has.
+    fn sftp_ask_existing(&mut self) {
+        let asks_already = matches!(self.sftp.modal, Some(SftpModalState::Existing { .. }));
+        if self.sftp.modal.is_some() && !asks_already {
+            return;
+        }
+        let waiting = self.sftp.transfers.iter().rev();
+        let waiting = waiting.filter(|t| t.progress.state == TransferState::NeedsAnswer);
+        let (mut count, mut names) = (0, Vec::new());
+        for item in waiting {
+            count += item.progress.existing;
+            names.extend(item.progress.existing_names.iter().cloned());
+        }
+        if count > 0 {
+            self.sftp.modal = Some(SftpModalState::Existing { count, names });
+        }
     }
 
     /// Runs `action` for every path, then shows the folder again and says how it went.
@@ -18330,6 +18452,8 @@ impl GemaApp {
             return;
         };
         match modal {
+            // Only its buttons answer this one.
+            SftpModalState::Existing { .. } => self.sftp.modal = Some(modal),
             SftpModalState::NewFolder { side, name, .. } => {
                 let clean = match validate_single_name(&name) {
                     Ok(c) => c.to_string(),
@@ -25455,6 +25579,122 @@ mod tests {
             let _ = screen.app.update(Message::Bridge(event));
         }
         assert!(matches!(screen.server.try_recv(), Ok(SftpCommand::List(_))));
+    }
+
+    /// The server says that the target of every transfer it got exists.
+    fn report_existing(screen: &mut SftpScreen) {
+        let transfers = screen.app.sftp.transfers.iter();
+        let started: Vec<_> = transfers
+            .filter(|t| t.progress.state == TransferState::Queued)
+            .map(|t| t.progress.clone())
+            .collect();
+        for mut progress in started {
+            progress.state = TransferState::NeedsAnswer;
+            progress.existing = 1;
+            progress.existing_names = vec![progress.filename.clone()];
+            let event = BridgeEvent::SftpTransferProgress(progress);
+            let _ = screen.app.update(Message::Bridge(event));
+        }
+    }
+
+    fn answers(screen: &mut SftpScreen) -> Vec<OnExisting> {
+        std::iter::from_fn(|| screen.server.try_recv().ok())
+            .filter_map(|command| match command {
+                SftpCommand::Transfer { existing, .. } | SftpCommand::CopyTo { existing, .. } => {
+                    Some(existing)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn existing_files_are_asked_about_once_for_all_files() {
+        let mut screen = SftpScreen::new();
+        let left = SftpPaneSide::Left;
+        screen.click("a.txt", keyboard::Modifiers::NONE);
+        screen.click("b.txt", PRIMARY);
+        let _ = screen.app.update(Message::SftpStartTransfer(left));
+        assert_eq!(answers(&mut screen), [OnExisting::Ask; 2]);
+        let late = screen.app.sftp.transfers[0].progress.clone();
+        report_existing(&mut screen);
+        let Some(SftpModalState::Existing { count, names }) = &screen.app.sftp.modal else {
+            panic!("no question");
+        };
+        assert_eq!((*count, names.len()), (2, 2));
+        // The dialog can be drawn, and Enter does not answer it.
+        screen.driver.with_ui(&screen.app, |_, _| ());
+        let _ = screen.app.update(Message::SftpSubmitModal);
+        assert!(screen.app.sftp.modal.is_some());
+
+        let keep = Message::SftpAnswerExisting(OnExisting::Keep);
+        let _ = screen.app.update(keep);
+        assert!(screen.app.sftp.modal.is_none());
+        assert_eq!(answers(&mut screen), [OnExisting::Keep; 2]);
+
+        // A file of the same batch that is found later gets the same answer.
+        let mut progress = late;
+        progress.state = TransferState::NeedsAnswer;
+        progress.existing = 1;
+        let event = BridgeEvent::SftpTransferProgress(progress);
+        let _ = screen.app.update(Message::Bridge(event));
+        assert!(screen.app.sftp.modal.is_none());
+        assert_eq!(answers(&mut screen), [OnExisting::Keep]);
+
+        // The next batch is asked about again, and can be given up.
+        screen.app.sftp.transfers.clear();
+        let _ = screen.app.update(Message::SftpStartTransfer(left));
+        let _ = answers(&mut screen);
+        report_existing(&mut screen);
+        assert!(screen.app.sftp.modal.is_some());
+        let _ = screen.app.update(Message::SftpCancelModal);
+        assert_eq!(answers(&mut screen), []);
+        let waiting = screen.app.sftp.transfers.iter();
+        let cancelled = waiting.filter(|t| t.progress.state == TransferState::Cancelled);
+        assert_eq!(cancelled.count(), 2);
+    }
+
+    #[test]
+    fn the_question_about_existing_files_does_not_interrupt_a_terminal() {
+        let mut screen = SftpScreen::new();
+        screen.click("a.txt", keyboard::Modifiers::NONE);
+        let start = Message::SftpStartTransfer(SftpPaneSide::Left);
+        let _ = screen.app.update(start);
+        screen.app.active_tab = ActiveTab::Vaults;
+        report_existing(&mut screen);
+        assert!(screen.app.sftp.modal.is_none());
+        let _ = screen.app.update(Message::SftpClearFinishedTransfers);
+        let _ = screen.app.update(Message::SftpAskExisting);
+        assert!(screen.app.sftp.modal.is_some());
+    }
+
+    #[test]
+    fn files_are_copied_between_two_servers() {
+        let mut screen = SftpScreen::new();
+        let (left_tx, mut left_server) = tokio::sync::mpsc::unbounded_channel();
+        screen.app.sftp.left.mode = SftpPaneMode::Remote {
+            host_id: "l".into(),
+            host_label: "l".into(),
+        };
+        screen.app.sftp.left.cmd_tx = Some(left_tx);
+        screen.app.sftp.left.current_path = "/srv".into();
+        screen.click("r.txt", keyboard::Modifiers::NONE);
+        let right = SftpPaneSide::Right;
+        let menu = screen.app.sftp_selection_menu(right);
+        assert!(menu.iter().any(|i| i.label == "Copy to Other Server"));
+        let _ = screen.app.update(Message::SftpStartTransfer(right));
+        let command = std::iter::from_fn(|| screen.server.try_recv().ok())
+            .find(|c| matches!(c, SftpCommand::CopyTo { .. }));
+        let Some(SftpCommand::CopyTo {
+            from, to, target, ..
+        }) = command
+        else {
+            panic!("nothing was copied");
+        };
+        assert_eq!((from.as_str(), to.as_str()), ("/r.txt", "/srv/r.txt"));
+        target.send(SftpCommand::Close).unwrap();
+        let sent = std::iter::from_fn(|| left_server.try_recv().ok()).last();
+        assert!(matches!(sent, Some(SftpCommand::Close)));
     }
 
     #[test]
