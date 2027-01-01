@@ -915,6 +915,8 @@ pub struct Settings {
     pub auto_reconnect: bool,
     /// Open the tabs from last time when Gema starts.
     pub restore_tabs: bool,
+    /// Tell when a long command ended in a terminal that is not in view.
+    pub notify_commands: bool,
 }
 
 impl Default for Settings {
@@ -951,6 +953,7 @@ impl Default for Settings {
             last_update_check: 0,
             auto_reconnect: true,
             restore_tabs: true,
+            notify_commands: true,
         }
     }
 }

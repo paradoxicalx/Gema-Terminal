@@ -5,6 +5,7 @@
 
 mod ai_files;
 mod code_editor;
+mod command_watch;
 mod editor_commands;
 mod fit_text;
 mod fonts;

@@ -337,11 +337,30 @@ fn hash_layout(node: &Node, hasher: &mut impl Hasher) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::tests::test_app;
     use crate::state::Message;
     use gema_core::domain::HostInput;
+
+    /// A tab with one connected terminal of the same number.
+    pub(crate) fn idle_tab(id: u64, title: &str) -> SessionTab {
+        let pane = PaneSession::new(
+            id,
+            title.to_string(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        let (panes, focused_pane) = pane_grid::State::new(pane);
+        SessionTab {
+            id,
+            title: title.to_string(),
+            custom_title: None,
+            owner_window: None,
+            panes,
+            focused_pane,
+        }
+    }
 
     fn pane_statuses(app: &GemaApp, tab: usize) -> Vec<bool> {
         app.sessions[tab]

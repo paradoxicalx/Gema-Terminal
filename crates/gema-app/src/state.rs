@@ -2861,6 +2861,7 @@ pub struct PaneSession {
     pub reconnecting: bool,
     pub retry: Option<crate::reconnect::Retry>,
     pub connected_at: Option<Instant>,
+    pub command_watch: crate::command_watch::CommandWatch,
     /// Runs one command instead of a shell, so it is not opened again next time.
     pub runs_command: bool,
 }
@@ -2903,6 +2904,7 @@ impl PaneSession {
             reconnecting: false,
             retry: None,
             connected_at: None,
+            command_watch: Default::default(),
             runs_command: false,
         }
     }
@@ -2965,6 +2967,7 @@ impl SessionTab {
 #[derive(Debug, Clone)]
 pub enum Message {
     NoOp,
+    WindowFocused(window::Id, bool),
     LinkFailed(String),
     CopyLink(String),
     WindowResized(f32),
@@ -3284,6 +3287,7 @@ pub enum Message {
     SetLogSessions(bool),
     SetAutoReconnect(bool),
     SetRestoreTabs(bool),
+    SetNotifyCommands(bool),
     SettingsLogRetentionInput(String),
     SettingsMaxLogSizeInput(String),
     CommitTerminalSettings,
@@ -3697,6 +3701,8 @@ pub struct GemaApp {
     pub vault_switcher_anchor: VaultSwitcherAnchor,
     pub new_team_vault_modal: Option<NewTeamVaultModal>,
     pub context_menu: Option<ContextMenuState>,
+    /// The window of Gema that has the keyboard, if any.
+    pub(crate) focused_window: Option<window::Id>,
     pub main_window_id: Option<window::Id>,
     pub window_width: f32,
     pub window_height: f32,
@@ -3957,6 +3963,7 @@ impl GemaApp {
             new_team_vault_modal: None,
             context_menu: None,
             main_window_id: None,
+            focused_window: None,
             window_width: 1280.0,
             window_height: 820.0,
             cursor_pos: Point::ORIGIN,
@@ -4318,6 +4325,12 @@ impl GemaApp {
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Message::ModifiersChanged(modifiers))
             }
+            iced::Event::Window(window::Event::Focused) => {
+                Some(Message::WindowFocused(win_id, true))
+            }
+            iced::Event::Window(window::Event::Unfocused) => {
+                Some(Message::WindowFocused(win_id, false))
+            }
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::FileDropped(win_id, path))
             }
@@ -4513,6 +4526,12 @@ impl GemaApp {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => {}
+            Message::WindowFocused(win_id, true) => self.focused_window = Some(win_id),
+            Message::WindowFocused(win_id, false) => {
+                if self.focused_window == Some(win_id) {
+                    self.focused_window = None;
+                }
+            }
             Message::LinkFailed(err) => self.set_toast(ToastTone::Danger, err),
             Message::CopyLink(url) => return iced::clipboard::write(url),
             Message::WindowResized(width) => {
@@ -5628,6 +5647,7 @@ impl GemaApp {
             | Message::SetLogSessions(_)
             | Message::SetAutoReconnect(_)
             | Message::SetRestoreTabs(_)
+            | Message::SetNotifyCommands(_)
             | Message::SettingsLogRetentionInput(_)
             | Message::SettingsMaxLogSizeInput(_)
             | Message::SetTerminalAutocomplete(_)
@@ -7256,6 +7276,9 @@ impl GemaApp {
             Message::SettingsScrollbackInput(v) => self.data_draft.scrollback_input = v,
             Message::SettingsKeepaliveInput(v) => self.data_draft.keepalive_input = v,
             Message::SettingsTimeoutInput(v) => self.data_draft.timeout_input = v,
+            Message::SetNotifyCommands(enabled) => {
+                self.apply_settings_update(|s| s.notify_commands = enabled);
+            }
             Message::SetAutoReconnect(enabled) => {
                 self.apply_settings_update(|s| s.auto_reconnect = enabled);
             }
@@ -9720,6 +9743,7 @@ impl GemaApp {
                     pane.ever_ready = true;
                     pane.reconnecting = false;
                     pane.connected_at = Some(Instant::now());
+                    pane.command_watch.clear();
                     pane.connection_logs
                         .push("Interactive shell ready".to_string());
                     let _ = cmd_tx.send(SessionCommand::Resize(pane.last_size));
@@ -9775,6 +9799,7 @@ impl GemaApp {
                     }
                     pane.cache.clear();
                 });
+                return self.watch_commands(tab_id, pane_id, Instant::now());
             }
             BridgeEvent::TitleChanged {
                 tab_id,
@@ -10508,6 +10533,8 @@ impl GemaApp {
             if let Some(pane) = find_pane_id_mut(&mut tab.panes, pane_id) {
                 target_tab_info = Some((tab.id, tab.title.clone(), tab.owner_window));
                 if let Some(tx) = &pane.cmd_tx {
+                    pane.command_watch
+                        .typed(&pane.snapshot, text.as_bytes(), Instant::now());
                     sent = tx
                         .send(SessionCommand::Write(text.clone().into_bytes()))
                         .is_ok();
@@ -13067,10 +13094,13 @@ impl GemaApp {
         if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
             if let Some(session) = tab.panes.get_mut(source_pane) {
                 session.engine.scroll_display(-100_000);
+                session.snapshot = session.engine.snapshot();
                 if let Some(tx) = &session.cmd_tx {
+                    session
+                        .command_watch
+                        .typed(&session.snapshot, bytes, Instant::now());
                     let _ = tx.send(SessionCommand::Write(bytes.to_vec()));
                 }
-                session.snapshot = session.engine.snapshot();
                 session.cache.clear();
             }
         }

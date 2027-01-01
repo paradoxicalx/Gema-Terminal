@@ -927,6 +927,13 @@ fn view_terminal_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a,
             ),
             toggle_row(
                 palette,
+                "Tell when a long command ends",
+                Some("Only for terminals that are not in view, after 10 seconds or more"),
+                app.settings.notify_commands,
+                Message::SetNotifyCommands,
+            ),
+            toggle_row(
+                palette,
                 "Terminal autocomplete",
                 Some("Show interactive CLI command, snippet, and history suggestions while typing"),
                 app.settings.terminal_autocomplete,
