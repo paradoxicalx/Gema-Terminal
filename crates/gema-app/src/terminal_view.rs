@@ -709,10 +709,18 @@ fn draw_row_text(
 fn is_readable(cell: &RenderedCell, theme: &TerminalThemeDef) -> bool {
     let text = effective_fg(cell, theme);
     let behind = resolve_cell_color_with_theme(if cell.inverse { cell.fg } else { cell.bg }, theme);
-    let difference =
-        (text.r - behind.r).abs() + (text.g - behind.g).abs() + (text.b - behind.b).abs();
-    difference * text.a > 0.3
+    let mix = |text_part: f32, behind_part: f32| behind_part + (text_part - behind_part) * text.a;
+    let shown = Color::from_rgb(
+        mix(text.r, behind.r),
+        mix(text.g, behind.g),
+        mix(text.b, behind.b),
+    );
+    let (a, b) = (shown.relative_luminance(), behind.relative_luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= READABLE_CONTRAST
 }
+
+/// The contrast, as WCAG measures it, below which text is too easy to overlook.
+const READABLE_CONTRAST: f32 = 2.0;
 
 fn effective_fg(cell: &RenderedCell, theme: &TerminalThemeDef) -> Color {
     let mut color = if cell.inverse {
@@ -954,6 +962,23 @@ mod tests {
             assert!(is_readable(&row[0], theme), "{}", theme.id);
             assert!(!is_readable(&row[1], theme), "{}", theme.id);
             assert!(is_readable(&row[2], theme), "{}", theme.id);
+        }
+    }
+
+    #[test]
+    fn faint_colours_are_not_readable() {
+        let theme = &crate::theme::TERMINAL_THEMES[0];
+        for (text, behind, readable) in [
+            ("0;0;128", "0;0;0", false),
+            ("255;255;160", "255;255;255", false),
+            ("60;60;60", "20;20;20", false),
+            ("90;160;255", "0;0;0", true),
+            ("0;0;200", "255;255;255", true),
+        ] {
+            let mut engine = gema_term::TerminalEngine::new(TermSize::new(9, 2).unwrap(), 10);
+            engine.feed(format!("\x1b[38;2;{text};48;2;{behind}mx").as_bytes());
+            let cell = &engine.snapshot().rows[0][0];
+            assert_eq!(is_readable(cell, theme), readable, "{text} on {behind}");
         }
     }
 

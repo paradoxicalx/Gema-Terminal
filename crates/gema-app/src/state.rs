@@ -9609,7 +9609,7 @@ impl GemaApp {
                 let mut items = Vec::new();
                 if let Some(url) = url {
                     items.push(ContextMenuItem {
-                        label: "Open link".into(),
+                        label: format!("Open {}", crate::terminal_links::shown_host(&url)),
                         icon: Some(icons::GLOBE),
                         divider_before: false,
                         danger: false,

@@ -61,25 +61,24 @@ impl CommandWatch {
 
         let prompt = std::mem::take(start);
         self.line_start = None;
-        // An answer to a question of the program, not a new command.
-        let is_answer = self
-            .running
-            .as_ref()
-            .is_some_and(|running| !same_prompt(&running.prompt, &prompt))
-            && !looks_like_prompt(&prompt);
-        if is_answer {
+        // An answer to a question, such as a password, and not a new command.
+        if !looks_like_prompt(&prompt) {
             return;
         }
         let shown = line.strip_prefix(prompt.as_str()).unwrap_or_default();
-        // A slow server has not shown the last letters yet.
-        let command = if self.typed.starts_with(shown.trim_end()) {
-            self.typed.as_str()
-        } else {
-            shown
-        };
-        self.running = program_of(command).map(|program| Running {
+        let shown = shown.trim();
+        let typed = self.typed.trim();
+        if shown.is_empty() && typed.is_empty() {
+            self.running = None;
+            return;
+        }
+        // Input that the screen does not show may be secret, so it is never named.
+        let is_shown = typed.len() <= shown.len() || !typed.starts_with(shown);
+        self.running = Some(Running {
             prompt,
-            program,
+            program: program_of(shown)
+                .filter(|_| is_shown)
+                .unwrap_or_else(|| "A command".to_string()),
             since: now,
         });
     }
@@ -132,9 +131,6 @@ fn looks_like_prompt(line: &str) -> bool {
 /// A prompt may show another folder than before, but it starts and ends alike.
 fn same_prompt(before: &str, now: &str) -> bool {
     let (before, now) = (before.trim_end(), now.trim_end());
-    if before == now {
-        return !before.is_empty();
-    }
     let start = |line: &str| line.chars().take(3).collect::<String>();
     looks_like_prompt(before)
         && before.chars().last() == now.chars().last()
@@ -142,19 +138,16 @@ fn same_prompt(before: &str, now: &str) -> bool {
 }
 
 /// Only the name: the rest of a command can hold passwords, and the message may be
-/// readable on a locked screen.
+/// readable on a locked screen. Lines that begin with anything but a plain word, such as
+/// `TOKEN='a b' make`, have no name, because only the shell knows where it starts.
 fn program_of(command: &str) -> Option<String> {
     let word = command
         .split_whitespace()
-        .find(|word| !matches!(*word, "sudo" | "time" | "nohup") && !word.contains('='))?;
-    let name: String = word
-        .rsplit('/')
-        .next()?
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+'))
-        .take(30)
-        .collect();
-    (!name.is_empty()).then_some(name)
+        .find(|word| !matches!(*word, "sudo" | "time" | "nohup"))?;
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/');
+    let name = word.rsplit('/').next()?;
+    let is_plain = word.chars().all(plain) && !name.is_empty() && !name.starts_with('-');
+    (is_plain && name.len() <= 30).then(|| name.to_string())
 }
 
 fn in_words(duration: Duration) -> String {
@@ -376,7 +369,37 @@ mod tests {
                 .typed(&shell.engine.snapshot(), input, shell.now);
         }
         shell.engine.feed(b"make\r\n");
-        assert_eq!(shell.output(20, "$ ").as_deref(), Some("make"));
+        assert_eq!(shell.output(20, "$ ").as_deref(), Some("A command"));
+    }
+
+    #[test]
+    fn secrets_are_never_named() {
+        // A question that looks like a prompt does not show what is typed.
+        let mut shell = Shell::new("PIN> ");
+        shell
+            .watch
+            .typed(&shell.engine.snapshot(), b"hunter2\r", shell.now);
+        assert_eq!(shell.output(20, "\r\nPIN> ").as_deref(), Some("A command"));
+
+        let mut shell = Shell::new("Password: ");
+        shell
+            .watch
+            .typed(&shell.engine.snapshot(), b"hunter2\r", shell.now);
+        assert_eq!(shell.output(20, "\r\nPassword: "), None);
+
+        for line in [
+            "TOKEN='my secret' make",
+            "TOKEN=secret make",
+            "sudo -u secret make",
+            "\"my secret\"",
+            "$(secret)",
+        ] {
+            assert_eq!(program_of(line), None, "{line}");
+        }
+        assert_eq!(
+            program_of("sudo /usr/bin/make -j8 X=1").as_deref(),
+            Some("make")
+        );
     }
 
     #[test]
@@ -401,9 +424,12 @@ mod tests {
             app.active_tab = active;
             let now = Instant::now();
             app.update_pane_session(7, pane_id, |pane| {
+                let watch = &mut pane.command_watch;
                 pane.engine.feed(b"\r\n$ ");
-                pane.command_watch
-                    .typed(&pane.engine.snapshot(), b"make\r", now);
+                watch.typed(&pane.engine.snapshot(), b"make", now);
+                pane.engine.feed(b"make");
+                watch.typed(&pane.engine.snapshot(), b"\r", now);
+                pane.engine.feed(b"\r\n$ ");
                 pane.snapshot = pane.engine.snapshot();
             });
             let _ = app.watch_commands(7, pane_id, now + Duration::from_secs(60));

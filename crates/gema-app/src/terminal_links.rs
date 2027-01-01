@@ -125,6 +125,19 @@ fn trim_end(text: &[char], start: usize, mut end: usize) -> usize {
     end
 }
 
+/// The server of an address for a menu. A long name keeps its end, which says whose it is.
+pub fn shown_host(url: &str) -> String {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host: Vec<char> = host
+        .chars()
+        .take_while(|ch| !matches!(ch, '/' | '?' | '#'))
+        .collect();
+    match host.len().checked_sub(32) {
+        Some(extra) if extra > 0 => format!("…{}", host[extra..].iter().collect::<String>()),
+        _ => host.into_iter().collect(),
+    }
+}
+
 /// Opens an address from [`link_at`] in the browser of the user. Waits for the starter.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
     let chars: Vec<char> = url.chars().collect();
@@ -234,6 +247,15 @@ mod tests {
         let readable = |cell: &RenderedCell| cell.fg != cell.bg;
         let link = link_at(&snapshot, (3, 0), readable).expect("link");
         assert_eq!(link.url, "https://a.example");
+    }
+
+    #[test]
+    fn the_menu_shows_where_an_address_leads() {
+        assert_eq!(shown_host("https://a.b:8443/c?d"), "a.b:8443");
+        let long = format!("https://bank.example.{}.evil.test/", "x".repeat(40));
+        let shown = shown_host(&long);
+        assert!(shown.starts_with('…') && shown.ends_with("xx.evil.test"));
+        assert_eq!(shown.chars().count(), 33);
     }
 
     #[test]
