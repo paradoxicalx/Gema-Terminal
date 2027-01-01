@@ -775,6 +775,8 @@ pub enum PromptKind {
         retry: bool,
     },
     KeyboardInteractive {
+        /// Who gets the answers. The rest is written by that server.
+        server: String,
         name: String,
         instructions: String,
         prompts: Vec<KbdPrompt>,
@@ -2475,15 +2477,18 @@ impl SshPrompter for UiSshPrompter {
 
     fn prompt_keyboard_interactive(
         &self,
+        server: &str,
         name: &str,
         instructions: &str,
         prompts: Vec<KbdPrompt>,
     ) -> BoxFuture<'_, Option<Vec<Zeroizing<String>>>> {
+        let server = server.to_string();
         let name = name.to_string();
         let instructions = instructions.to_string();
         Box::pin(async move {
             match self
                 .ask(PromptKind::KeyboardInteractive {
+                    server,
                     name,
                     instructions,
                     prompts,

@@ -67,6 +67,7 @@ impl SshPrompter for StaticAcceptPrompter {
 
     fn prompt_keyboard_interactive(
         &self,
+        _server: &str,
         _name: &str,
         _instructions: &str,
         _prompts: Vec<KbdPrompt>,

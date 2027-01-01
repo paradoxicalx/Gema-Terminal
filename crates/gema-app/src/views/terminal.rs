@@ -2423,16 +2423,27 @@ pub fn view_prompt_modal<'a>(
             )
         }
         PromptKind::KeyboardInteractive {
+            server,
             name,
             instructions,
             prompts,
         } => {
-            let title = if name.trim().is_empty() {
-                "Authentication Required"
-            } else {
-                name.as_str()
-            };
-            let mut body = Column::new().spacing(12);
+            let mut body = Column::new().spacing(12).push(
+                text(format!("{server} asks:"))
+                    .size(13.5)
+                    .font(FONT_SEMIBOLD)
+                    .color(palette.fg),
+            );
+            if !name.trim().is_empty() || !instructions.trim().is_empty() {
+                body = body.push(
+                    text("Message from this server:")
+                        .size(11.5)
+                        .color(palette.fg_muted),
+                );
+            }
+            if !name.trim().is_empty() {
+                body = body.push(text(name).size(12.5).color(palette.fg_muted));
+            }
             if !instructions.trim().is_empty() {
                 body = body.push(text(instructions).size(12.5).color(palette.fg_muted));
             }
@@ -2450,7 +2461,7 @@ pub fn view_prompt_modal<'a>(
             }
             dialog_shell(
                 palette,
-                title,
+                "Authentication Required",
                 MODAL_W,
                 body.into(),
                 prompt_footer_buttons(palette, "Submit"),

@@ -100,8 +100,11 @@ pub trait SshPrompter: Send + Sync {
         retry: bool,
     ) -> BoxFuture<'_, Option<SecretPromptAnswer>>;
 
+    /// `server` is where the answers go. The other texts are written by the server,
+    /// which can claim to be any other one.
     fn prompt_keyboard_interactive(
         &self,
+        server: &str,
         name: &str,
         instructions: &str,
         prompts: Vec<KbdPrompt>,
@@ -200,6 +203,10 @@ pub(crate) async fn authenticate_interactive(
     let mut authenticated = false;
     let mut known_password = config.secrets.password.clone();
     let mut kbd_password_used = false;
+    let server = format!(
+        "{username}@{}:{}",
+        config.connection.host, config.connection.port
+    );
 
     // Step A: Public-key authentication (with up to 3 interactive passphrase attempts if encrypted).
     if let Some(pem) = &config.secrets.private_key {
@@ -336,7 +343,7 @@ pub(crate) async fn authenticate_interactive(
                         .collect();
 
                     let Some(answers) = prompter
-                        .prompt_keyboard_interactive(&name, &instructions, mapped)
+                        .prompt_keyboard_interactive(&server, &name, &instructions, mapped)
                         .await
                     else {
                         kbd_cancelled = true;

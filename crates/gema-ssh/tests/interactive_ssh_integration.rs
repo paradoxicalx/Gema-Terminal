@@ -25,6 +25,7 @@ struct MockPrompter {
     passphrase_retries: Mutex<Vec<bool>>,
     passwords: Mutex<Vec<Option<SecretPromptAnswer>>>,
     kbd_answers: Mutex<Vec<Option<Vec<Zeroizing<String>>>>>,
+    kbd_servers: Mutex<Vec<String>>,
     saved_secrets: Mutex<Vec<(SavedSecretKind, String)>>,
 }
 
@@ -38,6 +39,7 @@ impl MockPrompter {
             passphrase_retries: Mutex::new(Vec::new()),
             passwords: Mutex::new(Vec::new()),
             kbd_answers: Mutex::new(Vec::new()),
+            kbd_servers: Mutex::new(Vec::new()),
             saved_secrets: Mutex::new(Vec::new()),
         })
     }
@@ -104,10 +106,15 @@ impl SshPrompter for MockPrompter {
 
     fn prompt_keyboard_interactive(
         &self,
+        server: &str,
         _name: &str,
         _instructions: &str,
         _prompts: Vec<KbdPrompt>,
     ) -> BoxFuture<'_, Option<Vec<Zeroizing<String>>>> {
+        self.kbd_servers
+            .lock()
+            .expect("lock")
+            .push(server.to_string());
         let next = self
             .kbd_answers
             .lock()
@@ -432,10 +439,14 @@ async fn keyboard_interactive_challenge_authenticates_and_echoes() {
             progress_tx: None,
             agent: None,
         },
-        prompter,
+        Arc::clone(&prompter) as Arc<dyn SshPrompter>,
     )
     .await
     .expect("kbd-interactive connect");
+    assert_eq!(
+        *prompter.kbd_servers.lock().expect("lock"),
+        [format!("otpuser@127.0.0.1:{}", server.addr().port())]
+    );
 
     session.write(b"otp-ok\nexit\n").await.expect("write");
     let mut output = Vec::new();
