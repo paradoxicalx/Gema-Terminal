@@ -104,6 +104,8 @@ impl Default for RenderedCell {
 pub struct TerminalSnapshot {
     pub size: TermSize,
     pub rows: Vec<Vec<RenderedCell>>,
+    /// For each row, whether its line goes on in the next row.
+    pub wrapped: Vec<bool>,
     pub cursor: CursorState,
     pub display_offset: usize,
     pub history_size: usize,
@@ -350,6 +352,7 @@ impl TerminalEngine {
         let num_cols = usize::from(self.size.cols);
         let num_rows = usize::from(self.size.rows);
         let mut rows = vec![vec![RenderedCell::default(); num_cols]; num_rows];
+        let mut wrapped = vec![false; num_rows];
 
         let content = self.term.renderable_content();
         let display_offset = content.display_offset;
@@ -359,6 +362,7 @@ impl TerminalEngine {
             if let Some(vp) = point_to_viewport(display_offset, indexed.point) {
                 if vp.line < num_rows && vp.column.0 < num_cols {
                     let flags = indexed.cell.flags;
+                    wrapped[vp.line] |= flags.contains(Flags::WRAPLINE);
                     let selected = content.selection.is_some_and(|range| {
                         range.contains_cell(&indexed, content.cursor.point, content.cursor.shape)
                     });
@@ -406,6 +410,7 @@ impl TerminalEngine {
         TerminalSnapshot {
             size: self.size,
             rows,
+            wrapped,
             cursor,
             display_offset,
             history_size: self.term.history_size(),

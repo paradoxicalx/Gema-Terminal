@@ -2965,6 +2965,8 @@ impl SessionTab {
 #[derive(Debug, Clone)]
 pub enum Message {
     NoOp,
+    LinkFailed(String),
+    CopyLink(String),
     WindowResized(f32),
     WindowResizedFor(window::Id, f32, f32),
     CursorMoved(Point),
@@ -3881,6 +3883,15 @@ fn one_bar_window(size: Size, min_size: Size) -> window::Settings {
 /// The text field that a tab shows while it gets a new name.
 pub const RENAME_TAB_INPUT_ID: &str = "rename-tab-input";
 
+/// Opens an address from a terminal in the browser.
+fn open_link(url: String) -> Task<Message> {
+    let open = tokio::task::spawn_blocking(move || crate::terminal_links::open_in_browser(&url));
+    Task::perform(open, |result| match result {
+        Ok(Err(err)) => Message::LinkFailed(err),
+        _ => Message::NoOp,
+    })
+}
+
 fn unfocus_all_inputs() -> Task<Message> {
     operation::focus(WidgetId::new("__gema_terminal_focus_sink__"))
 }
@@ -4502,6 +4513,8 @@ impl GemaApp {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NoOp => {}
+            Message::LinkFailed(err) => self.set_toast(ToastTone::Danger, err),
+            Message::CopyLink(url) => return iced::clipboard::write(url),
             Message::WindowResized(width) => {
                 self.window_width = width.max(480.0);
             }
@@ -9566,14 +9579,36 @@ impl GemaApp {
                     session.cache.clear();
                 }
             }
-            TerminalMessage::ContextMenu(pane) => {
+            TerminalMessage::OpenLink(url) => return open_link(url),
+            TerminalMessage::ContextMenu(pane, url) => {
                 tab.focused_pane = pane;
                 let owner_win = tab.owner_window;
-                let items = vec![
+                let mut items = Vec::new();
+                if let Some(url) = url {
+                    items.push(ContextMenuItem {
+                        label: "Open link".into(),
+                        icon: Some(icons::GLOBE),
+                        divider_before: false,
+                        danger: false,
+                        action: Box::new(Message::Terminal(
+                            tab_id,
+                            TerminalMessage::OpenLink(url.clone()),
+                        )),
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Copy link".into(),
+                        icon: Some(icons::COPY),
+                        divider_before: false,
+                        danger: false,
+                        action: Box::new(Message::CopyLink(url)),
+                    });
+                }
+                let has_link = !items.is_empty();
+                items.extend([
                     ContextMenuItem {
                         label: "Copy".into(),
                         icon: Some(icons::COPY),
-                        divider_before: false,
+                        divider_before: has_link,
                         danger: false,
                         action: Box::new(Message::Terminal(tab_id, TerminalMessage::Copy(pane))),
                     },
@@ -9621,7 +9656,7 @@ impl GemaApp {
                         danger: false,
                         action: Box::new(Message::PaneSplitTarget(tab_id, pane, Axis::Horizontal)),
                     },
-                ];
+                ]);
                 return self.update(Message::OpenContextMenuFor(owner_win, items));
             }
             TerminalMessage::Resize(pane, new_size) => {

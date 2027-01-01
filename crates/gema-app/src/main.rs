@@ -25,6 +25,7 @@ mod smoke;
 mod state;
 mod tab_strip;
 mod terminal_font;
+mod terminal_links;
 mod terminal_view;
 mod theme;
 mod updates;

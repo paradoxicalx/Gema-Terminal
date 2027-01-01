@@ -15,6 +15,7 @@ use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::input::{translate_key_event_full, KeyAction};
 use crate::terminal_font::TerminalFont;
+use crate::terminal_links::{link_at, Link};
 use crate::theme::{resolve_cell_color_with_theme, TerminalThemeDef};
 
 pub const TERMINAL_PADDING_X: f32 = 6.0;
@@ -61,7 +62,9 @@ pub enum TerminalMessage {
     /// Show the output this many lines above the newest.
     ScrollTo(pane_grid::Pane, usize),
     Resize(pane_grid::Pane, TermSize),
-    ContextMenu(pane_grid::Pane),
+    /// With the address under the mouse.
+    ContextMenu(pane_grid::Pane, Option<String>),
+    OpenLink(String),
 }
 
 /// Autocomplete action published when a key event is consumed by the popup.
@@ -175,6 +178,8 @@ pub struct TerminalCanvasState {
     scrollbar_hovered: bool,
     /// The part of a line that the wheel has turned, but that was not shown yet.
     wheel_rest: f32,
+    /// Ctrl or Cmd is held: a click opens the address under the mouse.
+    link_key: bool,
 }
 
 /// Whole lines to scroll now. A slow touchpad needs several events for one line.
@@ -228,6 +233,11 @@ impl TerminalCanvas<'_> {
         let max_col = usize::from(self.snapshot.size.cols).saturating_sub(1);
         let max_row = usize::from(self.snapshot.size.rows).saturating_sub(1);
         (col.min(max_col), row.min(max_row))
+    }
+
+    fn link_under(&self, cursor: mouse::Cursor, bounds: Rectangle) -> Option<Link> {
+        let (col, row) = self.cell_at_position(cursor.position_in(bounds)?);
+        link_at(self.snapshot, col, row)
     }
 
     fn is_over_scrollbar(&self, local_pos: Point, size: Size) -> bool {
@@ -328,6 +338,13 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                             .drag_scrollbar(local_pos.y, grab, bounds.size())
                             .map(Action::and_capture);
                     }
+                    if state.link_key {
+                        if let Some(link) = self.link_under(cursor, bounds) {
+                            return Some(
+                                Action::publish(TerminalMessage::OpenLink(link.url)).and_capture(),
+                            );
+                        }
+                    }
                     state.dragging = true;
                     state.drag_position = None;
                     let (col, row) = self.cell_at_position(local_pos);
@@ -342,7 +359,10 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                 }
                 mouse::Event::ButtonPressed(mouse::Button::Right) => {
                     cursor.position_in(bounds)?;
-                    Some(Action::publish(TerminalMessage::ContextMenu(self.pane)).and_capture())
+                    let url = self.link_under(cursor, bounds).map(|link| link.url);
+                    Some(
+                        Action::publish(TerminalMessage::ContextMenu(self.pane, url)).and_capture(),
+                    )
                 }
                 mouse::Event::CursorMoved { .. } if state.scrollbar_grab.is_some() => {
                     let local_pos = cursor.position_from(bounds.position())?;
@@ -372,7 +392,7 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                         .is_some_and(|pos| self.is_over_scrollbar(pos, bounds.size()));
                     let changed = hovered != state.scrollbar_hovered;
                     state.scrollbar_hovered = hovered;
-                    changed.then(Action::request_redraw)
+                    (changed || state.link_key).then(Action::request_redraw)
                 }
                 mouse::Event::WheelScrolled { delta } => {
                     cursor.position_in(bounds)?;
@@ -388,6 +408,11 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                 }
                 _ => None,
             },
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                let before = state.link_key;
+                state.link_key = modifiers.command();
+                (before != state.link_key).then(Action::request_redraw)
+            }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -472,7 +497,7 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let (cell_width, cell_height) = self.cell_metrics();
         let font_size = self.font_size;
@@ -520,6 +545,18 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
         });
 
         let mut layers = vec![geometry];
+        if state.link_key && !state.dragging {
+            if let Some(link) = self.link_under(cursor, bounds) {
+                let mut frame = Frame::new(renderer, bounds.size());
+                for (row, start, end) in link.spans {
+                    let x = PADDING_X + start as f32 * cell_width;
+                    let y = PADDING_Y + (row + 1) as f32 * cell_height - 2.0;
+                    let size = Size::new((end - start) as f32 * cell_width, 1.0);
+                    frame.fill_rectangle(Point::new(x, y), size, term_theme.foreground);
+                }
+                layers.push(frame.into_geometry());
+            }
+        }
         if let Some(thumb) = scrollbar_thumb(bounds.size(), self.snapshot) {
             // Not in the cache, because it changes under the mouse.
             let mut frame = Frame::new(renderer, bounds.size());
@@ -543,6 +580,8 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                 .is_some_and(|pos| self.is_over_scrollbar(pos, bounds.size()));
         if over_scrollbar || state.scrollbar_grab.is_some() {
             mouse::Interaction::Idle
+        } else if state.link_key && self.link_under(cursor, bounds).is_some() {
+            mouse::Interaction::Pointer
         } else if cursor.is_over(bounds) {
             mouse::Interaction::Text
         } else {
@@ -811,6 +850,7 @@ mod tests {
         let snapshot = TerminalSnapshot {
             size: TermSize::new(80, 24).unwrap(),
             rows: Vec::new(),
+            wrapped: Vec::new(),
             cursor: gema_term::CursorState {
                 col: 0,
                 row: 0,
@@ -838,6 +878,50 @@ mod tests {
             active_search_match: None,
             snapshot: &snapshot,
             cache: &Cache::new(),
+        });
+    }
+
+    #[test]
+    fn a_click_opens_a_link_only_while_the_key_is_held() {
+        let mut engine = gema_term::TerminalEngine::new(TermSize::new(80, 24).unwrap(), 100);
+        engine.feed(b"https://example.com/a");
+        let snapshot = engine.snapshot();
+        with_canvas(&TerminalFont::bundled(), |canvas| {
+            let canvas = TerminalCanvas {
+                snapshot: &snapshot,
+                ..canvas
+            };
+            let (width, height) = canvas.cell_metrics();
+            let bounds = Rectangle::with_size(Size::new(
+                width * 80.5 + PADDING_X * 2.0,
+                height * 24.5 + PADDING_Y * 2.0,
+            ));
+            let over_link = mouse::Cursor::Available(Point::new(20.0, 10.0));
+            let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            let mut state = TerminalCanvasState::default();
+            let click = |state: &mut TerminalCanvasState, cursor| {
+                let action = canvas
+                    .update(state, &press, bounds, cursor)
+                    .expect("action");
+                action.into_inner().0
+            };
+            assert!(matches!(
+                click(&mut state, over_link),
+                Some(TerminalMessage::StartSelection(..))
+            ));
+            let key = Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::COMMAND));
+            state = TerminalCanvasState::default();
+            let _ = canvas.update(&mut state, &key, bounds, over_link);
+            let opened = click(&mut state, over_link);
+            assert!(
+                matches!(&opened, Some(TerminalMessage::OpenLink(url)) if url == "https://example.com/a"),
+                "{opened:?}"
+            );
+            let beside = mouse::Cursor::Available(Point::new(20.0, 60.0));
+            assert!(matches!(
+                click(&mut state, beside),
+                Some(TerminalMessage::StartSelection(..))
+            ));
         });
     }
 
