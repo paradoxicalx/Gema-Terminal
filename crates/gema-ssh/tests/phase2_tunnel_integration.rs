@@ -577,3 +577,39 @@ async fn one_transport_serves_several_tcp_channels() {
     server.shutdown().await;
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn a_command_reports_its_output_and_how_it_ended() {
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "ops".into(),
+        password: Some("p".into()),
+        exec_stderr: "no such unit\n".into(),
+        exec_status: 5,
+        ..Default::default()
+    })
+    .await
+    .expect("start server");
+    let (prompter, _) = StaticAcceptPrompter::new(HostKeyDecision::Accept);
+    let prompter: Arc<dyn SshPrompter> = prompter;
+    let target = interactive_config("h", "127.0.0.1", server.addr().port(), "ops", "p");
+    let transport = connect_transport(&[], &target, &prompter)
+        .await
+        .expect("connect");
+
+    let limit = Duration::from_secs(5);
+    let done = transport
+        .run_command("systemctl status x", limit, 1024)
+        .await
+        .expect("run");
+    assert_eq!(done.output, "exec:systemctl status x\nno such unit\n");
+    assert_eq!(done.exit_status, Some(5));
+    assert!(!done.truncated);
+
+    let done = transport.run_command("x", limit, 4).await.expect("run");
+    assert_eq!(done.output, "exec");
+    assert_eq!(done.exit_status, Some(5));
+    assert!(done.truncated);
+
+    transport.close().await.expect("close");
+    server.shutdown().await;
+}

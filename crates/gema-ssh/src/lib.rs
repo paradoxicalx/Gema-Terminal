@@ -478,6 +478,15 @@ pub struct SshTransportGuard {
     jump_handles: Vec<Handle<ClientHandler>>,
 }
 
+/// What a command of [`SshTransportGuard::run_command`] left behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub output: String,
+    /// Missing when a signal ended the command or the connection was lost.
+    pub exit_status: Option<u32>,
+    pub truncated: bool,
+}
+
 impl SshTransportGuard {
     /// Opens a `direct-tcpip` channel to `remote_host:remote_port` over this transport.
     pub async fn open_tcp_channel(
@@ -499,6 +508,60 @@ impl SshTransportGuard {
                     "failed to open SSH tunnel to {remote_host}:{remote_port}: {err}"
                 ))
             })
+    }
+
+    /// Runs one command without a terminal and waits until it ends.
+    ///
+    /// The output is what the command wrote to both of its outputs, in the order in which
+    /// it arrived, up to `max_output` bytes. The rest is read and dropped.
+    pub async fn run_command(
+        &self,
+        command: &str,
+        time_limit: Duration,
+        max_output: usize,
+    ) -> Result<CommandOutcome, GemaError> {
+        let run = async {
+            let mut channel = self
+                .handle
+                .channel_open_session()
+                .await
+                .map_err(|err| GemaError::Ssh(format!("failed to open a channel: {err}")))?;
+            channel
+                .exec(true, command)
+                .await
+                .map_err(|err| GemaError::Ssh(format!("failed to start the command: {err}")))?;
+
+            let mut output = Vec::new();
+            let mut outcome = CommandOutcome::default();
+            // The exit status may come after the end of the output.
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                        let take = data.len().min(max_output - output.len());
+                        output.extend_from_slice(&data[..take]);
+                        outcome.truncated |= take < data.len();
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        outcome.exit_status = Some(exit_status);
+                    }
+                    ChannelMsg::Failure => {
+                        return Err(GemaError::Ssh(
+                            "The server refused to run the command".to_string(),
+                        ));
+                    }
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            outcome.output = String::from_utf8_lossy(&output).into_owned();
+            Ok(outcome)
+        };
+        tokio::time::timeout(time_limit, run).await.map_err(|_| {
+            GemaError::Ssh(format!(
+                "The command did not end within {} minutes",
+                time_limit.as_secs().div_ceil(60)
+            ))
+        })?
     }
 
     /// Closes the SSH transport session and any intermediate jump-host connections.

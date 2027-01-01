@@ -37,6 +37,9 @@ pub struct TestSshServerConfig {
     pub keyboard_interactive: Option<(String, String)>,
     pub on_sftp_subsystem: Option<SftpSubsystemHook>,
     pub on_exec: Option<ExecHook>,
+    /// What a command writes to its error output, and how it ends.
+    pub exec_stderr: String,
+    pub exec_status: u32,
     pub on_agent_forward: Option<AgentForwardHook>,
 }
 
@@ -329,8 +332,11 @@ impl server::Handler for HarnessHandler {
             format!("exec:{cmd}\n")
         };
         session.data(channel, reply)?;
-        session.exit_status_request(channel, 0)?;
+        if !self.config.exec_stderr.is_empty() {
+            session.extended_data(channel, 1, self.config.exec_stderr.clone())?;
+        }
         session.eof(channel)?;
+        session.exit_status_request(channel, self.config.exec_status)?;
         session.close(channel)?;
         Ok(())
     }

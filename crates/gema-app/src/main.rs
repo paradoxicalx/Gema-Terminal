@@ -23,6 +23,7 @@ mod sftp_editor;
 mod shortcuts;
 #[cfg(feature = "smoke-test")]
 mod smoke;
+mod snippet_batch;
 mod state;
 mod tab_strip;
 mod terminal_font;

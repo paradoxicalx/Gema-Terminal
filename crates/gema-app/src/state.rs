@@ -119,6 +119,7 @@ use crate::session_bridge::{
 };
 use crate::session_logger::{SessionLogStartMeta, SessionLoggerHandle};
 use crate::sftp_editor::{SftpEditorDoc, SftpServer, EDITOR_WINDOW_SIZE};
+use crate::snippet_batch::{BatchMessage, SnippetBatch};
 use crate::terminal_font::TerminalFont;
 use crate::terminal_view::TerminalMessage;
 use crate::theme::{resolve_terminal_theme, TerminalThemeDef, ThemeMode, TERMINAL_THEMES};
@@ -1320,6 +1321,23 @@ pub struct SnippetRunModalState {
 }
 
 impl SnippetRunModalState {
+    pub fn new(snippet: &Snippet, target_tab_id: u64, target_pane_id: u64) -> Self {
+        Self {
+            label: snippet.label.clone(),
+            raw_text: snippet.text.clone(),
+            target_tab_id,
+            target_pane_id,
+            vars: parse_snippet_variables(&snippet.text)
+                .into_iter()
+                .map(|v| SnippetVarInput {
+                    name: v.name,
+                    value: v.default_value.clone(),
+                    default_value: v.default_value,
+                })
+                .collect(),
+        }
+    }
+
     pub fn rendered_command(&self) -> String {
         let mut map = HashMap::new();
         for v in &self.vars {
@@ -3237,6 +3255,7 @@ pub enum Message {
     SnippetVarChanged(usize, String),
     SubmitSnippetRun,
     CancelSnippetRun,
+    SnippetBatch(BatchMessage),
 
     // Port Forwarding
     PortForwardSearchChanged(String),
@@ -3791,6 +3810,8 @@ pub struct GemaApp {
     pub active_prompt: Option<PromptModalState>,
     pub prompt_queue: VecDeque<PendingPrompt>,
     pub active_snippet_run: Option<SnippetRunModalState>,
+    pub snippet_batch: Option<SnippetBatch>,
+    pub last_batch_id: u64,
     pub sftp: SftpState,
     pub sftp_editors: Vec<SftpEditorDoc>,
     /// Gema ends once the last editor has closed.
@@ -4049,6 +4070,8 @@ impl GemaApp {
             active_prompt: None,
             prompt_queue: VecDeque::new(),
             active_snippet_run: None,
+            snippet_batch: None,
+            last_batch_id: 0,
             sftp: SftpState::new(user_home_dir(), resolve_data_dir()),
             sftp_editors: Vec::new(),
             quits_after_editors: false,
@@ -4085,6 +4108,7 @@ impl GemaApp {
             && self.active_prompt.is_none()
             && self.autopilot_dialog.is_none()
             && self.active_snippet_run.is_none()
+            && !self.batch_is_shown()
             && self.split_menu.is_none()
             && self.context_menu.is_none()
             && self.renaming_tab.is_none()
@@ -4144,6 +4168,7 @@ impl GemaApp {
             || self.active_prompt.is_some()
             || self.autopilot_dialog.is_some()
             || self.active_snippet_run.is_some()
+            || self.batch_is_shown()
             || self.renaming_tab.is_some()
             || self.share_modal.is_some()
             || self.import_modal.is_some()
@@ -5599,6 +5624,8 @@ impl GemaApp {
             | Message::SnippetVarChanged(_, _)
             | Message::SubmitSnippetRun
             | Message::CancelSnippetRun => return self.handle_snippet_message(message),
+
+            Message::SnippetBatch(message) => return self.handle_snippet_batch(message),
 
             Message::PortForwardSearchChanged(_)
             | Message::CyclePfSort
@@ -7837,7 +7864,7 @@ impl GemaApp {
         self.drawer = None;
     }
 
-    fn build_saved_host_ssh_plan(
+    pub(crate) fn build_saved_host_ssh_plan(
         &self,
         host_id: &str,
         term_size: TermSize,
@@ -10153,6 +10180,11 @@ impl GemaApp {
                 }
             }
             BridgeEvent::VaultChanged => self.refresh_vault(),
+            BridgeEvent::SnippetHost {
+                batch_id,
+                host_id,
+                run,
+            } => self.on_batch_progress(batch_id, &host_id, run),
             BridgeEvent::ShareViewerInput {
                 tab_id,
                 pane_id,
@@ -10500,20 +10532,7 @@ impl GemaApp {
         if vars.is_empty() {
             self.write_snippet_text_to_pane(tab_id, pane_id, &snippet.label, snippet.text);
         } else {
-            self.active_snippet_run = Some(SnippetRunModalState {
-                label: snippet.label,
-                raw_text: snippet.text,
-                target_tab_id: tab_id,
-                target_pane_id: pane_id,
-                vars: vars
-                    .into_iter()
-                    .map(|v| SnippetVarInput {
-                        name: v.name,
-                        value: v.default_value.clone(),
-                        default_value: v.default_value,
-                    })
-                    .collect(),
-            });
+            self.active_snippet_run = Some(SnippetRunModalState::new(&snippet, tab_id, pane_id));
         }
     }
 
@@ -11122,7 +11141,7 @@ impl GemaApp {
         self.advance_prompt_queue();
     }
 
-    fn cancel_active_prompt(&mut self) {
+    pub(crate) fn cancel_active_prompt(&mut self) {
         if let Some(modal) = self.active_prompt.take() {
             modal.prompt.cancel();
             self.advance_prompt_queue();
@@ -12798,6 +12817,7 @@ impl GemaApp {
             && self.active_prompt.is_none()
             && self.autopilot_dialog.is_none()
             && self.active_snippet_run.is_none()
+            && !self.batch_is_shown()
             && self.terminal_keyboard_focused
         {
             if let Some(shortcut) = match_terminal_shortcut(&key, modifiers, is_macos) {
@@ -12915,6 +12935,9 @@ impl GemaApp {
             }
             if self.active_snippet_run.take().is_some() || self.sftp.modal.take().is_some() {
                 return Task::none();
+            }
+            if self.batch_is_shown() {
+                return self.update(Message::SnippetBatch(BatchMessage::Close));
             }
         }
         if !self.command_palette.open

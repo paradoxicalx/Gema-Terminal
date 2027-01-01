@@ -17,6 +17,7 @@ pub mod port_forwarding;
 pub mod remote_desktop;
 pub mod settings;
 pub mod sftp;
+pub mod snippet_batch;
 pub mod snippets;
 pub mod terminal;
 
@@ -34,6 +35,7 @@ use iced::{
 use crate::fit_text::{fit_text, TIP_BACKGROUND, TIP_BORDER, TIP_DELAY, TIP_TEXT};
 use crate::frames::dialog_frame;
 use crate::icons;
+use crate::snippet_batch::BatchMessage;
 use crate::state::{
     ActiveTab, BrowserState, ContextMenuItem, ContextMenuState, DetachedTerminalWindow,
     DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, TabDragState, TabDropKind, Toast,
@@ -306,6 +308,10 @@ pub fn view_app(app: &GemaApp) -> Element<'_, Message> {
 
     if let Some(modal) = &app.active_snippet_run {
         layers.push(snippets::view_snippet_run_modal(modal, palette));
+    }
+
+    if let Some(batch) = app.snippet_batch.as_ref().filter(|batch| batch.shown) {
+        layers.push(snippet_batch::view_snippet_batch(app, batch, palette));
     }
 
     if let Some(modal) = &app.sftp.modal {
@@ -980,6 +986,9 @@ fn icon_tip(message: &Message) -> Option<&'static str> {
         | Message::OpenEditHostDrawer(_)
         | Message::OpenEditBrowserProfileDrawer(_) => "Edit",
         Message::CopyPublicKey(_) => "Copy public key",
+        Message::RunSnippet(_) => "Run in terminal",
+        Message::SnippetBatch(BatchMessage::Open(_)) => "Run on hosts",
+        Message::CopySnippet(_) => "Copy command",
         Message::NotesCopyContent => "Copy note",
         Message::NotesArmDelete => "Delete note",
         Message::LogsDelete(_) => "Delete log",

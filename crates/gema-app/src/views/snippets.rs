@@ -8,6 +8,7 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length};
 
 use crate::fit_text::fit_text;
 use crate::icons;
+use crate::snippet_batch::BatchMessage;
 use crate::state::{ContextMenuItem, GemaApp, Message, SnippetRunModalState};
 use crate::theme::Palette;
 use crate::views::{
@@ -48,6 +49,20 @@ pub fn view_snippets_screen<'a>(app: &'a GemaApp, palette: Palette) -> Element<'
             palette,
             Message::OpenNewSnippetDrawer,
         ));
+
+    if let Some(batch) = app.snippet_batch.as_ref().filter(|batch| !batch.shown) {
+        let label = if batch.is_running() {
+            "Show run"
+        } else {
+            "Last results"
+        };
+        left_controls = left_controls.push(ghost_btn(
+            Some(icons::ACTIVITY),
+            label,
+            palette,
+            Message::SnippetBatch(BatchMessage::Show),
+        ));
+    }
 
     if !all_tags.is_empty() {
         let mut opts = vec![TagOption {
@@ -213,6 +228,12 @@ fn view_snippet_card<'a>(
         palette,
         Message::RunSnippet(snippet.id.clone()),
     );
+    let batch_btn = toolbar_icon_btn(
+        icons::SERVER,
+        false,
+        palette,
+        Message::SnippetBatch(BatchMessage::Open(snippet.id.clone())),
+    );
     let copy_btn = toolbar_icon_btn(
         icons::COPY,
         false,
@@ -233,7 +254,7 @@ fn view_snippet_card<'a>(
             row![
                 icon_badge,
                 clipped_col(meta_col),
-                row![play_btn, copy_btn]
+                row![play_btn, batch_btn, copy_btn]
                     .spacing(2)
                     .align_y(Alignment::Center),
             ]
@@ -280,6 +301,15 @@ fn view_snippet_card<'a>(
             danger: false,
             divider_before: false,
             action: Box::new(Message::RunSnippet(snippet.id.clone())),
+        },
+        ContextMenuItem {
+            label: "Run on hosts…".to_string(),
+            icon: Some(icons::SERVER),
+            danger: false,
+            divider_before: false,
+            action: Box::new(Message::SnippetBatch(BatchMessage::Open(
+                snippet.id.clone(),
+            ))),
         },
         ContextMenuItem {
             label: "Copy command".to_string(),

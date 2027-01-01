@@ -959,6 +959,12 @@ pub enum BridgeEvent {
         key_epoch: Option<u32>,
     },
     VaultChanged,
+    /// How far a snippet is on one of several hosts.
+    SnippetHost {
+        batch_id: u64,
+        host_id: String,
+        run: crate::snippet_batch::HostRun,
+    },
     ShareViewerInput {
         tab_id: u64,
         pane_id: u64,
@@ -1089,6 +1095,20 @@ impl SessionBridge {
     /// Returns a clonable sender for emitting bridge events from detached async tasks.
     pub fn event_sender(&self) -> mpsc::UnboundedSender<BridgeEvent> {
         self.event_tx.clone()
+    }
+
+    pub(crate) fn prompt_ids(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.next_prompt_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn take_events(&self) -> mpsc::UnboundedReceiver<BridgeEvent> {
+        self.event_rx.lock().await.take().expect("the events")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn give_back_events(&self, events: mpsc::UnboundedReceiver<BridgeEvent>) {
+        *self.event_rx.lock().await = Some(events);
     }
 
     /// Spawns a local shell PTY session in the background.
@@ -2612,7 +2632,7 @@ pub(crate) fn persist_detected_host_os(store: &VaultStore, host_id: &str, os_key
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_prompters(
+pub(crate) fn build_prompters(
     store: &Arc<VaultStore>,
     event_tx: &mpsc::UnboundedSender<BridgeEvent>,
     next_prompt_id: &Arc<AtomicU64>,
