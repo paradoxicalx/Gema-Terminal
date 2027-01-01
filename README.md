@@ -29,16 +29,17 @@ with optional end-to-end encrypted sync to a server you run yourself.
 
 | Area | What you get |
 | --- | --- |
-| **Connections** | SSH, Mosh, Telnet, serial ports and local shells. Jump hosts, HTTP CONNECT and SOCKS5 proxies, SSH agent and agent forwarding |
-| **Terminal** | Tabs, split panes, multiple windows, search, broadcast input to several panes, autocomplete from history, 22 color themes |
-| **Files** | Dual-pane SFTP browser with a transfer queue, folder comparison, permissions and a built-in editor |
+| **Connections** | SSH, Mosh, Telnet, serial ports and local shells. Jump hosts, HTTP CONNECT and SOCKS5 proxies, SSH agent and agent forwarding. Lost connections are opened again |
+| **Terminal** | Tabs that come back after a restart, split panes, multiple windows, search, clickable web addresses, a notice when a long command ends, broadcast input to several panes, autocomplete from history, 22 color themes |
+| **Files** | Dual-pane SFTP browser with a transfer queue, copies between two servers, folder comparison, permissions and a built-in editor |
 | **Keys** | Create Ed25519, ECDSA and RSA keys, import existing keys and certificates, use FIDO2 security keys through your SSH agent |
 | **Remote desktop** | VNC and RDP in their own list, connected directly or through one of your SSH hosts |
 | **Port forwarding** | Local (`-L`), remote (`-R`) and dynamic SOCKS (`-D`) tunnels |
-| **Productivity** | Snippets with variables, Markdown notes, command palette, session logs, server health view |
+| **Productivity** | Snippets with variables that can run on many hosts at once, Markdown notes, command palette, session logs, server health view |
 | **Built-in browser** | Opens pages through a Chromium-based browser installed on your computer, with separate profiles |
 | **AI assistant** | Optional. Works with Ollama, OpenAI, Anthropic, Gemini or a compatible server, using your own key |
 | **Hermes Agent** | Optional. Starts [Hermes Agent](https://hermesagent.com) if it is installed, and lists its conversations and skills |
+| **Safety** | App lock with a password, daily backups of the vault |
 | **Team Sync** | Shared vaults, end-to-end encrypted, on your own server. Live terminal sharing by link |
 | **Import** | `~/.ssh/config`, `known_hosts`, Termius, Tabby, PuTTY, MobaXterm, SecureCRT, CSV, Lintas, Ansible inventories, AWS EC2, DigitalOcean and Google Cloud |
 
@@ -164,6 +165,7 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> (<kbd>⌘</kbd>+<kbd>K</kbd> on macOS) anywhe
 | Broadcast input | `Ctrl+Shift+B` | `⌘⇧B` |
 | AI assistant | `Ctrl+Alt+A` | `⌘⌥A` |
 | Settings | `Ctrl+,` | `⌘,` |
+| Lock Gema | `Ctrl+Shift+L` | `⌘⇧L` |
 
 In the file editor:
 
@@ -179,9 +181,18 @@ In the file editor:
 
 **Settings → Shortcuts** lists the first table, and the right-click menu of the editor the second.
 
+### Terminals
+
+- **Lost connections** are opened again for about half an hour, with growing pauses. Programs that ran on the server have ended by then, unless you used something like `tmux`.
+- **Tabs from last time** come back when Gema starts and connect when you open them.
+- **Web addresses** open in your browser with Ctrl-click (Cmd-click on macOS), or from the right-click menu, which names the real host first.
+- **Long commands:** when one that took 10 seconds or more ends in a terminal you are not looking at, Gema tells you.
+
+Each of these except the links has a switch in **Settings → Terminal**.
+
 ### Keys and identities
 
-Open **Keychain** in the sidebar. A **key** is an SSH key you generate or import. An **identity** is a username with a password or key that several hosts can share, so you change it in one place.
+Open **Keychain** in the sidebar. A **key** is an SSH key you generate or import. An **identity** is a username with a password or key that several hosts can share, so you change it in one place. If your servers use SSH certificates, add the certificate to its key and Gema signs in with it.
 
 Gema cannot create FIDO2 keys itself. Create one with `ssh-keygen -t ed25519-sk`, load it into your SSH agent, and Gema signs in through the agent.
 
@@ -190,7 +201,7 @@ Gema cannot create FIDO2 keys itself. Create one with `ssh-keygen -t ed25519-sk`
 Open the **SFTP** tab at the top, or right-click a host and choose **Connect via SFTP**. One side shows your computer, the other the server.
 
 - **Select** several files with Ctrl-click (Cmd-click on macOS), a range with Shift-click, or everything with **Select All**. The right-click menu then acts on all selected files.
-- **Transfers** copy files and folders between your computer and a server. Drag them to the other side or onto a folder there, or use the right-click menu. Files with the same name are replaced without a question, and links inside folders are left out. Copies directly between two servers are not supported yet.
+- **Transfers** copy files and folders between your computer and a server, or between two servers. Drag them to the other side or onto a folder there, or use the right-click menu. If files with the same name exist, Gema asks before it replaces them. Links inside folders are left out. Copies between two servers pass through your computer but are not saved there.
 - **Files from your file manager** can be dropped on the window to upload them. On Linux this needs X11, not Wayland.
 - **Compare** marks files that exist on one side only or differ in size.
 - **Edit in Gema** opens a file in the built-in editor and saves it back to where it came from. Right-click the text for all commands. Commenting uses the signs of the file type and is off for files without comments, such as JSON. Closing the window with unsaved changes asks first.
@@ -217,6 +228,8 @@ df -h {{mount=/}} && du -sh {{folder}}
 ```
 
 A host can also run a snippet automatically after it connects.
+
+**Run on hosts** runs a snippet on many hosts at once and shows the output and exit code of each. It uses connections of its own, five at a time, so your open terminals are not touched. A command that waits for input cannot be answered there.
 
 ### Port forwarding
 
@@ -252,16 +265,24 @@ Both need a [Team Sync server](#team-sync-server) and an account on it, which yo
 - **Team vaults:** create one from the vault menu at the top of the sidebar, invite people with a code, then share the key of the vault with each member. Members can be admins, editors or viewers.
 - **Live sharing:** the share button above a terminal creates a link that opens in a web browser. It is view-only unless you allow typing, expires after 15 minutes to 4 hours, and can have a passcode. It is [not end-to-end encrypted](#security).
 
+### App lock
+
+Turn it on in **Settings → Keychain**. Gema then asks for a password when it starts, after the minutes you choose without input, or at once with `Ctrl+Shift+L` (`⌘⇧L` on macOS). Sessions go on behind the lock.
+
+The lock keeps others away from an open Gema. It does not encrypt anything, so it does not replace locking your computer. If you forget the password, remove the entry `gema:app_lock` from your keychain and try any password; Gema then turns the lock off.
+
 ### Backup and your data
 
-**Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password.
+**Daily backups** are on by default. When something in the vault changed, Gema saves it once a day in the folder `backups` and keeps the last 10. They contain no passwords, private keys or settings. **Settings → Data** lists them and can bring one back: missing entries return, changed ones get their old values, and newer ones stay. A disk failure takes these backups too, so export your vault from time to time.
+
+**Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password. Importing a file without passwords keeps the saved ones, except for hosts whose address, login or route the file changes.
 
 | What | Linux | Windows | macOS |
 | --- | --- | --- | --- |
 | Data folder | `~/.local/share/gema-terminal` | `%LOCALAPPDATA%\gema-terminal` | `~/Library/Application Support/gema-terminal` |
 | Passwords and keys | Your keychain service | Credential Manager | Keychain |
 
-In the data folder, `vault.db` holds your hosts, notes and settings, and `logs/sessions` holds the session logs. Copying `vault.db` does not copy your passwords; use an export for that.
+In the data folder, `vault.db` holds your hosts, notes and settings, `backups` the daily backups, and `logs/sessions` the session logs. Copying `vault.db` does not copy your passwords; use an export for that.
 
 Session logs are on by default and contain the output of your terminals. They are deleted after 30 days unless you save them. You can turn them off, or change how long they are kept, in **Settings → Logs**.
 
