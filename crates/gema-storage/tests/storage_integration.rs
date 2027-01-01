@@ -896,4 +896,16 @@ fn an_import_without_secrets_keeps_the_saved_ones() {
     assert_eq!(saved.expect("kept").as_str(), "hunter2");
     let saved = store.get_identity_password(&identity.id).expect("read");
     assert_eq!(saved.expect("kept").as_str(), "hunter2");
+
+    // A file must not send the saved password to another server.
+    let elsewhere = plain.replace("web.example.test", "evil.example.test");
+    let password = |store: &VaultStore| store.get_host_secrets(&host.id).expect("read").password;
+    gema_storage::restore_own_backup(&store, &elsewhere).expect("own backup");
+    assert!(password(&store).is_some());
+    let report = gema_storage::import_lintas_json(&store, &plain, None).expect("import");
+    assert!(password(&store).is_none());
+    assert!(report
+        .skipped
+        .iter()
+        .any(|s| s.item == "saved password of web"));
 }

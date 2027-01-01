@@ -430,10 +430,28 @@ pub fn export_lintas_json(store: &VaultStore, password: Option<&str>) -> Result<
 }
 
 /// Imports a `.lintas.json` document into [`VaultStore`].
+///
+/// A file without secrets leaves the saved ones alone, unless it changes where they
+/// would be sent: whoever wrote the file could otherwise collect them.
 pub fn import_lintas_json(
     store: &VaultStore,
     text: &str,
     password: Option<&str>,
+) -> Result<ImportReport, GemaError> {
+    import_document(store, text, password, false)
+}
+
+/// Like [`import_lintas_json`] for a backup that Gema wrote itself on this computer.
+/// Saved secrets stay, also when an entry gets its old address back.
+pub fn restore_own_backup(store: &VaultStore, text: &str) -> Result<ImportReport, GemaError> {
+    import_document(store, text, None, true)
+}
+
+fn import_document(
+    store: &VaultStore,
+    text: &str,
+    password: Option<&str>,
+    is_own: bool,
 ) -> Result<ImportReport, GemaError> {
     let doc: LintasImportDoc = serde_json::from_str(text)
         .map_err(|_| GemaError::Validation(NOT_LINTAS_FILE_MSG.into()))?;
@@ -465,9 +483,9 @@ pub fn import_lintas_json(
     };
 
     // A file without secrets says nothing about the ones that are saved here.
-    let secret_update = |secret: Option<Zeroizing<String>>| match secret {
+    let secret_update = |secret: Option<Zeroizing<String>>, same_target: bool| match secret {
         Some(secret) => SecretUpdate::Set(secret),
-        None if decryption_key.is_none() => SecretUpdate::Keep,
+        None if decryption_key.is_none() && (same_target || is_own) => SecretUpdate::Keep,
         None => SecretUpdate::Clear,
     };
 
@@ -542,7 +560,11 @@ pub fn import_lintas_json(
         store.list_identities()?.into_iter().map(|i| i.id).collect();
     for ident in doc.data.identities {
         let exists = identity_ids.contains(&ident.id);
-        let password_update = secret_update(open_opt(ident.password.as_deref())?);
+        let password_update = secret_update(
+            open_opt(ident.password.as_deref())?,
+            // It names no server; the hosts that use it do.
+            true,
+        );
         let valid_key_id = filter_key(ident.key_id, &key_ids);
         let input = IdentityInput {
             id: non_empty_id(ident.id.clone()),
@@ -630,7 +652,11 @@ pub fn import_lintas_json(
         .iter()
         .map(|h| (h.address.clone(), h.port.unwrap_or(22), h.username.clone()))
         .collect();
-    let mut host_ids: HashSet<Id> = existing_hosts.into_iter().map(|h| h.id).collect();
+    let hosts_before: HashMap<Id, Host> = existing_hosts
+        .into_iter()
+        .map(|h| (h.id.clone(), h))
+        .collect();
+    let mut host_ids: HashSet<Id> = hosts_before.keys().cloned().collect();
     let mut pending_host_jumps: Vec<(Id, Id)> = Vec::new();
 
     for h in doc.data.hosts {
@@ -639,7 +665,7 @@ pub fn import_lintas_json(
             normalize_host_address(&h.address).unwrap_or_else(|| h.address.trim().to_string());
         if !exists
             && existing_targets.contains(&(
-                normalized_addr,
+                normalized_addr.clone(),
                 h.port.unwrap_or(22),
                 h.username.clone(),
             ))
@@ -647,9 +673,39 @@ pub fn import_lintas_json(
             report.duplicates.push(h.label.clone());
         }
 
-        let pw_update = secret_update(open_opt(h.password.as_deref())?);
-        let telnet_pw_update = secret_update(open_opt(h.telnet_password.as_deref())?);
-        let proxy_pw_update = secret_update(open_opt(h.proxy_password.as_deref())?);
+        let before = hosts_before.get(&h.id);
+        let same_host =
+            before.is_none_or(|b| b.address == normalized_addr && b.jump_host_id == h.jump_host_id);
+        let same_ssh = same_host
+            && before.is_none_or(|b| {
+                b.port.unwrap_or(22) == h.port.unwrap_or(22) && b.username == h.username
+            });
+        let same_telnet = same_host
+            && before.is_none_or(|b| {
+                b.telnet_port.unwrap_or(23) == h.telnet_port.unwrap_or(23)
+                    && b.telnet_username == h.telnet_username
+            });
+        let same_proxy = before.is_none_or(|b| {
+            b.proxy_type == h.proxy_type
+                && b.proxy_host == h.proxy_host
+                && b.proxy_port == h.proxy_port
+                && b.proxy_username == h.proxy_username
+        });
+        let pw_update = secret_update(open_opt(h.password.as_deref())?, same_ssh);
+        let telnet_pw_update = secret_update(open_opt(h.telnet_password.as_deref())?, same_telnet);
+        let proxy_pw_update = secret_update(open_opt(h.proxy_password.as_deref())?, same_proxy);
+        let loses_secret = before.is_some_and(|b| {
+            let clears = |has, update: &SecretUpdate| has && matches!(update, SecretUpdate::Clear);
+            clears(b.has_password, &pw_update)
+                || clears(b.has_telnet_password, &telnet_pw_update)
+                || clears(b.has_proxy_password, &proxy_pw_update)
+        });
+        if loses_secret && decryption_key.is_none() {
+            report.skipped.push(SkippedItem {
+                item: format!("saved password of {}", h.label),
+                reason: "the file changes where it would be sent".to_string(),
+            });
+        }
 
         let group_id = h.group_id.filter(|id| group_ids.contains(id));
         let identity_id = filter_ident(h.identity_id, &identity_ids);
@@ -807,15 +863,35 @@ pub fn import_lintas_json(
 
     // Remote desktops. A tunnel host missing from this vault is kept as is: the
     // connection then refuses to start instead of silently going direct.
-    let mut remote_ids: HashSet<Id> = store
+    let desktops_before: HashMap<Id, RemoteDesktop> = store
         .list_remote_desktops()?
         .into_iter()
-        .map(|d| d.id)
+        .map(|d| (d.id.clone(), d))
         .collect();
+    let mut remote_ids: HashSet<Id> = desktops_before.keys().cloned().collect();
     for d in doc.data.remote_desktops {
         let exists = remote_ids.contains(&d.id);
-        let password = secret_update(open_opt(d.password.as_deref())?);
         let item = format!("remote desktop {}", d.label);
+        let before = desktops_before.get(&d.id);
+        let same_target = before.is_none_or(|b| {
+            b.protocol == d.protocol
+                && b.address == d.address.trim()
+                && b.port == d.port
+                && b.username == d.username
+                && b.domain == d.domain
+                && b.nla == d.nla
+                && b.via_host_id == d.via_host_id
+        });
+        let password = secret_update(open_opt(d.password.as_deref())?, same_target);
+        if before.is_some_and(|b| b.has_password)
+            && decryption_key.is_none()
+            && matches!(password, SecretUpdate::Clear)
+        {
+            report.skipped.push(SkippedItem {
+                item: format!("saved password of {}", d.label),
+                reason: "the file changes where it would be sent".to_string(),
+            });
+        }
         let input = |password| RemoteDesktopInput {
             id: non_empty_id(d.id.clone()),
             label: d.label.clone(),

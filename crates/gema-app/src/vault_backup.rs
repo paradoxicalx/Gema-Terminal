@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use gema_core::GemaError;
-use gema_storage::{export_lintas_json, import_lintas_json, VaultStore};
+use gema_storage::{export_lintas_json, restore_own_backup, VaultStore};
 use iced::{Subscription, Task};
 use serde_json::Value;
 
@@ -151,7 +151,7 @@ fn restore(store: &VaultStore, dir: &Path, file: &Path) -> Result<String, GemaEr
     let text = fs::read_to_string(file)
         .map_err(|err| GemaError::Storage(format!("failed to read {}: {err}", file.display())))?;
     make(store, dir, Utc::now())?;
-    import_lintas_json(store, &text, None).map(|report| describe_report(&report))
+    restore_own_backup(store, &text).map(|report| describe_report(&report))
 }
 
 pub fn subscription(app: &GemaApp) -> Subscription<Message> {

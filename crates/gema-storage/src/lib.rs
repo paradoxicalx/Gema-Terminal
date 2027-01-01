@@ -25,8 +25,8 @@ pub use external_import::{
 
 pub use import_export::{
     export_lintas_json, import_known_hosts_text, import_lintas_json, import_ssh_config_text,
-    parse_known_hosts_file, parse_ssh_config, ImportReport, KnownHostsParseResult, SkippedItem,
-    SshConfigHost, SshConfigParseResult,
+    parse_known_hosts_file, parse_ssh_config, restore_own_backup, ImportReport,
+    KnownHostsParseResult, SkippedItem, SshConfigHost, SshConfigParseResult,
 };
 pub use secrets::{InMemorySecretStore, OsKeyringStore, SecretStore, UnavailableSecretStore};
 pub use vault::{HostSecrets, KeySecrets, VaultStore};
