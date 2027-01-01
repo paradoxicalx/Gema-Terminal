@@ -275,7 +275,7 @@ The lock keeps others away from an open Gema. It does not encrypt anything, so i
 
 **Daily backups** are on by default. When something in the vault changed, Gema saves it once a day in the folder `backups` and keeps the last 10. They contain no passwords, private keys or settings. **Settings → Data** lists them and can bring one back: missing entries return, changed ones get their old values, and newer ones stay. A disk failure takes these backups too, so export your vault from time to time.
 
-**Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password. Importing a file without passwords keeps the saved ones, except for hosts whose address, login or route the file changes.
+**Settings → Data** exports your vault to a `.gema.json` file. Passwords and keys are left out unless you include them, and can be encrypted with a password. Importing a file without passwords removes the saved passwords of the entries in it, because the file decides to which server they would be sent.
 
 | What | Linux | Windows | macOS |
 | --- | --- | --- | --- |
