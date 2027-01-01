@@ -5,7 +5,7 @@
 
 use std::process::{Command, Stdio};
 
-use gema_term::TerminalSnapshot;
+use gema_term::{RenderedCell, TerminalSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
@@ -14,8 +14,13 @@ pub struct Link {
     pub spans: Vec<(usize, usize, usize)>,
 }
 
-/// The address at a cell, also when it is wrapped over several lines.
-pub fn link_at(snapshot: &TerminalSnapshot, col: usize, row: usize) -> Option<Link> {
+/// The address at a cell, also when it is wrapped over several lines. Cells that are not
+/// `readable` end it: text in the colour of the background would change where it leads.
+pub fn link_at(
+    snapshot: &TerminalSnapshot,
+    (col, row): (usize, usize),
+    readable: impl Fn(&RenderedCell) -> bool,
+) -> Option<Link> {
     let wraps = |row: usize| snapshot.wrapped.get(row).copied().unwrap_or(false);
     let first = (0..row).rev().take_while(|above| wraps(*above)).count();
     let first = row - first;
@@ -25,7 +30,8 @@ pub fn link_at(snapshot: &TerminalSnapshot, col: usize, row: usize) -> Option<Li
     for line in first..=last.unwrap_or(snapshot.rows.len().saturating_sub(1)) {
         for (column, cell) in snapshot.rows.get(line)?.iter().enumerate() {
             if !cell.wide_char_spacer {
-                text.push((cell.ch, line, column));
+                let ch = if readable(cell) { cell.ch } else { ' ' };
+                text.push((ch, line, column));
             }
         }
     }
@@ -68,10 +74,15 @@ fn find_links(text: &[char]) -> Vec<(usize, usize)> {
         let host = start + scheme.len();
         let length = text[host..].iter().take_while(|ch| is_url(**ch)).count();
         let end = trim_end(text, host, host + length);
-        if text[host..end]
+        let has_host = text[host..end]
             .first()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '[')
-        {
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '[');
+        // "https://bank.example@other.example" leads to the second name.
+        let has_user = text[host..end]
+            .iter()
+            .take_while(|ch| !matches!(ch, '/' | '?' | '#'))
+            .any(|ch| *ch == '@');
+        if has_host && !has_user {
             links.push((start, end));
         }
         start = host + length;
@@ -180,6 +191,7 @@ mod tests {
             "file:///etc/passwd",
             "javascript:x",
             "https://-",
+            "https://bank.example@other.example/",
         ] {
             assert_eq!(first_link(text), None, "{text}");
         }
@@ -188,19 +200,22 @@ mod tests {
     #[test]
     fn a_wrapped_address_is_one_link() {
         let snapshot = screen(20, 5, "go https://example.com/a/long/path now\r\n");
-        let link = link_at(&snapshot, 2, 1).expect("second line");
+        let link = link_at(&snapshot, (2, 1), |_| true).expect("second line");
         assert_eq!(link.url, "https://example.com/a/long/path");
         assert_eq!(link.spans, [(0, 3, 20), (1, 0, 14)]);
-        assert_eq!(link_at(&snapshot, 5, 0), Some(link));
-        assert_eq!(link_at(&snapshot, 0, 0), None);
-        assert_eq!(link_at(&snapshot, 16, 1), None);
+        assert_eq!(link_at(&snapshot, (5, 0), |_| true), Some(link));
+        assert_eq!(link_at(&snapshot, (0, 0), |_| true), None);
+        assert_eq!(link_at(&snapshot, (16, 1), |_| true), None);
     }
 
     #[test]
     fn lines_that_only_touch_are_not_joined() {
         let snapshot = screen(13, 3, "https://a.b/c\r\nnext");
-        assert_eq!(link_at(&snapshot, 0, 0).expect("link").url, "https://a.b/c");
-        assert_eq!(link_at(&snapshot, 0, 1), None);
+        assert_eq!(
+            link_at(&snapshot, (0, 0), |_| true).expect("link").url,
+            "https://a.b/c"
+        );
+        assert_eq!(link_at(&snapshot, (0, 1), |_| true), None);
     }
 
     #[test]
@@ -210,13 +225,21 @@ mod tests {
         engine.scroll_display(2);
         let snapshot = engine.snapshot();
         assert!(snapshot.wrapped[1]);
-        assert_eq!(link_at(&snapshot, 0, 1), None);
+        assert_eq!(link_at(&snapshot, (0, 1), |_| true), None);
+    }
+
+    #[test]
+    fn unreadable_text_does_not_become_a_part_of_the_address() {
+        let snapshot = screen(40, 2, "https://a.example\x1b[30;40m.evil.test\x1b[0m/x");
+        let readable = |cell: &RenderedCell| cell.fg != cell.bg;
+        let link = link_at(&snapshot, (3, 0), readable).expect("link");
+        assert_eq!(link.url, "https://a.example");
     }
 
     #[test]
     fn a_hidden_target_is_ignored() {
         let snapshot = screen(40, 2, "\x1b]8;;https://evil.example\x07click\x1b]8;;\x07");
-        assert_eq!(link_at(&snapshot, 1, 0), None);
+        assert_eq!(link_at(&snapshot, (1, 0), |_| true), None);
     }
 
     #[test]

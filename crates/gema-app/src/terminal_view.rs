@@ -236,8 +236,10 @@ impl TerminalCanvas<'_> {
     }
 
     fn link_under(&self, cursor: mouse::Cursor, bounds: Rectangle) -> Option<Link> {
-        let (col, row) = self.cell_at_position(cursor.position_in(bounds)?);
-        link_at(self.snapshot, col, row)
+        let cell = self.cell_at_position(cursor.position_in(bounds)?);
+        link_at(self.snapshot, cell, |cell| {
+            is_readable(cell, self.terminal_theme)
+        })
     }
 
     fn is_over_scrollbar(&self, local_pos: Point, size: Size) -> bool {
@@ -703,6 +705,15 @@ fn draw_row_text(
     }
 }
 
+/// Whether a letter stands out from what is behind it.
+fn is_readable(cell: &RenderedCell, theme: &TerminalThemeDef) -> bool {
+    let text = effective_fg(cell, theme);
+    let behind = resolve_cell_color_with_theme(if cell.inverse { cell.fg } else { cell.bg }, theme);
+    let difference =
+        (text.r - behind.r).abs() + (text.g - behind.g).abs() + (text.b - behind.b).abs();
+    difference * text.a > 0.3
+}
+
 fn effective_fg(cell: &RenderedCell, theme: &TerminalThemeDef) -> Color {
     let mut color = if cell.inverse {
         resolve_cell_color_with_theme(cell.bg, theme)
@@ -923,6 +934,27 @@ mod tests {
                 Some(TerminalMessage::StartSelection(..))
             ));
         });
+    }
+
+    #[test]
+    fn default_text_is_readable_and_text_like_the_background_is_not() {
+        for theme in crate::theme::TERMINAL_THEMES {
+            let mut engine = gema_term::TerminalEngine::new(TermSize::new(20, 2).unwrap(), 100);
+            let back = theme.background.into_rgba8();
+            engine.feed(
+                format!(
+                    "a\x1b[38;2;{};{};{}mb\x1b[0;2mc",
+                    back[0],
+                    back[1].max(2) - 2,
+                    back[2]
+                )
+                .as_bytes(),
+            );
+            let row = &engine.snapshot().rows[0];
+            assert!(is_readable(&row[0], theme), "{}", theme.id);
+            assert!(!is_readable(&row[1], theme), "{}", theme.id);
+            assert!(is_readable(&row[2], theme), "{}", theme.id);
+        }
     }
 
     #[test]
