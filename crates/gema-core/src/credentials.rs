@@ -40,6 +40,8 @@ pub struct ResolvedSecrets {
     pub password: Option<Zeroizing<String>>,
     pub private_key: Option<Zeroizing<String>>,
     pub passphrase: Option<Zeroizing<String>>,
+    /// Belongs to `private_key`. Not a secret.
+    pub certificate: Option<String>,
     pub telnet_password: Option<Zeroizing<String>>,
     pub proxy_password: Option<Zeroizing<String>>,
 }
@@ -51,6 +53,7 @@ impl fmt::Debug for ResolvedSecrets {
             .field("password", &redact(&self.password))
             .field("private_key", &redact(&self.private_key))
             .field("passphrase", &redact(&self.passphrase))
+            .field("certificate", &self.certificate.is_some())
             .field("telnet_password", &redact(&self.telnet_password))
             .field("proxy_password", &redact(&self.proxy_password))
             .finish()
@@ -297,6 +300,7 @@ mod tests {
             password: Some(Zeroizing::new("pw1".to_string())),
             private_key: Some(Zeroizing::new("priv1".to_string())),
             passphrase: Some(Zeroizing::new("pass1".to_string())),
+            certificate: None,
             telnet_password: Some(Zeroizing::new("tel1".to_string())),
             proxy_password: Some(Zeroizing::new("prox1".to_string())),
         };

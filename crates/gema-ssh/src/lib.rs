@@ -19,7 +19,7 @@ use gema_core::host_key::{check_host_key, HostKeyCheck};
 use gema_core::{GemaError, HostKeyDecision, HostKeyFingerprint, SessionEvent, TermSize};
 use russh::client::{self, ChannelOpenHandle, Handle, Msg, Session};
 use russh::keys::{
-    decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
+    decode_secret_key, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
     PublicKeyOrCertificate,
 };
 use russh::{Channel, ChannelMsg, ChannelOpenFailure, ChannelStream, ChannelWriteHalf, Disconnect};
@@ -875,11 +875,10 @@ async fn open_pty_shell_session(
     })
 }
 
-pub(crate) async fn authenticate_decoded_key(
+async fn with_best_hash(
     handle: &mut Handle<ClientHandler>,
-    username: &str,
     key: PrivateKey,
-) -> Result<bool, GemaError> {
+) -> PrivateKeyWithHashAlg {
     let hash_alg = if key.algorithm().is_rsa() {
         handle
             .best_supported_rsa_hash()
@@ -890,7 +889,32 @@ pub(crate) async fn authenticate_decoded_key(
     } else {
         None
     };
-    let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg)
+}
+
+pub(crate) async fn authenticate_certificate(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    key: &PrivateKey,
+    certificate: &str,
+) -> Result<bool, GemaError> {
+    let failed = |err: String| GemaError::AuthFailed(format!("certificate: {err}"));
+    let certificate =
+        Certificate::from_openssh(certificate).map_err(|err| failed(err.to_string()))?;
+    let key = with_best_hash(handle, key.clone()).await;
+    let result = handle
+        .authenticate_openssh_cert(username, key, certificate)
+        .await
+        .map_err(|err| failed(err.to_string()))?;
+    Ok(result.success())
+}
+
+pub(crate) async fn authenticate_decoded_key(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    key: PrivateKey,
+) -> Result<bool, GemaError> {
+    let key_with_hash = with_best_hash(handle, key).await;
     let res = handle
         .authenticate_publickey(username, key_with_hash)
         .await

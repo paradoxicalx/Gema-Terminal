@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::agent::{is_fido2_algorithm, GemaSshAgent};
-use crate::{authenticate_decoded_key, ClientHandler};
+use crate::{authenticate_certificate, authenticate_decoded_key, ClientHandler};
 
 /// Boxed `Send` future used across async [`SshPrompter`] callbacks.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -250,8 +250,18 @@ pub(crate) async fn authenticate_interactive(
                 {
                     authenticated = true;
                 }
-            } else if let Ok(true) = authenticate_decoded_key(handle, username, key).await {
-                authenticated = true;
+            } else {
+                if let Some(certificate) = &config.secrets.certificate {
+                    authenticated = authenticate_certificate(handle, username, &key, certificate)
+                        .await
+                        .unwrap_or(false);
+                }
+                // The server may know the key itself, too.
+                authenticated = authenticated
+                    || matches!(
+                        authenticate_decoded_key(handle, username, key).await,
+                        Ok(true)
+                    );
             }
         }
     }

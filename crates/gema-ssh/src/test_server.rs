@@ -32,6 +32,8 @@ pub struct TestSshServerConfig {
     pub username: String,
     pub password: Option<String>,
     pub authorized_public_key: Option<PublicKey>,
+    /// Accepts certificates for `username` that this authority signed.
+    pub certificate_authority: Option<PublicKey>,
     pub keyboard_interactive: Option<(String, String)>,
     pub on_sftp_subsystem: Option<SftpSubsystemHook>,
     pub on_exec: Option<ExecHook>,
@@ -201,6 +203,21 @@ impl server::Handler for HarnessHandler {
                 .as_ref()
                 .is_some_and(|expected| expected.key_data() == key.public_key.key_data());
         if valid {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let authority = self.config.certificate_authority.as_ref();
+        let trusted = authority.is_some_and(|ca| certificate.signature_key() == ca.key_data());
+        let for_user = certificate.valid_principals().iter().any(|p| p == user);
+        if trusted && for_user && user == self.config.username {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())

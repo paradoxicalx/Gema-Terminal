@@ -1103,6 +1103,8 @@ pub struct KeyDraft {
     pub pem_input: String,
     pub pubkey_input: String,
     pub cert_input: String,
+    /// The certificate that the key had when the form was opened.
+    saved_certificate: String,
     pub public_key_preview: String,
     pub error: Option<String>,
 }
@@ -1122,6 +1124,7 @@ impl KeyDraft {
             pem_input: String::new(),
             pubkey_input: String::new(),
             cert_input: String::new(),
+            saved_certificate: String::new(),
             public_key_preview: String::new(),
             error: None,
         }
@@ -1163,7 +1166,8 @@ impl KeyDraft {
             clear_passphrase: false,
             pem_input: String::new(),
             pubkey_input: String::new(),
-            cert_input: String::new(),
+            cert_input: key.certificate.clone().unwrap_or_default(),
+            saved_certificate: key.certificate.clone().unwrap_or_default(),
             public_key_preview: key.public_key.clone(),
             error: None,
         }
@@ -6902,8 +6906,16 @@ impl GemaApp {
         if label.is_empty() {
             return Err("Key label is required".to_string());
         }
+        let certificate = draft.cert_input.trim();
+        // Before anything is saved, so that an error leaves no half-finished key.
+        let check = |public_key: &str| {
+            if certificate.is_empty() || draft.cert_input == draft.saved_certificate {
+                return Ok(());
+            }
+            gema_crypto::check_certificate(certificate, public_key)
+        };
 
-        match draft.mode {
+        let saved = match draft.mode {
             KeyDraftMode::Generate | KeyDraftMode::Fido2 => {
                 let pass = if draft.mode == KeyDraftMode::Fido2 {
                     None
@@ -6946,6 +6958,7 @@ impl GemaApp {
                     }
                     InspectOutcome::Invalid(reason) => return Err(reason),
                 };
+                check(&info.public_key_openssh)?;
                 let passphrase = match pass {
                     Some(p) => SecretUpdate::Set(Zeroizing::new(p)),
                     None => SecretUpdate::Clear,
@@ -6972,6 +6985,7 @@ impl GemaApp {
                     .get_key(id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "SSH key no longer exists".to_string())?;
+                check(&meta.public_key)?;
                 let secrets = self.store.get_key_secrets(id).map_err(|e| e.to_string())?;
                 let passphrase = if draft.clear_passphrase {
                     SecretUpdate::Clear
@@ -6992,7 +7006,11 @@ impl GemaApp {
                     })
                     .map_err(|e| e.to_string())
             }
-        }
+        }?;
+        self.store
+            .set_key_certificate(&saved.id, certificate)
+            .map_err(|e| e.to_string())?;
+        Ok(saved)
     }
 
     fn handle_import_ssh_known_hosts(&mut self) {
@@ -23569,6 +23587,53 @@ mod tests {
             .iter()
             .any(|h| h.label == "edge-1" && h.port == Some(2222)));
         assert!(!app.hosts.iter().any(|h| h.label == "edge-2"));
+    }
+
+    #[test]
+    fn the_certificate_of_a_key_is_checked_saved_and_removed() {
+        let mut app = test_app();
+        let pair = generate_ssh_key(KeyType::Ed25519, "k", None).expect("key");
+        let other = generate_ssh_key(KeyType::Ed25519, "other", None).expect("key");
+        let sign =
+            |key: &str, until| gema_crypto::test_utils::user_certificate(key, "deploy", until).0;
+        let forever = i64::MAX as u64;
+        let certificate = sign(&pair.public_key_openssh, forever);
+        let error = |app: &GemaApp| match &app.drawer {
+            Some(DrawerState::Key(draft)) => draft.error.clone(),
+            _ => None,
+        };
+
+        let _ = app.update(Message::OpenNewKeyDrawer(KeyDraftMode::Import));
+        let _ = app.update(Message::KeyDraftLabel("signed".into()));
+        let _ = app.update(Message::KeyDraftPem(pair.private_key_pem.to_string()));
+        let wrong = sign(&other.public_key_openssh, forever);
+        let _ = app.update(Message::KeyDraftCertificate(wrong));
+        let _ = app.update(Message::SaveKeyDraft);
+        assert!(error(&app).is_some_and(|e| e.contains("another key")));
+        assert!(app.keys.is_empty(), "nothing is saved halfway");
+
+        let _ = app.update(Message::KeyDraftCertificate(format!("{certificate}\n")));
+        let _ = app.update(Message::SaveKeyDraft);
+        assert_eq!(
+            app.keys[0].certificate.as_deref(),
+            Some(certificate.as_str())
+        );
+        let id = app.keys[0].id.clone();
+
+        // An old one does not stand in the way of other changes.
+        let old = sign(&pair.public_key_openssh, 1_000_000);
+        app.store.set_key_certificate(&id, &old).expect("old");
+        app.keys = app.store.list_keys().expect("keys");
+        let _ = app.update(Message::OpenEditKeyDrawer(id.clone()));
+        let _ = app.update(Message::KeyDraftLabel("renamed".into()));
+        let _ = app.update(Message::SaveKeyDraft);
+        assert_eq!(app.keys[0].label, "renamed");
+        assert_eq!(app.keys[0].certificate.as_deref(), Some(old.as_str()));
+
+        let _ = app.update(Message::OpenEditKeyDrawer(id));
+        let _ = app.update(Message::KeyDraftCertificate(String::new()));
+        let _ = app.update(Message::SaveKeyDraft);
+        assert_eq!(app.keys[0].certificate, None);
     }
 
     #[test]

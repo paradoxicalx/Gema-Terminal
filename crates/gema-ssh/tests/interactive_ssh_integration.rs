@@ -518,3 +518,73 @@ async fn interactive_password_fallback_emits_full_progress_sequence() {
     session.close().await.expect("close");
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_saved_certificate_logs_in_where_only_its_authority_is_known() {
+    let pair = generate_ssh_key(KeyType::Ed25519, "cert@test", None).expect("keygen");
+    let (certificate, authority) = gema_crypto::test_utils::user_certificate(
+        &pair.public_key_openssh,
+        "deploy",
+        i64::MAX as u64,
+    );
+    let server = TestSshServer::start(TestSshServerConfig {
+        username: "deploy".to_string(),
+        certificate_authority: Some(
+            russh::keys::PublicKey::from_openssh(&authority).expect("authority"),
+        ),
+        ..Default::default()
+    })
+    .await
+    .expect("server");
+
+    let store =
+        Arc::new(VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("store"));
+    let key = store
+        .save_key(SshKeyInput {
+            id: None,
+            label: "signed".to_string(),
+            key_type: KeyType::Ed25519,
+            public_key: pair.public_key_openssh,
+            private_key: pair.private_key_pem,
+            encrypted: false,
+            passphrase: SecretUpdate::Clear,
+        })
+        .expect("save key");
+    let host = store
+        .save_host(HostInput {
+            label: "srv".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: Some(server.addr().port()),
+            username: Some("deploy".to_string()),
+            key_id: Some(key.id.clone()),
+            ..HostInput::default()
+        })
+        .expect("save host");
+
+    let connect = || async {
+        let (connection, secrets) = store.resolve_host_credentials(&host.id).expect("resolve");
+        SshSession::connect_interactive(
+            SshInteractiveConfig {
+                connection,
+                secrets,
+                known_hosts: Vec::new(),
+                keepalive_seconds: 30,
+                timeout_seconds: 10,
+                term_size: Default::default(),
+                channel_capacity: 64,
+                progress_tx: None,
+                agent: None,
+            },
+            MockPrompter::new(Arc::clone(&store), HostKeyDecision::Accept),
+        )
+        .await
+    };
+
+    assert!(connect().await.is_err(), "the key alone is not known there");
+    store
+        .set_key_certificate(&key.id, &certificate)
+        .expect("save certificate");
+    let mut session = connect().await.expect("log in with the certificate");
+    session.close().await.expect("close");
+    server.shutdown().await;
+}

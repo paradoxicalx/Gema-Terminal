@@ -128,6 +128,14 @@ fn password_encrypted_lintas_export_round_trips_secrets_and_hierarchy() {
             passphrase: SecretUpdate::set("key-pass-123"),
         })
         .expect("save key");
+    let (certificate, _) = gema_crypto::test_utils::user_certificate(
+        &pair.public_key_openssh,
+        "deploy",
+        i64::MAX as u64,
+    );
+    store
+        .set_key_certificate(&key.id, &certificate)
+        .expect("certificate");
 
     let ident = store
         .save_identity(IdentityInput {
@@ -213,6 +221,8 @@ fn password_encrypted_lintas_export_round_trips_secrets_and_hierarchy() {
     );
     assert_eq!(report.imported, 6); // 1 key + 1 identity + 2 groups + 2 hosts
 
+    let restored = dest.get_key(&key.id).expect("get key").expect("key");
+    assert_eq!(restored.certificate.as_deref(), Some(certificate.as_str()));
     let restored_key = dest.get_key_secrets(&key.id).expect("key secrets");
     assert_eq!(
         restored_key.private_key.as_str(),

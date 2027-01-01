@@ -20,6 +20,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gema-crypto = { workspace = true, features = ["test-utils"] }
 gema-ssh = { path = ".", features = ["test-utils"] }
 gema-storage.workspace = true
 gema-term.workspace = true

@@ -2203,6 +2203,25 @@ pub fn view_key_drawer<'a>(
             .width(Length::Fill)
             .style(field_card_style(palette));
 
+            let cert_card = container(
+                column![
+                    card_title("Certificate", palette),
+                    modern_field(
+                        "Signed by your SSH authority",
+                        false,
+                        "ssh-ed25519-cert-v01@openssh.com AAAA... (optional)",
+                        &draft.cert_input,
+                        palette,
+                        false,
+                        Message::KeyDraftCertificate,
+                    ),
+                ]
+                .spacing(12),
+            )
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(field_card_style(palette));
+
             body = body
                 .push(general_card)
                 .push(
@@ -2211,6 +2230,7 @@ pub fn view_key_drawer<'a>(
                         .width(Length::Fill)
                         .style(field_card_style(palette)),
                 )
+                .push(cert_card)
                 .push(pass_card);
             footer = primary_action_btn("Save changes", palette, Message::SaveKeyDraft);
         }

@@ -24,3 +24,7 @@ sha2.workspace = true
 unicode-normalization.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+
+[features]
+# Signs certificates for tests.
+test-utils = []

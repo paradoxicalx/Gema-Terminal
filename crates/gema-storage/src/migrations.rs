@@ -273,6 +273,7 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE hosts DROP COLUMN vnc_via_ssh;
     ALTER TABLE hosts DROP COLUMN rdp_settings;
     "#,
+    "ALTER TABLE keys ADD COLUMN certificate TEXT;",
 ];
 
 pub(crate) fn ensure_secure_parent_dir(db_path: &Path) -> Result<(), GemaError> {

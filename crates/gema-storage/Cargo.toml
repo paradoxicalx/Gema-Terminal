@@ -24,6 +24,7 @@ keyring-core = "1.1"
 windows-native-keyring-store = "1.1"
 
 [dev-dependencies]
+gema-crypto = { workspace = true, features = ["test-utils"] }
 aes.workspace = true
 cbc.workspace = true
 hex.workspace = true

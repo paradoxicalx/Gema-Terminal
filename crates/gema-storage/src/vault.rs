@@ -634,6 +634,18 @@ impl VaultStore {
             .map_err(map_sql_err)
     }
 
+    /// Sets the certificate of a key; an empty one removes it.
+    pub fn set_key_certificate(&self, id: &str, certificate: &str) -> Result<(), GemaError> {
+        let certificate = Some(certificate.trim()).filter(|c| !c.is_empty());
+        self.lock_conn()?
+            .execute(
+                "UPDATE keys SET certificate = ?2 WHERE id = ?1",
+                params![id, certificate],
+            )
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
+
     pub fn delete_key(&self, id: &str) -> Result<(), GemaError> {
         let existing = {
             let conn = self.lock_conn()?;
@@ -889,18 +901,20 @@ impl VaultStore {
             },
         };
 
-        let (private_key, passphrase) = match resolved.key_id.as_deref() {
+        let (private_key, passphrase, certificate) = match resolved.key_id.as_deref() {
             Some(key_id) => {
                 let ks = self.get_key_secrets(key_id)?;
-                (Some(ks.private_key), ks.passphrase)
+                let certificate = self.get_key(key_id)?.and_then(|key| key.certificate);
+                (Some(ks.private_key), ks.passphrase, certificate)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
 
         let secrets = ResolvedSecrets {
             password,
             private_key,
             passphrase,
+            certificate,
             telnet_password: host_secrets.telnet_password,
             proxy_password: host_secrets.proxy_password,
         };
@@ -2289,6 +2303,7 @@ fn row_to_key(row: &Row<'_>) -> rusqlite::Result<SshKey> {
         label: row.get("label")?,
         key_type,
         public_key: row.get("public_key")?,
+        certificate: row.get("certificate")?,
         encrypted: row.get::<_, i64>("encrypted")? == 1,
         has_passphrase: row.get::<_, i64>("has_passphrase")? == 1,
         created_at: row.get("created_at")?,

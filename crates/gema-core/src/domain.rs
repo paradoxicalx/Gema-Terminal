@@ -253,6 +253,9 @@ pub struct SshKey {
     #[serde(rename = "type")]
     pub key_type: KeyType,
     pub public_key: String,
+    /// Signed by an authority that the servers trust, in the format of `*-cert.pub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
     pub encrypted: bool,
     pub has_passphrase: bool,
     pub created_at: String,

@@ -13,13 +13,16 @@ pub use export_crypto::{
 pub use external_import::{decrypt_tabby_vault, xsalsa20poly1305_open_easy};
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gema_core::domain::KeyType;
 use gema_core::GemaError;
 use russh::keys::key::safe_rng;
+use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{
-    decode_secret_key, Algorithm, EcdsaCurve, Error as KeyError, HashAlg, PrivateKey,
+    decode_secret_key, Algorithm, Certificate, EcdsaCurve, Error as KeyError, HashAlg, PrivateKey,
+    PublicKey,
 };
 use zeroize::Zeroizing;
 
@@ -123,6 +126,26 @@ pub fn generate_ssh_key(
     })
 }
 
+/// Checks that `certificate` (the content of a `*-cert.pub` file) lets the owner of
+/// `public_key` log in. Whether a server trusts its authority is not known here.
+pub fn check_certificate(certificate: &str, public_key: &str) -> Result<(), String> {
+    let certificate = Certificate::from_openssh(certificate.trim())
+        .map_err(|err| format!("This is not an OpenSSH certificate ({err})"))?;
+    let public_key = PublicKey::from_openssh(public_key.trim())
+        .map_err(|err| format!("The public key cannot be read ({err})"))?;
+    if certificate.public_key() != public_key.key_data() {
+        return Err("This certificate belongs to another key".to_string());
+    }
+    if certificate.cert_type() != CertType::User {
+        return Err("This certificate is for a server, not for a user".to_string());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    if now.is_ok_and(|now| certificate.valid_before() <= now.as_secs()) {
+        return Err("This certificate has expired".to_string());
+    }
+    Ok(())
+}
+
 /// Inspects a private key PEM/PPK string without emitting secret material.
 pub fn inspect_private_key(pem: &str, passphrase: Option<&str>) -> InspectOutcome {
     let trimmed = pem.trim();
@@ -184,9 +207,64 @@ fn map_algorithm(alg: Algorithm) -> Option<KeyType> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils {
+    use super::*;
+    use russh::keys::ssh_key::certificate::Builder;
+
+    /// Signs `public_key` for `user` with a new authority. Returns the certificate and the
+    /// public key of the authority.
+    pub fn user_certificate(public_key: &str, user: &str, valid_before: u64) -> (String, String) {
+        certificate(public_key, user, valid_before, CertType::User)
+    }
+
+    pub(crate) fn certificate(
+        public_key: &str,
+        user: &str,
+        valid_before: u64,
+        cert_type: CertType,
+    ) -> (String, String) {
+        let authority = generate_ssh_key(KeyType::Ed25519, "authority", None).expect("authority");
+        let authority = PrivateKey::from_openssh(authority.private_key_pem.as_str()).expect("pem");
+        let key = PublicKey::from_openssh(public_key).expect("public key");
+        let mut builder =
+            Builder::new([7; 32], key.key_data().clone(), 0, valid_before).expect("builder");
+        builder.cert_type(cert_type).expect("type");
+        builder.key_id("test").expect("key id");
+        builder.valid_principal(user).expect("principal");
+        let certificate = builder.sign(&authority).expect("sign");
+        (
+            certificate.to_openssh().expect("certificate"),
+            authority.public_key().to_openssh().expect("authority key"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_certificate_must_be_valid_for_its_key() {
+        let key = |name| generate_ssh_key(KeyType::Ed25519, name, None).expect("key");
+        let (mine, other) = (
+            key("mine").public_key_openssh,
+            key("other").public_key_openssh,
+        );
+        let forever = i64::MAX as u64;
+        let sign = |until, kind| test_utils::certificate(&mine, "deploy", until, kind).0;
+
+        let good = sign(forever, CertType::User);
+        assert_eq!(check_certificate(&format!("\n{good}\n"), &mine), Ok(()));
+        let refused = |certificate: &str, public_key: &str, reason: &str| {
+            let error = check_certificate(certificate, public_key).expect_err(reason);
+            assert!(error.contains(reason), "{error}");
+        };
+        refused(&good, &other, "another key");
+        refused(&sign(forever, CertType::Host), &mine, "for a server");
+        refused(&sign(1_000_000, CertType::User), &mine, "expired");
+        refused(&mine, &mine, "not an OpenSSH certificate");
+    }
 
     #[test]
     fn generates_and_inspects_plain_ed25519_key() {

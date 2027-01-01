@@ -302,18 +302,15 @@ impl GemaSshAgent {
         };
 
         for identity in identities {
-            let pk = match identity {
-                AgentIdentity::PublicKey { key, .. } => key,
-                AgentIdentity::Certificate { .. } => continue,
+            let key_data = match &identity {
+                AgentIdentity::PublicKey { key, .. } => key.key_data(),
+                AgentIdentity::Certificate { certificate, .. } => certificate.public_key(),
             };
-
-            if let Some(expected) = preferred_public_key {
-                if pk.key_data() != expected.key_data() {
-                    continue;
-                }
+            if preferred_public_key.is_some_and(|expected| key_data != expected.key_data()) {
+                continue;
             }
 
-            let hash_alg = if pk.algorithm().is_rsa() {
+            let hash_alg = if key_data.algorithm().is_rsa() {
                 handle
                     .best_supported_rsa_hash()
                     .await
@@ -324,17 +321,21 @@ impl GemaSshAgent {
                 None
             };
 
-            if let Ok(res) = handle
-                .authenticate_publickey_with(username, pk, hash_alg, &mut client)
-                .await
-            {
-                if res.success() {
-                    return Ok(true);
+            let result = match identity {
+                AgentIdentity::PublicKey { key, .. } => {
+                    handle
+                        .authenticate_publickey_with(username, key, hash_alg, &mut client)
+                        .await
                 }
-            }
-
-            if preferred_public_key.is_some() {
-                break;
+                AgentIdentity::Certificate { certificate, .. } => {
+                    handle
+                        .authenticate_certificate_with(username, certificate, hash_alg, &mut client)
+                        .await
+                }
+            };
+            // The agent can hold the same key with and without a certificate.
+            if result.is_ok_and(|res| res.success()) {
+                return Ok(true);
             }
         }
 

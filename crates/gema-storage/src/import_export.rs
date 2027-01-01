@@ -307,6 +307,7 @@ struct ImportKeyDto {
     #[serde(rename = "type")]
     key_type: Option<KeyType>,
     public_key: String,
+    certificate: Option<String>,
     encrypted: bool,
     private_key: Option<String>,
     passphrase: Option<String>,
@@ -505,6 +506,11 @@ pub fn import_lintas_json(
         };
         match store.save_key(input) {
             Ok(saved) => {
+                // One that does not belong to the key would only be refused by servers.
+                let certificate = k.certificate.as_deref().filter(|certificate| {
+                    gema_crypto::check_certificate(certificate, &saved.public_key).is_ok()
+                });
+                store.set_key_certificate(&saved.id, certificate.unwrap_or_default())?;
                 key_ids.insert(saved.id);
                 count_entry(exists, &mut report);
             }
