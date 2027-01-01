@@ -37,7 +37,7 @@ use crate::icons;
 use crate::state::{
     ActiveTab, BrowserState, ContextMenuItem, ContextMenuState, DetachedTerminalWindow,
     DrawerState, GemaApp, Message, NewTeamVaultModal, SessionTab, TabDragState, TabDropKind, Toast,
-    ToastTone, VaultSection, VaultSwitcherAnchor,
+    ToastTone, VaultSection, VaultSwitcherAnchor, TAB_MENU_WIDTH,
 };
 use crate::tab_strip::TabStrip;
 use crate::theme::{Palette, ThemeMode};
@@ -45,6 +45,8 @@ use crate::theme::{Palette, ThemeMode};
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
 const TAB_STRIP: iced::widget::Id = iced::widget::Id::new("titlebar-tabs");
 const ADD_TAB_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-add-tab");
+const CONTEXT_MENU: iced::widget::Id = iced::widget::Id::new("context-menu");
+const HIDDEN_TABS_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-hidden-tabs");
 const SETTINGS_BUTTON: iced::widget::Id = iced::widget::Id::new("titlebar-settings");
 pub const SIDEBAR_WIDTH: f32 = 211.0;
 pub const DRAWER_WIDTH: f32 = 396.0;
@@ -792,7 +794,15 @@ fn view_titlebar(app: &GemaApp, palette: Palette, is_macos: bool) -> Element<'_,
     .on_press(Message::DragWindow)
     .on_double_click(Message::MaximizeWindow);
 
-    let tabs_and_drag = view_tabs_and_drag(tabs, active_index, add_tab_btn, drag_region);
+    let tabs_and_drag = view_tabs_and_drag(
+        app,
+        palette,
+        None,
+        tabs,
+        active_index,
+        add_tab_btn,
+        drag_region,
+    );
 
     let is_session = matches!(app.active_tab, ActiveTab::Session(_));
     let ai_btn = titlebar_action_btn(
@@ -1053,8 +1063,71 @@ fn tab_label<'a>(title: String, color: Color) -> Element<'a, Message> {
         .into()
 }
 
+/// The tabs in the bar of a window, in the order in which they are shown.
+fn tabs_of_window(app: &GemaApp, window: Option<iced::window::Id>) -> Vec<ActiveTab> {
+    let sessions = app.sessions.iter().filter(|t| t.owner_window == window);
+    let mut tabs: Vec<ActiveTab> = sessions.map(|t| ActiveTab::Session(t.id)).collect();
+    if window.is_none() {
+        tabs.extend(app.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
+        tabs.extend(app.remote_tabs.iter().map(|t| ActiveTab::Remote(t.id)));
+        tabs.extend(app.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
+    }
+    tabs
+}
+
+fn session_icon(session: &SessionTab) -> &'static [u8] {
+    if session.is_split() {
+        icons::COLUMNS
+    } else if session.is_local_only() {
+        icons::TERMINAL_PROMPT
+    } else {
+        icons::SERVER
+    }
+}
+
+/// The entry that goes to a tab.
+fn tab_menu_item(
+    app: &GemaApp,
+    window: Option<iced::window::Id>,
+    tab: ActiveTab,
+) -> Option<ContextMenuItem> {
+    let (label, icon) = match tab {
+        ActiveTab::Session(id) => {
+            let session = app.sessions.iter().find(|t| t.id == id)?;
+            (session.title.clone(), session_icon(session))
+        }
+        ActiveTab::Log(id) => {
+            let log = app.open_log_tabs.iter().find(|t| t.id == id)?;
+            (log.title.clone(), icons::FILE_TEXT)
+        }
+        ActiveTab::Remote(id) => {
+            let remote = app.remote_tabs.iter().find(|t| t.id == id)?;
+            (remote.title.clone(), icons::MONITOR)
+        }
+        ActiveTab::Browser(id) => {
+            let title = BrowserState::tab_display_title(app.browser.tab(id)?);
+            (title, icons::GLOBE)
+        }
+        ActiveTab::Vaults | ActiveTab::Sftp | ActiveTab::Settings => return None,
+    };
+    let action = match (window, tab) {
+        (Some(_), ActiveTab::Session(id)) => Message::ActivateTabInWindow(window, id),
+        _ => Message::ActivateTab(tab),
+    };
+    Some(ContextMenuItem {
+        label,
+        icon: Some(icon),
+        danger: false,
+        divider_before: false,
+        action: Box::new(action),
+    })
+}
+
 /// The tabs, the button for a new one, and the empty part that moves the window.
 fn view_tabs_and_drag<'a>(
+    app: &'a GemaApp,
+    palette: Palette,
+    window: Option<iced::window::Id>,
     tabs: Vec<Element<'a, Message>>,
     active: Option<usize>,
     add_tab_btn: impl Into<Element<'a, Message>>,
@@ -1066,7 +1139,50 @@ fn view_tabs_and_drag<'a>(
     const MIN_DRAG_WIDTH: f32 = 24.0;
 
     let reserved = ADD_TAB_WIDTH + MIN_DRAG_WIDTH + 2.0 * SPACING;
-    let strip = TabStrip::new(TAB_STRIP, tabs, active, 30.0, reserved);
+    let more = button(centered_icon(
+        icons::CHEVRON_DOWN,
+        16.0,
+        palette.titlebar_fg,
+    ))
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .on_press(Message::NoOp)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.1)
+            } else {
+                Color::TRANSPARENT
+            },
+        )),
+        text_color: palette.titlebar_fg,
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    });
+    let more = container(with_tip(more, "Hidden tabs")).id(HIDDEN_TABS_BUTTON);
+    let on_more = move |hidden: Vec<usize>, place: Rectangle| {
+        let all = tabs_of_window(app, window);
+        let items = hidden
+            .into_iter()
+            .filter_map(|index| tab_menu_item(app, window, *all.get(index)?))
+            .collect();
+        let right = place.x + place.width;
+        let position = Point::new(right - TAB_MENU_WIDTH, place.y + place.height + 4.0);
+        Message::OpenTabMenu(window, position, items)
+    };
+    let strip = TabStrip::new(
+        TAB_STRIP,
+        tabs,
+        more.into(),
+        on_more,
+        active,
+        30.0,
+        reserved,
+    );
     row![
         strip,
         container(add_tab_btn).id(ADD_TAB_BUTTON),
@@ -1678,24 +1794,7 @@ fn build_common_tab_context_menu(
     owner_win: Option<iced::window::Id>,
     close_msg: Message,
 ) -> Vec<ContextMenuItem> {
-    let all_tabs: Vec<ActiveTab> = if owner_win.is_some() {
-        app.sessions
-            .iter()
-            .filter(|t| t.owner_window == owner_win)
-            .map(|t| ActiveTab::Session(t.id))
-            .collect()
-    } else {
-        let mut list: Vec<ActiveTab> = app
-            .sessions
-            .iter()
-            .filter(|t| t.owner_window.is_none())
-            .map(|t| ActiveTab::Session(t.id))
-            .collect();
-        list.extend(app.open_log_tabs.iter().map(|t| ActiveTab::Log(t.id)));
-        list.extend(app.remote_tabs.iter().map(|t| ActiveTab::Remote(t.id)));
-        list.extend(app.browser.tabs.iter().map(|t| ActiveTab::Browser(t.id)));
-        list
-    };
+    let all_tabs = tabs_of_window(app, owner_win);
     let has_others = all_tabs.iter().any(|t| *t != target);
     let has_right = all_tabs
         .iter()
@@ -1751,17 +1850,11 @@ fn view_session_tab_chip<'a>(
             ..container::Style::default()
         });
 
-    let kind_icon = if session.is_split() {
-        icons::icon(icons::COLUMNS, 13.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
-    } else if session.is_local_only() {
-        icons::icon(
-            icons::TERMINAL_PROMPT,
-            14.0,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.7),
-        )
-    } else {
-        icons::icon(icons::SERVER, 14.0, Color::from_rgba(1.0, 1.0, 1.0, 0.7))
-    };
+    let kind_icon = icons::icon(
+        session_icon(session),
+        if session.is_split() { 13.0 } else { 14.0 },
+        Color::from_rgba(1.0, 1.0, 1.0, 0.7),
+    );
 
     let close_chip = button(centered_icon(
         icons::CLOSE,
@@ -2564,7 +2657,15 @@ pub fn view_detached_terminal_window<'a>(
     .on_press(Message::DragWindowFor(win_id))
     .on_double_click(Message::MaximizeWindowFor(win_id));
 
-    let tabs_and_drag = view_tabs_and_drag(tabs, active_index, add_tab_btn, drag_region);
+    let tabs_and_drag = view_tabs_and_drag(
+        app,
+        palette,
+        Some(win_id),
+        tabs,
+        active_index,
+        add_tab_btn,
+        drag_region,
+    );
 
     let mut bar = Row::new()
         .spacing(6)
@@ -4017,15 +4118,21 @@ pub fn context_menu_overlay<'a>(
     palette: Palette,
     menu_state: &'a ContextMenuState,
 ) -> Element<'a, Message> {
-    let menu_w = 212.0;
+    let menu_w = menu_state.width;
     let est_h = (menu_state.items.len() as f32) * 32.0 + 16.0;
+    let window = menu_state
+        .window_id
+        .and_then(|id| app.detached_windows.iter().find(|w| w.window_id == id))
+        .map_or(Size::new(app.window_width, app.window_height), |w| {
+            Size::new(w.width, w.height)
+        });
     let left = menu_state
         .position
         .x
-        .clamp(8.0, (app.window_width - menu_w - 12.0).max(8.0));
+        .clamp(8.0, (window.width - menu_w - 12.0).max(8.0));
     let top = menu_state.position.y.clamp(
         TITLEBAR_HEIGHT + 4.0,
-        (820.0 - est_h).max(TITLEBAR_HEIGHT + 4.0),
+        (window.height - est_h - 8.0).max(TITLEBAR_HEIGHT + 4.0),
     );
 
     let mut col = Column::new().spacing(2).width(Length::Fixed(menu_w));
@@ -4042,13 +4149,7 @@ pub fn context_menu_overlay<'a>(
         if let Some(bytes) = item.icon {
             r = r.push(icons::icon(bytes, 14.0, fg));
         }
-        r = r.push(
-            text(&item.label)
-                .size(13.0)
-                .font(FONT_MEDIUM)
-                .color(fg)
-                .wrapping(text::Wrapping::None),
-        );
+        r = r.push(fit_text(&item.label).size(13.0).font(FONT_MEDIUM).color(fg));
         let danger = item.danger;
         let row_btn = button(container(r).padding([6, 10]).width(Length::Fill))
             .width(Length::Fill)
@@ -4077,16 +4178,21 @@ pub fn context_menu_overlay<'a>(
         col = col.push(row_btn);
     }
 
-    let menu_box = mouse_area(container(col).padding(6).style(move |_| container::Style {
-        background: Some(Background::Color(palette.dropdown_menu_bg)),
-        border: Border {
-            width: 1.0,
-            color: palette.input_border,
-            radius: 10.0.into(),
-        },
-        shadow: palette.shadow_popover(),
-        ..container::Style::default()
-    }))
+    let menu_box = mouse_area(
+        container(modern_scrollable(col, palette))
+            .id(CONTEXT_MENU)
+            .padding(6)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(palette.dropdown_menu_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: palette.input_border,
+                    radius: 10.0.into(),
+                },
+                shadow: palette.shadow_popover(),
+                ..container::Style::default()
+            }),
+    )
     .on_press(Message::NoOp);
 
     mouse_area(
@@ -5045,7 +5151,10 @@ mod tests {
         let delta = ScrollDelta::Lines { x: 0.0, y: -100.0 };
         ui.simulate([iced::Event::Mouse(Event::WheelScrolled { delta })]);
         let tab = bounds_of(&mut ui, last);
-        assert!((tab.x + tab.width - strip.x - strip.width).abs() < 0.1);
+        assert!(
+            (tab.x + tab.width - strip.x - strip.width).abs() < 0.1,
+            "{tab:?} {strip:?}"
+        );
 
         // The first tab is now far left, below other buttons of the bar.
         let first = bounds_of(&mut ui, super::tab_chip_id(ActiveTab::Session(1)));
@@ -5054,6 +5163,139 @@ mod tests {
         ui.simulate(iced_test::simulator::click());
         let messages: Vec<_> = ui.into_messages().collect();
         assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn no_tab_is_cut_off_at_the_ends_of_the_bar() {
+        for width in [760.0, 866.0, 1000.0, 1280.0, 1920.0] {
+            let mut app = app_with_tabs(40);
+            app.window_width = width;
+            for active in [1, 17, 40] {
+                app.active_tab = ActiveTab::Session(active);
+                let mut ui = titlebar_ui(&app, width);
+                let strip = bounds_of(&mut ui, super::TAB_STRIP);
+                for id in 1..=40 {
+                    let tab = bounds_of(&mut ui, super::tab_chip_id(ActiveTab::Session(id)));
+                    let seen = (tab.x + tab.width).min(strip.x + strip.width) - tab.x.max(strip.x);
+                    let whole = seen <= 0.5 || seen >= tab.width - 0.5;
+                    assert!(whole, "{width} px, tab {id}: {tab:?} in {strip:?}");
+                }
+            }
+        }
+    }
+
+    /// The tabs that are not completely inside the strip.
+    fn tabs_out_of_view(ui: &mut Simulator<'_, Message>, count: u64) -> Vec<u64> {
+        let strip = bounds_of(ui, super::TAB_STRIP);
+        (1..=count)
+            .filter(|id| {
+                let tab = bounds_of(ui, super::tab_chip_id(ActiveTab::Session(*id)));
+                tab.x < strip.x - 0.5 || tab.x + tab.width > strip.x + strip.width + 0.5
+            })
+            .collect()
+    }
+
+    fn click_hidden_tabs_button(mut ui: Simulator<'_, Message>) -> Vec<Message> {
+        let button = bounds_of(&mut ui, super::HIDDEN_TABS_BUTTON);
+        ui.point_at(button.center());
+        ui.simulate(iced_test::simulator::click());
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn the_button_for_hidden_tabs_is_there_only_when_tabs_are_hidden() {
+        for width in [760.0, 866.0, 1280.0, 1920.0] {
+            for count in [0, 1, 2, 3, 5, 8, 12, 40] {
+                let mut app = app_with_tabs(count);
+                app.window_width = width;
+                app.active_tab = ActiveTab::Session(1);
+                let mut ui = titlebar_ui(&app, width);
+                let hidden = tabs_out_of_view(&mut ui, count);
+                let button = ui.find(super::HIDDEN_TABS_BUTTON).ok().map(|b| b.bounds());
+                let place = format!("{width} px, {count} tabs, hidden {hidden:?}: {button:?}");
+                assert_eq!(button.is_some(), !hidden.is_empty(), "{place}");
+                if let Some(button) = button {
+                    let strip = bounds_of(&mut ui, super::TAB_STRIP);
+                    let add = bounds_of(&mut ui, super::ADD_TAB_BUTTON);
+                    assert!(button.x >= strip.x + strip.width, "{place}");
+                    assert!(button.x + button.width <= add.x, "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_of_hidden_tabs_goes_to_the_chosen_tab() {
+        let mut app = app_with_tabs(20);
+        app.window_width = 866.0;
+        app.active_tab = ActiveTab::Session(10);
+        let mut ui = titlebar_ui(&app, 866.0);
+        let hidden = tabs_out_of_view(&mut ui, 20);
+        assert!(hidden.contains(&1) && hidden.contains(&20) && !hidden.contains(&10));
+        let messages = click_hidden_tabs_button(ui);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        for message in messages {
+            let _ = app.update(message);
+        }
+        let menu = app.context_menu.clone().expect("an open menu");
+        let names: Vec<_> = menu.items.iter().map(|item| item.label.clone()).collect();
+        let expected: Vec<_> = hidden
+            .iter()
+            .map(|id| format!("server number {id}"))
+            .collect();
+        assert_eq!(names, expected);
+
+        let last = menu.items.last().expect("an entry").action.clone();
+        let _ = app.update(Message::RunContextMenuItem(last));
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.active_tab, ActiveTab::Session(20));
+        let mut ui = titlebar_ui(&app, 866.0);
+        assert!(!tabs_out_of_view(&mut ui, 20).contains(&20));
+    }
+
+    #[test]
+    fn a_long_menu_stays_inside_a_small_window() {
+        let mut app = app_with_tabs(40);
+        (app.window_width, app.window_height) = (760.0, 480.0);
+        app.active_tab = ActiveTab::Session(1);
+        for message in click_hidden_tabs_button(titlebar_ui(&app, 760.0)) {
+            let _ = app.update(message);
+        }
+        let size = [760.0, 480.0];
+        let mut ui = Simulator::with_size(iced::Settings::default(), size, super::view_app(&app));
+        let menu = bounds_of(&mut ui, super::CONTEXT_MENU);
+        assert!(menu.y >= super::TITLEBAR_HEIGHT - 0.1, "{menu:?}");
+        assert!(menu.y + menu.height <= 480.0, "{menu:?}");
+        assert!(menu.x >= 0.0 && menu.x + menu.width <= 760.0, "{menu:?}");
+    }
+
+    #[test]
+    fn a_terminal_window_lists_its_own_hidden_tabs() {
+        let window_id = iced::window::Id::unique();
+        let mut app = app_with_tabs(14);
+        for session in app.sessions.iter_mut().skip(2) {
+            session.owner_window = Some(window_id);
+        }
+        app.detached_windows
+            .push(crate::state::DetachedTerminalWindow {
+                window_id,
+                active_session_id: 3,
+                width: 640.0,
+                height: 420.0,
+            });
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let content = super::view_detached_terminal_window(&app, palette, &app.detached_windows[0]);
+        let ui = Simulator::with_size(iced::Settings::default(), [640.0, 420.0], content);
+        for message in click_hidden_tabs_button(ui) {
+            let _ = app.update(message);
+        }
+        let menu = app.context_menu.clone().expect("an open menu");
+        assert_eq!(menu.window_id, Some(window_id));
+        let last = menu.items.last().expect("an entry");
+        assert_eq!(last.label, "server number 14");
+        let _ = app.update(Message::RunContextMenuItem(last.action.clone()));
+        assert_eq!(app.detached_windows[0].active_session_id, 14);
+        assert_ne!(app.active_tab, ActiveTab::Session(14));
     }
 
     #[test]

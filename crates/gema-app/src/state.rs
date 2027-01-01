@@ -570,8 +570,13 @@ pub struct ContextMenuItem {
 pub struct ContextMenuState {
     pub window_id: Option<window::Id>,
     pub position: Point,
+    pub width: f32,
     pub items: Vec<ContextMenuItem>,
 }
+
+pub const CONTEXT_MENU_WIDTH: f32 = 212.0;
+/// Wider than other menus, because names of tabs can be long.
+pub const TAB_MENU_WIDTH: f32 = 280.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitDropZone {
@@ -2901,6 +2906,8 @@ pub enum Message {
     OpenContextMenuFor(Option<window::Id>, Vec<ContextMenuItem>),
     CloseContextMenu,
     RunContextMenuItem(Box<Message>),
+    /// Lists tabs below the button at this place.
+    OpenTabMenu(Option<window::Id>, Point, Vec<ContextMenuItem>),
     ActivateTab(ActiveTab),
     ActivateTabInWindow(Option<window::Id>, u64),
     OpenNewLocalTab,
@@ -4675,6 +4682,7 @@ impl GemaApp {
                 self.context_menu = Some(ContextMenuState {
                     window_id: None,
                     position: last_cursor_pos_for(self.main_window_id).unwrap_or(self.cursor_pos),
+                    width: CONTEXT_MENU_WIDTH,
                     items,
                 });
             }
@@ -4688,8 +4696,16 @@ impl GemaApp {
                 self.context_menu = Some(ContextMenuState {
                     window_id,
                     position: last_cursor_pos_for(target_win).unwrap_or(self.cursor_pos),
+                    width: CONTEXT_MENU_WIDTH,
                     items,
                 });
+            }
+            Message::OpenTabMenu(window_id, position, items) => {
+                let _ = self.update(Message::OpenContextMenuFor(window_id, items));
+                if let Some(menu) = &mut self.context_menu {
+                    menu.position = position;
+                    menu.width = TAB_MENU_WIDTH;
+                }
             }
             Message::CloseContextMenu => {
                 self.context_menu = None;
@@ -10092,6 +10108,7 @@ impl GemaApp {
                                 self.context_menu = Some(ContextMenuState {
                                     window_id: None,
                                     position: pos,
+                                    width: CONTEXT_MENU_WIDTH,
                                     items,
                                 });
                             }
