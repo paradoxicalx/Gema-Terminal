@@ -871,7 +871,7 @@ fn an_import_does_not_open_the_app_lock() {
 }
 
 #[test]
-fn an_import_without_secrets_keeps_the_saved_ones() {
+fn only_an_own_backup_keeps_the_saved_secrets() {
     let store = VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("store");
     let secret = || SecretUpdate::Set(Zeroizing::new("hunter2".to_string()));
     let host = store
@@ -891,21 +891,29 @@ fn an_import_without_secrets_keeps_the_saved_ones() {
         })
         .expect("identity");
     let plain = gema_storage::export_lintas_json(&store, None).expect("export");
-    gema_storage::import_lintas_json(&store, &plain, None).expect("import");
+    let moved = plain.replace("web.example.test", "old.example.test");
+    gema_storage::restore_own_backup(&store, &moved).expect("restore");
     let saved = store.get_host_secrets(&host.id).expect("secrets").password;
     assert_eq!(saved.expect("kept").as_str(), "hunter2");
-    let saved = store.get_identity_password(&identity.id).expect("read");
-    assert_eq!(saved.expect("kept").as_str(), "hunter2");
+    let saved = |store: &VaultStore| store.get_identity_password(&identity.id).expect("read");
+    assert_eq!(saved(&store).expect("kept").as_str(), "hunter2");
 
-    // A file must not send the saved password to another server.
-    let elsewhere = plain.replace("web.example.test", "evil.example.test");
-    let password = |store: &VaultStore| store.get_host_secrets(&host.id).expect("read").password;
-    gema_storage::restore_own_backup(&store, &elsewhere).expect("own backup");
-    assert!(password(&store).is_some());
-    let report = gema_storage::import_lintas_json(&store, &plain, None).expect("import");
-    assert!(password(&store).is_none());
+    // Another file decides where a password is sent, so it must not get a saved one:
+    // not for a host, and not through an identity that the file does not contain.
+    let mut file: serde_json::Value = serde_json::from_str(&plain).expect("json");
+    file["data"]["identities"] = serde_json::json!([]);
+    file["data"]["hosts"][0]["id"] = format!(" {} ", host.id).into();
+    file["data"]["hosts"][0]["identityId"] = identity.id.clone().into();
+    let report = gema_storage::import_lintas_json(&store, &file.to_string(), None).expect("import");
+    for host in store.list_hosts().expect("hosts") {
+        assert!(!host.has_password && host.identity_id.is_none(), "{host:?}");
+    }
+    assert!(saved(&store).is_some());
     assert!(report
         .skipped
         .iter()
         .any(|s| s.item == "saved password of web"));
+
+    gema_storage::import_lintas_json(&store, &plain, None).expect("import");
+    assert!(saved(&store).is_none());
 }

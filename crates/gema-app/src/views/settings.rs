@@ -1696,7 +1696,7 @@ fn view_data_settings<'a>(app: &'a GemaApp, palette: Palette) -> Element<'a, Mes
         palette,
         column![
             card_heading("IMPORT DATA", palette),
-            text("Restore or merge a Gema Vault backup (.gema.json / .json), or read hosts and keys from ~/.ssh/config and ~/.ssh/known_hosts.")
+            text("Restore or merge a Gema Vault backup (.gema.json / .json), or read hosts and keys from ~/.ssh/config and ~/.ssh/known_hosts. A backup without passwords removes the saved passwords of the entries in it.")
                 .size(13.0)
                 .color(palette.fg_muted),
             path_picker_field(
