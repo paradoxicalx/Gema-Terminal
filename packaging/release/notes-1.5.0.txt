@@ -1,0 +1,10 @@
+- Lost connections are opened again for about half an hour, and your tabs come back when Gema starts. Programs that ran on the server do not continue unless you use something like tmux. Both can be switched off in Settings, Terminal.
+- Files: Gema asks before it replaces files with the same name, and copies files directly between two servers.
+- Web addresses in a terminal open with Ctrl-click (Cmd-click on macOS) or from the right-click menu.
+- Snippets can run on many hosts at once and show the output and exit code of each.
+- Gema tells you when a long command ends in a terminal that you are not looking at.
+- New app lock with a password, in Settings, Keychain. It keeps others away from an open Gema, but it does not encrypt anything.
+- The vault is backed up once a day on your computer when something changed, without passwords, private keys and settings. Settings, Data lists the last 10 backups and can bring one back.
+- Security: the SSH login dialog names the server that asks. Hosts from an imported file can no longer use identities or groups that are not in the file, so it cannot send your saved passwords elsewhere.
+- The certificate of an SSH key is now used at login.
+- On macOS, installing an update tries again when the system is busy.
