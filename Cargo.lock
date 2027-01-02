@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "gema-ai"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "chrono",
  "gema-core",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "gema-app"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "chrono",
  "env_logger",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "gema-browser"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "gema-core"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "gema-crypto"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "gema-fs"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "gema-macos"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "gema-protocols"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "gema-core",
  "gema-term",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "gema-remote"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "async-trait",
  "gema-core",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "gema-server"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "gema-sftp"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "gema-core",
  "gema-ssh",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "gema-spike-iced"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "gema-core",
  "gema-protocols",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "gema-ssh"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "gema-storage"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes 0.9.4",
  "base64 0.22.1",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "gema-sync"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "gema-term"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "alacritty_terminal",
  "gema-core",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "gema-update"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64 0.22.1",
  "gema-fs",
