@@ -9638,11 +9638,24 @@ impl GemaApp {
                     }
                 }
             }
-            TerminalMessage::Scroll(pane, delta) => {
+            TerminalMessage::Scroll {
+                pane,
+                lines,
+                col,
+                row,
+            } => {
                 if let Some(session) = tab.panes.get_mut(pane) {
-                    session.engine.scroll_display(delta);
-                    session.snapshot = session.engine.snapshot();
-                    session.cache.clear();
+                    if let (Some(tx), Some(bytes)) =
+                        (&session.cmd_tx, session.engine.wheel_input(lines, col, row))
+                    {
+                        if !bytes.is_empty() {
+                            let _ = tx.send(SessionCommand::Write(bytes));
+                        }
+                    } else {
+                        session.engine.scroll_display(lines);
+                        session.snapshot = session.engine.snapshot();
+                        session.cache.clear();
+                    }
                 }
             }
             TerminalMessage::ScrollSelection {
@@ -22845,6 +22858,62 @@ pub(crate) mod tests {
             TerminalMessage::Input(pane_handle, b"\r".to_vec()),
         ));
         assert_eq!(app.settings.command_history, vec!["docker ps"]);
+    }
+
+    #[test]
+    fn the_wheel_reaches_a_full_screen_program_and_otherwise_the_scrollback() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut session = PaneSession::new(
+            8,
+            "Hermes TUI".into(),
+            SessionTarget::Local,
+            PaneStatus::Connected,
+        );
+        session.cmd_tx = Some(tx);
+        let (panes, pane) = pane_grid::State::new(session);
+        app.sessions.push(SessionTab {
+            id: 8,
+            title: "Hermes TUI".into(),
+            custom_title: None,
+            owner_window: None,
+            panes,
+            focused_pane: pane,
+        });
+        let output = |app: &mut GemaApp, bytes: &[u8]| {
+            let _ = app.update(Message::Bridge(BridgeEvent::Output {
+                tab_id: 8,
+                pane_id: 8,
+                bytes: bytes.to_vec(),
+            }));
+        };
+        let wheel = |app: &mut GemaApp, lines| {
+            let scroll = TerminalMessage::Scroll {
+                pane,
+                lines,
+                col: 4,
+                row: 2,
+            };
+            let _ = app.update(Message::Terminal(8, scroll));
+            app.sessions[0]
+                .panes
+                .get(pane)
+                .unwrap()
+                .snapshot
+                .display_offset
+        };
+
+        output(&mut app, "line\r\n".repeat(200).as_bytes());
+        assert_eq!(wheel(&mut app, 3), 3);
+        assert!(rx.try_recv().is_err());
+
+        output(&mut app, b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+        assert_eq!(wheel(&mut app, -1), 0);
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Write(b)) if b == b"\x1b[<65;5;3M"));
+
+        // Nobody is left to ask once the program is gone.
+        app.sessions[0].panes.get_mut(pane).unwrap().cmd_tx = None;
+        assert_eq!(wheel(&mut app, 1), 0);
     }
 
     #[test]

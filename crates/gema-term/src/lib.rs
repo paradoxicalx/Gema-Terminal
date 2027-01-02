@@ -110,6 +110,8 @@ pub struct TerminalSnapshot {
     pub display_offset: usize,
     pub history_size: usize,
     pub is_alt_screen: bool,
+    /// The program asked for the mouse and scrolls by itself.
+    pub reports_wheel: bool,
     pub title: Option<String>,
 }
 
@@ -153,6 +155,33 @@ impl Dimensions for GridDimensions {
     fn columns(&self) -> usize {
         self.cols
     }
+}
+
+/// One turn of the wheel in the form that the program asked for. Empty when that
+/// form cannot express the position.
+fn wheel_report(mode: TermMode, up: bool, col: usize, row: usize) -> Vec<u8> {
+    let button: u8 = if up { 64 } else { 65 };
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes();
+    }
+    let mut report = vec![0x1b, b'[', b'M', 32 + button];
+    for position in [col, row] {
+        let value = position + 33;
+        if let Ok(byte) = u8::try_from(value) {
+            if byte < 0x80 || !mode.contains(TermMode::UTF8_MOUSE) {
+                report.push(byte);
+                continue;
+            }
+        }
+        // Two bytes are the most that this form knows.
+        match u32::try_from(value).ok().and_then(char::from_u32) {
+            Some(c) if mode.contains(TermMode::UTF8_MOUSE) && value < 0x800 => {
+                report.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            _ => return Vec::new(),
+        }
+    }
+    report
 }
 
 /// Stateful terminal emulator wrapping `alacritty_terminal::Term`.
@@ -203,6 +232,26 @@ impl TerminalEngine {
     /// Scrolls the viewport by `delta` lines (positive scrolls up into history, negative down).
     pub fn scroll_display(&mut self, delta: i32) {
         self.term.scroll_display(Scroll::Delta(delta));
+    }
+
+    /// What to send to the program when the wheel turns over a cell (positive is
+    /// up), or `None` when the wheel belongs to the scrollback.
+    pub fn wheel_input(&self, lines: i32, col: usize, row: usize) -> Option<Vec<u8>> {
+        let mode = *self.term.mode();
+        let up = lines > 0;
+        let once = if mode.intersects(TermMode::MOUSE_MODE) {
+            wheel_report(mode, up, col, row)
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let prefix = if mode.contains(TermMode::APP_CURSOR) {
+                b'O'
+            } else {
+                b'['
+            };
+            vec![0x1b, prefix, if up { b'A' } else { b'B' }]
+        } else {
+            return None;
+        };
+        Some(once.repeat(lines.unsigned_abs() as usize))
     }
 
     /// Scrolls the viewport `offset` lines up from the newest output.
@@ -415,6 +464,7 @@ impl TerminalEngine {
             display_offset,
             history_size: self.term.history_size(),
             is_alt_screen: content.mode.contains(TermMode::ALT_SCREEN),
+            reports_wheel: content.mode.intersects(TermMode::MOUSE_MODE),
             title,
         }
     }
@@ -618,6 +668,64 @@ mod tests {
 
         engine.clear_selection();
         assert_eq!(engine.selected_text(), None);
+    }
+
+    #[test]
+    fn the_wheel_belongs_to_the_scrollback_at_a_prompt() {
+        let mut engine = TerminalEngine::new(test_size(20, 4), 100);
+        assert_eq!(engine.wheel_input(3, 0, 0), None);
+        assert!(!engine.snapshot().reports_wheel);
+
+        // The program left the full screen and gave the mouse back.
+        engine.feed(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1000l\x1b[?1006l\x1b[?1049l");
+        assert_eq!(engine.wheel_input(3, 0, 0), None);
+        assert!(!engine.snapshot().reports_wheel);
+    }
+
+    #[test]
+    fn the_wheel_sends_arrow_keys_to_a_full_screen_program() {
+        let mut engine = TerminalEngine::new(test_size(20, 4), 100);
+        engine.feed(b"\x1b[?1049h");
+        assert!(!engine.snapshot().reports_wheel);
+        assert_eq!(engine.wheel_input(2, 0, 0).unwrap(), b"\x1b[A\x1b[A");
+        assert_eq!(engine.wheel_input(-1, 0, 0).unwrap(), b"\x1b[B");
+
+        // Application cursor keys, as less and vim ask for.
+        engine.feed(b"\x1b[?1h");
+        assert_eq!(engine.wheel_input(-2, 0, 0).unwrap(), b"\x1bOB\x1bOB");
+
+        // The program refused this.
+        engine.feed(b"\x1b[?1007l");
+        assert_eq!(engine.wheel_input(1, 0, 0), None);
+    }
+
+    #[test]
+    fn the_wheel_is_reported_to_a_program_that_asked_for_the_mouse() {
+        for mode in ["1000", "1002", "1003"] {
+            let mut engine = TerminalEngine::new(test_size(300, 4), 100);
+            engine.feed(format!("\x1b[?1049h\x1b[?{mode}h\x1b[?1006h").as_bytes());
+            assert!(engine.snapshot().reports_wheel);
+            assert_eq!(
+                engine.wheel_input(2, 9, 2).unwrap(),
+                b"\x1b[<64;10;3M\x1b[<64;10;3M"
+            );
+            assert_eq!(engine.wheel_input(-1, 250, 0).unwrap(), b"\x1b[<65;251;1M");
+        }
+    }
+
+    #[test]
+    fn older_mouse_reports_leave_out_what_they_cannot_express() {
+        let mut engine = TerminalEngine::new(test_size(300, 4), 100);
+        engine.feed(b"\x1b[?1000h");
+        assert_eq!(engine.wheel_input(1, 9, 2).unwrap(), b"\x1b[M`*#");
+        assert_eq!(engine.wheel_input(-1, 222, 0).unwrap(), b"\x1b[Ma\xff!");
+        assert_eq!(engine.wheel_input(1, 223, 0).unwrap(), b"");
+
+        engine.feed(b"\x1b[?1005h");
+        assert_eq!(
+            engine.wheel_input(1, 223, 0).unwrap(),
+            "\x1b[M`\u{100}!".as_bytes()
+        );
     }
 
     #[test]

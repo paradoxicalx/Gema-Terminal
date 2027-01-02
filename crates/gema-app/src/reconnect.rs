@@ -13,7 +13,7 @@ const MAX_ATTEMPTS: u32 = 60;
 /// Ends what a program in the terminal switched on and could not switch off any more:
 /// the second screen, mouse reports, bracketed paste, a hidden cursor and colours.
 const RESET_MODES: &[u8] =
-    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[m";
+    b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[m";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retry {

@@ -58,7 +58,13 @@ pub enum TerminalMessage {
         col: usize,
         row: usize,
     },
-    Scroll(pane_grid::Pane, i32),
+    /// The wheel turned over a cell.
+    Scroll {
+        pane: pane_grid::Pane,
+        lines: i32,
+        col: usize,
+        row: usize,
+    },
     /// Show the output this many lines above the newest.
     ScrollTo(pane_grid::Pane, usize),
     Resize(pane_grid::Pane, TermSize),
@@ -397,16 +403,28 @@ impl Program<TerminalMessage> for TerminalCanvas<'_> {
                     (changed || state.link_key).then(Action::request_redraw)
                 }
                 mouse::Event::WheelScrolled { delta } => {
-                    cursor.position_in(bounds)?;
+                    let (col, row) = self.cell_at_position(cursor.position_in(bounds)?);
                     let turned = match delta {
                         mouse::ScrollDelta::Lines { y, .. } => *y * 3.0,
                         mouse::ScrollDelta::Pixels { y, .. } => *y / cell_height,
+                    };
+                    // A program that scrolls by itself decides how far one notch goes.
+                    let turned = if self.snapshot.reports_wheel {
+                        turned / 3.0
+                    } else {
+                        turned
                     };
                     let lines = wheel_lines(&mut state.wheel_rest, turned);
                     if lines == 0 {
                         return None;
                     }
-                    Some(Action::publish(TerminalMessage::Scroll(self.pane, lines)).and_capture())
+                    let scroll = TerminalMessage::Scroll {
+                        pane: self.pane,
+                        lines,
+                        col,
+                        row,
+                    };
+                    Some(Action::publish(scroll).and_capture())
                 }
                 _ => None,
             },
@@ -879,6 +897,7 @@ mod tests {
             display_offset,
             history_size,
             is_alt_screen: false,
+            reports_wheel: false,
             title: None,
         };
         check(TerminalCanvas {
@@ -991,6 +1010,48 @@ mod tests {
         // Turning back does not first have to undo the rest.
         assert_eq!(wheel_lines(&mut rest, -1.0), -1);
         assert_eq!(wheel_lines(&mut rest, 3.0), 3);
+    }
+
+    #[test]
+    fn one_notch_is_one_report_or_three_lines() {
+        with_canvas(&TerminalFont::bundled(), |canvas| {
+            let (width, height) = canvas.cell_metrics();
+            let bounds = Rectangle::with_size(Size::new(
+                width * 80.5 + PADDING_X * 2.0,
+                height * 24.5 + PADDING_Y * 2.0,
+            ));
+            let over = mouse::Cursor::Available(Point::new(
+                PADDING_X + width * 4.5,
+                PADDING_Y + height * 2.5,
+            ));
+            for (reports_wheel, expected) in [(false, 3), (true, 1)] {
+                let snapshot = TerminalSnapshot {
+                    reports_wheel,
+                    ..canvas.snapshot.clone()
+                };
+                let canvas = TerminalCanvas {
+                    snapshot: &snapshot,
+                    ..canvas
+                };
+                for delta in [
+                    mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                    mouse::ScrollDelta::Pixels {
+                        x: 0.0,
+                        y: height * 3.01,
+                    },
+                ] {
+                    let turn = Event::Mouse(mouse::Event::WheelScrolled { delta });
+                    let mut state = TerminalCanvasState::default();
+                    let action = canvas.update(&mut state, &turn, bounds, over);
+                    match action.expect("action").into_inner().0 {
+                        Some(TerminalMessage::Scroll {
+                            lines, col, row, ..
+                        }) => assert_eq!((lines, col, row), (expected, 4, 2)),
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        });
     }
 
     #[test]
