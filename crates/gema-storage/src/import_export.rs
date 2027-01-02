@@ -616,10 +616,16 @@ fn import_document(
         |id: Option<String>, ids: &HashSet<Id>| -> Option<Id> { id.filter(|v| ids.contains(v)) };
 
     // 3. Groups (two-pass so parent references resolve in arbitrary order)
-    let mut group_ids: HashSet<Id> = store.list_groups()?.into_iter().map(|g| g.id).collect();
+    let groups_before: HashSet<Id> = store.list_groups()?.into_iter().map(|g| g.id).collect();
+    // The same rule as for identities, because a group passes its identity on.
+    let mut group_ids = if is_own {
+        groups_before.clone()
+    } else {
+        HashSet::new()
+    };
     let mut pending_group_parents: Vec<(Id, Id)> = Vec::new();
     for g in doc.data.groups {
-        let exists = group_ids.contains(&g.id);
+        let exists = groups_before.contains(g.id.trim());
         let saved = store.save_group(GroupInput {
             id: non_empty_id(g.id.clone()),
             name: g.name,

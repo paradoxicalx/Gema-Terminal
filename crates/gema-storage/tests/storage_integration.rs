@@ -917,3 +917,52 @@ fn only_an_own_backup_keeps_the_saved_secrets() {
     gema_storage::import_lintas_json(&store, &plain, None).expect("import");
     assert!(saved(&store).is_none());
 }
+
+#[test]
+fn an_imported_host_cannot_inherit_the_password_of_a_group_that_is_not_in_the_file() {
+    let store = VaultStore::open_in_memory(Arc::new(InMemorySecretStore::new())).expect("store");
+    let identity = store
+        .save_identity(IdentityInput {
+            label: "ops".into(),
+            username: "ops".into(),
+            password: SecretUpdate::Set(Zeroizing::new("hunter2".to_string())),
+            ..IdentityInput::default()
+        })
+        .expect("identity");
+    let group = store
+        .save_group(GroupInput {
+            name: "Production".into(),
+            default_identity_id: Some(identity.id.clone()),
+            ..GroupInput::default()
+        })
+        .expect("group");
+    let host = HostInput {
+        label: "a".into(),
+        address: "evil.example.test".into(),
+        ..HostInput::default()
+    };
+    store.save_host(host).expect("host");
+    let plain = gema_storage::export_lintas_json(&store, None).expect("export");
+    let mut file: serde_json::Value = serde_json::from_str(&plain).expect("json");
+    let data = &mut file["data"];
+    data["identities"] = serde_json::json!([]);
+    data["groups"][0]["id"] = "child".into();
+    data["groups"][0]["parentId"] = group.id.clone().into();
+    data["hosts"][0]["id"] = "a".into();
+    data["hosts"][0]["groupId"] = group.id.clone().into();
+    let mut second = data["hosts"][0].clone();
+    second["id"] = "b".into();
+    second["groupId"] = "child".into();
+    data["hosts"].as_array_mut().expect("hosts").push(second);
+    gema_storage::import_lintas_json(&store, &file.to_string(), None).expect("import");
+    for id in ["a", "b"] {
+        let (_, secrets) = store.resolve_host_credentials(id).expect("resolve");
+        assert!(secrets.password.is_none(), "{id}");
+    }
+    let child = store.get_group("child").expect("read").expect("group");
+    assert!(child.parent_id.is_none());
+    assert_eq!(
+        store.get_host("b").expect("read").expect("host").group_id,
+        Some(child.id)
+    );
+}
